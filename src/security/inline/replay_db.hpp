@@ -90,6 +90,19 @@ class ReplayDB {
                     const std::optional<std::string>& session_id,
                     std::uint64_t                      v);
 
+    /// @brief Atomically raise the scoped counter to @p v.
+    ///
+    /// Succeeds (returns true and persists) only when @p v is strictly
+    /// greater than the stored value; otherwise returns false and leaves
+    /// the store untouched. The check and the update happen under one
+    /// lock, so two concurrent receivers of the same packet cannot both
+    /// accept it. If persisting fails the in-memory value is rolled back
+    /// and the exception propagates.
+    [[nodiscard]] bool advance_scoped(const std::string&                rx_hex,
+                                      const std::optional<std::string>& sender_pk_hex,
+                                      const std::optional<std::string>& session_id,
+                                      std::uint64_t                      v);
+
     /// @brief Force a flush to disk. Normally automatic on every set*.
     void persist();
 

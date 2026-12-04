@@ -98,7 +98,14 @@ struct DecryptOptions {
         expected_signer_ed25519_pk;
 
     /// Optional on-disk counter tracker. When set, packets with a
-    /// counter ≤ the stored value are rejected as replays.
+    /// counter ≤ the stored value are rejected as replays. Requires a
+    /// pinned sender (@c expected_signer_ed25519_pk and/or
+    /// @c pqc_verifier); otherwise decryption fails closed with
+    /// @c ErrorCode::ReplaySenderUnauthenticated. Counters are scoped
+    /// per (receiver, session_id) and are advanced only after the AEAD
+    /// tag verifies. (Not per signer: signer identity is not yet bound
+    /// into the AEAD, so per-signer scopes would let a second trusted
+    /// signer replay a re-signed packet.)
     ReplayDB* replay_db{nullptr};
 
     /// Reject packets whose @c rotation_id is below this floor.
@@ -146,8 +153,12 @@ struct DecryptOptions {
 ///           @c SignatureTypeMismatch — pinned-signer checks,
 ///         - @c ErrorCode::RotationStale — @c rotation_id below
 ///           @c opts.min_rotation_id,
+///         - @c ErrorCode::ReplaySenderUnauthenticated — @c replay_db
+///           set without a pinned signer,
 ///         - @c ErrorCode::ReplayDetected — counter ≤ last seen,
-///         - @c ErrorCode::AeadAuthFailed — tag rejected.
+///         - @c ErrorCode::AeadAuthFailed — tag rejected (this includes
+///           any modification of a header field; see
+///           @ref aead_associated_data).
 [[nodiscard]] Result<Bytes> decrypt_packet(
     const std::array<std::uint8_t, crypto_kx_PUBLICKEYBYTES>& receiver_x25519_pk,
     const std::array<std::uint8_t, crypto_kx_SECRETKEYBYTES>& receiver_x25519_sk,

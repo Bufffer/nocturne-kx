@@ -3,6 +3,7 @@
 #include <array>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -19,211 +20,374 @@
 namespace nocturne {
 
 /**
- * Double Ratchet Algorithm Implementation
- * 
- * This implements the Signal Protocol's Double Ratchet algorithm for:
- * - Forward secrecy
- * - Post-compromise recovery
- * - Message ordering and replay protection
- * - Skipped message key storage
- * 
- * IMPORTANT: This is a prototype implementation. For production use:
- * 1. Implement proper message ordering and gap handling
- * 2. Add proper skipped message key storage with limits
- * 3. Implement header key chains for additional security
- * 4. Add proper session state persistence
- * 5. Implement proper error handling and recovery
- * 6. Add comprehensive logging and audit trails
+ * Double Ratchet (Signal specification, revision 4 — "The Double Ratchet
+ * Algorithm", Perrin & Marlinspike), wire/KDF profile "NocturneDR-v2".
+ *
+ * Primitives (all libsodium):
+ *   - DH        : X25519 (crypto_scalarmult; low-order outputs rejected)
+ *   - KDF_RK    : keyed BLAKE2b-512, key = RK, input = label || DH output,
+ *                 output split into (RK', CK)
+ *   - KDF_CK    : keyed BLAKE2b-256, key = CK, input = 0x01||label (MK) and
+ *                 0x02||label (CK')
+ *   - AEAD      : XChaCha20-Poly1305-IETF with a fresh random 192-bit nonce
+ *                 per message. Every message key is used exactly once; the
+ *                 random nonce additionally keeps a key/nonce pair unique if
+ *                 persisted state is ever rolled back (crash, backup, VM
+ *                 snapshot).
+ *   - AD        : "NocturneDR-v2" || u32le(|ad|) || ad || dh_pub || u32le(pn)
+ *                 || u32le(n). The caller's `ad` should bind the session
+ *                 (e.g. both identity keys + handshake transcript hash).
+ *
+ * Security properties enforced by this implementation:
+ *   - Distinct sending/receiving chains per direction (no key/nonce reuse
+ *     across directions).
+ *   - Out-of-order delivery via skipped message keys indexed by
+ *     (ratchet public key, message number); bounded by MAX_SKIP per step and
+ *     MAX_SKIPPED_KEYS in total (oldest evicted first).
+ *   - Transactional decryption: all state changes (DH ratchet, chain
+ *     advancement, skipped-key storage) are computed on a copy and committed
+ *     only after the AEAD tag verifies. A forged or corrupted message leaves
+ *     the session state byte-for-byte unchanged.
+ *   - Replay rejection: a used message key is deleted; a message number
+ *     below the current receive counter that is not in the skipped store is
+ *     rejected.
+ *   - All secret material is wiped (sodium_memzero) when it goes out of
+ *     scope, including every transient copy.
+ *
+ * Roles: the initiator must know the responder's ratchet public key (e.g.
+ * from the authenticated handshake). The responder cannot send until it has
+ * received the initiator's first message.
+ *
+ * Thread safety: a DoubleRatchet instance is NOT thread-safe; serialize
+ * access externally (RatchetSessionManager does so).
  */
 
+namespace dr {
+
+inline constexpr std::size_t KEY_BYTES = 32;
+inline constexpr std::size_t PUB_BYTES = 32;
+
+static_assert(crypto_scalarmult_BYTES == KEY_BYTES, "X25519 output must be 32 bytes");
+static_assert(crypto_scalarmult_SCALARBYTES == KEY_BYTES, "X25519 scalar must be 32 bytes");
+static_assert(crypto_kx_PUBLICKEYBYTES == PUB_BYTES, "X25519 public key must be 32 bytes");
+static_assert(crypto_kx_SECRETKEYBYTES == KEY_BYTES, "X25519 secret key must be 32 bytes");
+static_assert(crypto_kx_SESSIONKEYBYTES == KEY_BYTES, "session key must be 32 bytes");
+static_assert(crypto_aead_xchacha20poly1305_ietf_KEYBYTES == KEY_BYTES, "AEAD key must be 32 bytes");
+
+/// Maximum number of message keys skipped in a single chain step.
+inline constexpr std::uint32_t MAX_SKIP = 1000;
+/// Maximum number of skipped message keys retained across all chains.
+inline constexpr std::size_t MAX_SKIPPED_KEYS = 1000;
+
+using Key = std::array<std::uint8_t, KEY_BYTES>;
+using Pub = std::array<std::uint8_t, PUB_BYTES>;
+
+inline constexpr char kAdLabel[] = "NocturneDR-v2";
+inline constexpr char kRkLabel[] = "NocturneDR-v2-RK";
+inline constexpr char kMkLabel[] = "NocturneDR-v2-MK";
+inline constexpr char kCkLabel[] = "NocturneDR-v2-CK";
+inline constexpr char kSkLabel[] = "NocturneDR-v2-SK";
+inline constexpr char kStateMagic[4] = {'N', 'D', 'R', '2'};
+
+inline void put_u32le(std::vector<std::uint8_t>& out, std::uint32_t v) {
+    out.push_back(static_cast<std::uint8_t>(v & 0xFFu));
+    out.push_back(static_cast<std::uint8_t>((v >> 8) & 0xFFu));
+    out.push_back(static_cast<std::uint8_t>((v >> 16) & 0xFFu));
+    out.push_back(static_cast<std::uint8_t>((v >> 24) & 0xFFu));
+}
+
+inline std::uint32_t get_u32le(const std::uint8_t* p) noexcept {
+    return static_cast<std::uint32_t>(p[0])
+         | (static_cast<std::uint32_t>(p[1]) << 8)
+         | (static_cast<std::uint32_t>(p[2]) << 16)
+         | (static_cast<std::uint32_t>(p[3]) << 24);
+}
+
+/// Wipes a fixed-size key on every exit path (normal return or exception).
+struct KeyWiper {
+    Key& k;
+    explicit KeyWiper(Key& key) noexcept : k(key) {}
+    ~KeyWiper() { sodium_memzero(k.data(), k.size()); }
+    KeyWiper(const KeyWiper&) = delete;
+    KeyWiper& operator=(const KeyWiper&) = delete;
+};
+
+/// X25519 with libsodium's all-zero (low-order point) rejection.
+inline void x25519(Key& out, const Key& sk, const Pub& pk) {
+    if (crypto_scalarmult(out.data(), sk.data(), pk.data()) != 0) {
+        sodium_memzero(out.data(), out.size());
+        throw std::runtime_error("DR: X25519 rejected peer public key");
+    }
+}
+
+/// KDF_RK: (RK', CK) = BLAKE2b-512(key = RK, label || dh_out).
+/// Safe when @p rk_out aliases @p rk.
+inline void kdf_rk(const Key& rk, const Key& dh_out, Key& rk_out, Key& ck_out) {
+    std::array<std::uint8_t, 2 * KEY_BYTES> okm{};
+    crypto_generichash_state st;
+    int rc = crypto_generichash_init(&st, rk.data(), rk.size(), okm.size());
+    rc |= crypto_generichash_update(&st, reinterpret_cast<const unsigned char*>(kRkLabel),
+                                    sizeof(kRkLabel) - 1);
+    rc |= crypto_generichash_update(&st, dh_out.data(), dh_out.size());
+    rc |= crypto_generichash_final(&st, okm.data(), okm.size());
+    sodium_memzero(&st, sizeof(st));
+    if (rc != 0) {
+        sodium_memzero(okm.data(), okm.size());
+        throw std::runtime_error("DR: KDF_RK failed");
+    }
+    std::memcpy(rk_out.data(), okm.data(), KEY_BYTES);
+    std::memcpy(ck_out.data(), okm.data() + KEY_BYTES, KEY_BYTES);
+    sodium_memzero(okm.data(), okm.size());
+}
+
+/// KDF_CK: MK = BLAKE2b(key = CK, 0x01 || label), CK' = BLAKE2b(key = CK, 0x02 || label).
+/// Safe when @p ck_out aliases @p ck.
+inline void kdf_ck(const Key& ck, Key& ck_out, Key& mk_out) {
+    std::array<std::uint8_t, 1 + sizeof(kMkLabel) - 1> in_mk{};
+    std::array<std::uint8_t, 1 + sizeof(kCkLabel) - 1> in_ck{};
+    in_mk[0] = 0x01;
+    in_ck[0] = 0x02;
+    std::memcpy(in_mk.data() + 1, kMkLabel, sizeof(kMkLabel) - 1);
+    std::memcpy(in_ck.data() + 1, kCkLabel, sizeof(kCkLabel) - 1);
+    Key mk{};
+    Key next{};
+    int rc = crypto_generichash(mk.data(), mk.size(), in_mk.data(), in_mk.size(),
+                                ck.data(), ck.size());
+    rc |= crypto_generichash(next.data(), next.size(), in_ck.data(), in_ck.size(),
+                             ck.data(), ck.size());
+    if (rc != 0) {
+        sodium_memzero(mk.data(), mk.size());
+        sodium_memzero(next.data(), next.size());
+        throw std::runtime_error("DR: KDF_CK failed");
+    }
+    mk_out = mk;
+    ck_out = next;
+    sodium_memzero(mk.data(), mk.size());
+    sodium_memzero(next.data(), next.size());
+}
+
+/// Associated data bound into every message's AEAD tag.
+inline std::vector<std::uint8_t> build_ad(const std::vector<std::uint8_t>& ad,
+                                          const Pub& dh_pub,
+                                          std::uint32_t pn,
+                                          std::uint32_t n) {
+    if (ad.size() > UINT32_MAX) throw std::runtime_error("DR: associated data too large");
+    std::vector<std::uint8_t> out;
+    out.reserve(sizeof(kAdLabel) - 1 + 4 + ad.size() + PUB_BYTES + 8);
+    out.insert(out.end(), kAdLabel, kAdLabel + sizeof(kAdLabel) - 1);
+    put_u32le(out, static_cast<std::uint32_t>(ad.size()));
+    out.insert(out.end(), ad.begin(), ad.end());
+    out.insert(out.end(), dh_pub.begin(), dh_pub.end());
+    put_u32le(out, pn);
+    put_u32le(out, n);
+    return out;
+}
+
+} // namespace dr
+
+/// A stored message key for a message that has not arrived yet.
+struct SkippedMessageKey {
+    dr::Pub dh_public_key{};
+    std::uint32_t message_number{0};
+    dr::Key message_key{};
+
+    SkippedMessageKey() = default;
+    SkippedMessageKey(const dr::Pub& dh, std::uint32_t n, const dr::Key& mk)
+        : dh_public_key(dh), message_number(n), message_key(mk) {}
+    SkippedMessageKey(const SkippedMessageKey&) = default;
+    SkippedMessageKey& operator=(const SkippedMessageKey&) = default;
+    SkippedMessageKey(SkippedMessageKey&&) noexcept = default;
+    SkippedMessageKey& operator=(SkippedMessageKey&&) noexcept = default;
+    ~SkippedMessageKey() { sodium_memzero(message_key.data(), message_key.size()); }
+};
+
+/// Complete Double Ratchet session state. Secrets are wiped on destruction.
 struct RatchetState {
-    // DH ratchet state
-    std::array<uint8_t, crypto_kx_SECRETKEYBYTES> dh_private_key{};
-    std::array<uint8_t, crypto_kx_PUBLICKEYBYTES> dh_public_key{};
-    std::optional<std::array<uint8_t, crypto_kx_PUBLICKEYBYTES>> dh_remote_public_key;
-    
-    // Symmetric ratchet states
-    std::array<uint8_t, crypto_aead_xchacha20poly1305_ietf_KEYBYTES> root_key{};
-    std::array<uint8_t, crypto_aead_xchacha20poly1305_ietf_KEYBYTES> header_key{};
-    
-    // Chain keys
-    std::array<uint8_t, crypto_aead_xchacha20poly1305_ietf_KEYBYTES> send_chain_key{};
-    std::array<uint8_t, crypto_aead_xchacha20poly1305_ietf_KEYBYTES> recv_chain_key{};
-    
-    // Message keys
-    std::array<uint8_t, crypto_aead_xchacha20poly1305_ietf_KEYBYTES> send_message_key{};
-    std::array<uint8_t, crypto_aead_xchacha20poly1305_ietf_KEYBYTES> recv_message_key{};
-    
-    // Counters
-    uint32_t send_chain_count{0};
-    uint32_t recv_chain_count{0};
-    uint32_t send_message_count{0};
-    uint32_t recv_message_count{0};
-    
-    // Skipped message keys (for out-of-order messages)
-    std::unordered_map<uint32_t, std::array<uint8_t, crypto_aead_xchacha20poly1305_ietf_KEYBYTES>> skipped_message_keys;
-    
-    // Session state
+    // DHs — our current ratchet key pair
+    dr::Key dh_private_key{};
+    dr::Pub dh_public_key{};
+    // DHr — peer's current ratchet public key
+    std::optional<dr::Pub> dh_remote_public_key;
+
+    dr::Key root_key{};
+    dr::Key send_chain_key{};
+    dr::Key recv_chain_key{};
+    bool has_send_chain{false};
+    bool has_recv_chain{false};
+
+    std::uint32_t send_message_count{0};  // Ns
+    std::uint32_t recv_message_count{0};  // Nr
+    std::uint32_t prev_send_count{0};     // PN
+
+    // Oldest first; bounded by dr::MAX_SKIPPED_KEYS.
+    std::deque<SkippedMessageKey> skipped_message_keys;
+
     bool is_initialized{false};
-    bool is_sending{false};
-    bool is_receiving{false};
+
+    RatchetState() = default;
+    RatchetState(const RatchetState&) = default;
+    RatchetState& operator=(const RatchetState&) = default;
+    RatchetState(RatchetState&&) = default;
+    RatchetState& operator=(RatchetState&&) = default;
+    ~RatchetState() { wipe(); }
+
+    void wipe() noexcept {
+        sodium_memzero(dh_private_key.data(), dh_private_key.size());
+        sodium_memzero(root_key.data(), root_key.size());
+        sodium_memzero(send_chain_key.data(), send_chain_key.size());
+        sodium_memzero(recv_chain_key.data(), recv_chain_key.size());
+        skipped_message_keys.clear();  // element destructors wipe each key
+    }
 };
 
 struct RatchetMessage {
-    std::array<uint8_t, crypto_kx_PUBLICKEYBYTES> dh_public_key;
-    uint32_t prev_chain_count;
-    uint32_t message_count;
+    std::array<uint8_t, crypto_kx_PUBLICKEYBYTES> dh_public_key{};
+    uint32_t prev_chain_count{0};
+    uint32_t message_count{0};
     std::vector<uint8_t> ciphertext;
-    std::array<uint8_t, crypto_aead_xchacha20poly1305_ietf_NPUBBYTES> nonce;
+    std::array<uint8_t, crypto_aead_xchacha20poly1305_ietf_NPUBBYTES> nonce{};
+};
+
+/// X25519 ratchet key pair; the secret is wiped on destruction.
+struct RatchetKeyPair {
+    dr::Pub pk{};
+    dr::Key sk{};
+    RatchetKeyPair() = default;
+    RatchetKeyPair(const RatchetKeyPair&) = default;
+    RatchetKeyPair& operator=(const RatchetKeyPair&) = default;
+    ~RatchetKeyPair() { sodium_memzero(sk.data(), sk.size()); }
 };
 
 class DoubleRatchet {
 public:
-    // Initialize with shared secret from initial key exchange
-    explicit DoubleRatchet(const std::array<uint8_t, crypto_kx_SESSIONKEYBYTES>& shared_secret);
-    
-    // Initialize with existing state (for persistence)
+    using SharedSecret = std::array<uint8_t, crypto_kx_SESSIONKEYBYTES>;
+
+    /// Generate a fresh X25519 ratchet key pair (e.g. the responder's
+    /// initial ratchet key, whose public half is sent in the handshake).
+    static RatchetKeyPair generate_keypair();
+
+    /// Initiator ("Alice"): knows the responder's ratchet public key.
+    static DoubleRatchet initiator(const SharedSecret& shared_secret,
+                                   const dr::Pub& remote_ratchet_public_key);
+
+    /// Responder ("Bob"): owns the ratchet key pair the initiator targets.
+    /// Cannot send until the first message from the initiator is decrypted.
+    static DoubleRatchet responder(const SharedSecret& shared_secret,
+                                   const RatchetKeyPair& own_ratchet_keypair);
+
+    /// Restore from a previously exported state (for persistence).
     explicit DoubleRatchet(const RatchetState& state);
-    
-    ~DoubleRatchet();
-    
-    // Core ratchet operations
-    RatchetMessage encrypt_message(const std::vector<uint8_t>& plaintext);
-    std::vector<uint8_t> decrypt_message(const RatchetMessage& message);
-    
+
+    DoubleRatchet(const DoubleRatchet&) = default;
+    DoubleRatchet& operator=(const DoubleRatchet&) = default;
+    DoubleRatchet(DoubleRatchet&&) = default;
+    DoubleRatchet& operator=(DoubleRatchet&&) = default;
+    ~DoubleRatchet() = default;  // RatchetState wipes itself
+
+    /// Encrypt; @p associated_data must match on the receiving side.
+    /// Throws std::runtime_error on failure; state is unchanged on failure.
+    RatchetMessage encrypt_message(const std::vector<uint8_t>& plaintext,
+                                   const std::vector<uint8_t>& associated_data = {});
+
+    /// Decrypt; throws std::runtime_error on any failure (forgery, replay,
+    /// too many skipped messages, malformed input). State is unchanged on
+    /// failure.
+    std::vector<uint8_t> decrypt_message(const RatchetMessage& message,
+                                         const std::vector<uint8_t>& associated_data = {});
+
     // State management
     RatchetState get_state() const;
     void set_state(const RatchetState& state);
-    
-    // Key management
+
+    /// Our current ratchet public key (DHs).
     std::array<uint8_t, crypto_kx_PUBLICKEYBYTES> get_public_key() const;
-    void set_remote_public_key(const std::array<uint8_t, crypto_kx_PUBLICKEYBYTES>& remote_pk);
-    
-    // Session management
+
     bool is_initialized() const;
+    /// Wipe all key material and return to the uninitialized state.
     void reset();
-    
-    // Skipped message management
+
     size_t get_skipped_message_count() const;
     void clear_skipped_messages();
-    
-    // Serialization for persistence
+
+    /// Versioned ("NDR2"), little-endian state blob. Contains secrets:
+    /// the caller must protect it at rest and wipe it after use.
     std::vector<uint8_t> serialize_state() const;
+    /// Strict parser; returns nullopt on any malformed or inconsistent input.
     static std::optional<DoubleRatchet> deserialize_state(const std::vector<uint8_t>& data);
 
 private:
+    DoubleRatchet() = default;
+
     RatchetState state_;
-    
-    // Internal ratchet operations
-    void perform_dh_ratchet();
-    void perform_symmetric_ratchet(bool is_sending);
-    std::array<uint8_t, crypto_aead_xchacha20poly1305_ietf_KEYBYTES> derive_chain_key(
-        const std::array<uint8_t, crypto_aead_xchacha20poly1305_ietf_KEYBYTES>& input_key,
-        const std::string& info
-    );
-    std::array<uint8_t, crypto_aead_xchacha20poly1305_ietf_KEYBYTES> derive_message_key(
-        const std::array<uint8_t, crypto_aead_xchacha20poly1305_ietf_KEYBYTES>& chain_key
-    );
-    
-    // Key derivation helpers
-    void derive_root_key(const std::array<uint8_t, crypto_scalarmult_BYTES>& dh_shared);
-    void derive_header_key();
-    void derive_chain_keys();
-    
-    // Message key management
-    std::optional<std::array<uint8_t, crypto_aead_xchacha20poly1305_ietf_KEYBYTES>> 
-    get_message_key(uint32_t message_number);
-    void store_skipped_message_key(uint32_t message_number, 
-                                  const std::array<uint8_t, crypto_aead_xchacha20poly1305_ietf_KEYBYTES>& key);
-    
-    // Utility functions
-    void generate_new_dh_keypair();
-    void zero_memory(void* ptr, size_t size);
+
+    static void dh_ratchet(RatchetState& s, const dr::Pub& remote_pub);
+    static void skip_message_keys(RatchetState& s, std::uint32_t until);
+    static std::vector<uint8_t> aead_open(const dr::Key& mk,
+                                          const RatchetMessage& message,
+                                          const std::vector<uint8_t>& associated_data);
 };
 
 // ===== DoubleRatchet inline implementation =====
 
-inline void DoubleRatchet::zero_memory(void* ptr, size_t size) {
-    volatile uint8_t* p = static_cast<volatile uint8_t*>(ptr);
-    for (size_t i = 0; i < size; ++i) p[i] = 0;
-}
-
-inline std::array<uint8_t, crypto_aead_xchacha20poly1305_ietf_KEYBYTES>
-DoubleRatchet::derive_chain_key(
-    const std::array<uint8_t, crypto_aead_xchacha20poly1305_ietf_KEYBYTES>& input_key,
-    const std::string& info
-) {
-    std::array<uint8_t, crypto_aead_xchacha20poly1305_ietf_KEYBYTES> out{};
-    if (crypto_generichash(out.data(), out.size(),
-            input_key.data(), input_key.size(),
-            reinterpret_cast<const unsigned char*>(info.data()), info.size()) != 0) {
-        throw std::runtime_error("derive_chain_key failed");
+inline RatchetKeyPair DoubleRatchet::generate_keypair() {
+    RatchetKeyPair kp;
+    if (crypto_kx_keypair(kp.pk.data(), kp.sk.data()) != 0) {
+        throw std::runtime_error("DR: key pair generation failed");
     }
-    return out;
+    return kp;
 }
 
-inline std::array<uint8_t, crypto_aead_xchacha20poly1305_ietf_KEYBYTES>
-DoubleRatchet::derive_message_key(
-    const std::array<uint8_t, crypto_aead_xchacha20poly1305_ietf_KEYBYTES>& chain_key
-) {
-    std::array<uint8_t, crypto_aead_xchacha20poly1305_ietf_KEYBYTES> out{};
-    if (crypto_generichash(out.data(), out.size(),
-            chain_key.data(), chain_key.size(),
-            reinterpret_cast<const unsigned char*>("nocturne-dr-msg"), sizeof("nocturne-dr-msg") - 1) != 0) {
-        throw std::runtime_error("derive_message_key failed");
+inline DoubleRatchet DoubleRatchet::initiator(const SharedSecret& shared_secret,
+                                              const dr::Pub& remote_ratchet_public_key) {
+    DoubleRatchet r;
+    RatchetState& s = r.state_;
+    dr::Key sk_root{};
+    dr::KeyWiper wipe_root(sk_root);
+    if (crypto_generichash(sk_root.data(), sk_root.size(),
+                           shared_secret.data(), shared_secret.size(),
+                           reinterpret_cast<const unsigned char*>(dr::kSkLabel),
+                           sizeof(dr::kSkLabel) - 1) != 0) {
+        throw std::runtime_error("DR: initial KDF failed");
     }
-    return out;
+    auto kp = generate_keypair();
+    s.dh_private_key = kp.sk;
+    s.dh_public_key = kp.pk;
+    s.dh_remote_public_key = remote_ratchet_public_key;
+
+    dr::Key dh_out{};
+    dr::KeyWiper wipe_dh(dh_out);
+    dr::x25519(dh_out, s.dh_private_key, remote_ratchet_public_key);
+    dr::kdf_rk(sk_root, dh_out, s.root_key, s.send_chain_key);
+    s.has_send_chain = true;
+    s.has_recv_chain = false;
+    s.is_initialized = true;
+    return r;
 }
 
-inline void DoubleRatchet::derive_root_key(const std::array<uint8_t, crypto_scalarmult_BYTES>& dh_shared) {
-    std::array<uint8_t, crypto_aead_xchacha20poly1305_ietf_KEYBYTES> mixed{};
-    std::vector<uint8_t> seed;
-    seed.insert(seed.end(), state_.root_key.begin(), state_.root_key.end());
-    seed.insert(seed.end(), dh_shared.begin(), dh_shared.end());
-    if (crypto_generichash(mixed.data(), mixed.size(), seed.data(), seed.size(),
-            reinterpret_cast<const unsigned char*>("nocturne-dr-root"), sizeof("nocturne-dr-root") - 1) != 0) {
-        throw std::runtime_error("derive_root_key failed");
+inline DoubleRatchet DoubleRatchet::responder(const SharedSecret& shared_secret,
+                                              const RatchetKeyPair& own_ratchet_keypair) {
+    dr::Pub derived{};
+    if (crypto_scalarmult_base(derived.data(), own_ratchet_keypair.sk.data()) != 0 ||
+        sodium_memcmp(derived.data(), own_ratchet_keypair.pk.data(), derived.size()) != 0) {
+        throw std::runtime_error("DR: responder key pair is inconsistent");
     }
-    state_.root_key = mixed;
-    derive_header_key();
-}
-
-inline void DoubleRatchet::derive_header_key() {
-    state_.header_key = derive_chain_key(state_.root_key, "nocturne-dr-header");
-}
-
-inline void DoubleRatchet::derive_chain_keys() {
-    state_.send_chain_key = derive_chain_key(state_.root_key, "nocturne-dr-send");
-    state_.recv_chain_key = derive_chain_key(state_.root_key, "nocturne-dr-recv");
-}
-
-inline void DoubleRatchet::generate_new_dh_keypair() {
-    crypto_kx_keypair(state_.dh_public_key.data(), state_.dh_private_key.data());
-}
-
-inline DoubleRatchet::DoubleRatchet(const std::array<uint8_t, crypto_kx_SESSIONKEYBYTES>& shared_secret) {
-    if (crypto_generichash(state_.root_key.data(), state_.root_key.size(),
-            shared_secret.data(), shared_secret.size(),
-            reinterpret_cast<const unsigned char*>("nocturne-dr-init"), sizeof("nocturne-dr-init") - 1) != 0) {
-        throw std::runtime_error("DoubleRatchet init KDF failed");
+    DoubleRatchet r;
+    RatchetState& s = r.state_;
+    if (crypto_generichash(s.root_key.data(), s.root_key.size(),
+                           shared_secret.data(), shared_secret.size(),
+                           reinterpret_cast<const unsigned char*>(dr::kSkLabel),
+                           sizeof(dr::kSkLabel) - 1) != 0) {
+        throw std::runtime_error("DR: initial KDF failed");
     }
-    generate_new_dh_keypair();
-    derive_header_key();
-    derive_chain_keys();
-    state_.is_initialized = true;
+    s.dh_private_key = own_ratchet_keypair.sk;
+    s.dh_public_key = own_ratchet_keypair.pk;
+    s.has_send_chain = false;
+    s.has_recv_chain = false;
+    s.is_initialized = true;
+    return r;
 }
 
-inline DoubleRatchet::DoubleRatchet(const RatchetState& state) {
-    state_ = state;
-}
-
-inline DoubleRatchet::~DoubleRatchet() {
-    zero_memory(state_.dh_private_key.data(), state_.dh_private_key.size());
-}
-
-inline void DoubleRatchet::set_remote_public_key(const std::array<uint8_t, crypto_kx_PUBLICKEYBYTES>& remote_pk) {
-    state_.dh_remote_public_key = remote_pk;
-}
+inline DoubleRatchet::DoubleRatchet(const RatchetState& state) : state_(state) {}
 
 inline std::array<uint8_t, crypto_kx_PUBLICKEYBYTES> DoubleRatchet::get_public_key() const {
     return state_.dh_public_key;
@@ -234,8 +398,8 @@ inline bool DoubleRatchet::is_initialized() const {
 }
 
 inline void DoubleRatchet::reset() {
-    RatchetState empty{};
-    state_ = empty;
+    state_.wipe();
+    state_ = RatchetState{};
 }
 
 inline RatchetState DoubleRatchet::get_state() const {
@@ -246,174 +410,6 @@ inline void DoubleRatchet::set_state(const RatchetState& state) {
     state_ = state;
 }
 
-inline void DoubleRatchet::perform_dh_ratchet() {
-    if (!state_.dh_remote_public_key.has_value()) {
-        throw std::runtime_error("DR: remote public key not set");
-    }
-    std::array<uint8_t, crypto_scalarmult_BYTES> dh1{};
-    if (crypto_scalarmult(dh1.data(), state_.dh_private_key.data(), state_.dh_remote_public_key->data()) != 0) {
-        throw std::runtime_error("DR: scalarmult failed (dh1)");
-    }
-    derive_root_key(dh1);
-    state_.recv_chain_count = 0;
-
-    generate_new_dh_keypair();
-    std::array<uint8_t, crypto_scalarmult_BYTES> dh2{};
-    if (crypto_scalarmult(dh2.data(), state_.dh_private_key.data(), state_.dh_remote_public_key->data()) != 0) {
-        throw std::runtime_error("DR: scalarmult failed (dh2)");
-    }
-    derive_root_key(dh2);
-    derive_chain_keys();
-    state_.send_chain_count = 0;
-}
-
-inline void DoubleRatchet::perform_symmetric_ratchet(bool is_sending) {
-    if (is_sending) {
-        // SECURITY: Prevent integer overflow - critical for nonce safety
-        if (state_.send_message_count == UINT32_MAX) {
-            throw std::runtime_error("DR: send message counter exhausted - rekeying required");
-        }
-        state_.send_message_key = derive_message_key(state_.send_chain_key);
-        state_.send_chain_key = derive_chain_key(state_.send_chain_key, "nocturne-dr-send-next");
-        state_.send_message_count++;
-    } else {
-        // SECURITY: Prevent integer overflow
-        if (state_.recv_message_count == UINT32_MAX) {
-            throw std::runtime_error("DR: recv message counter exhausted - rekeying required");
-        }
-        state_.recv_message_key = derive_message_key(state_.recv_chain_key);
-        state_.recv_chain_key = derive_chain_key(state_.recv_chain_key, "nocturne-dr-recv-next");
-        state_.recv_message_count++;
-    }
-}
-
-inline void DoubleRatchet::store_skipped_message_key(
-    uint32_t message_number,
-    const std::array<uint8_t, crypto_aead_xchacha20poly1305_ietf_KEYBYTES>& key
-) {
-    constexpr size_t MAX_SKIPPED = 128;
-    if (state_.skipped_message_keys.size() >= MAX_SKIPPED) {
-        state_.skipped_message_keys.erase(state_.skipped_message_keys.begin());
-    }
-    state_.skipped_message_keys[message_number] = key;
-}
-
-inline std::optional<std::array<uint8_t, crypto_aead_xchacha20poly1305_ietf_KEYBYTES>>
-DoubleRatchet::get_message_key(uint32_t message_number) {
-    auto it = state_.skipped_message_keys.find(message_number);
-    if (it == state_.skipped_message_keys.end()) return std::nullopt;
-    auto key = it->second;
-    state_.skipped_message_keys.erase(it);
-    return key;
-}
-
-inline RatchetMessage DoubleRatchet::encrypt_message(const std::vector<uint8_t>& plaintext) {
-    if (!state_.is_initialized) throw std::runtime_error("DR: not initialized");
-    if (!state_.dh_remote_public_key.has_value()) throw std::runtime_error("DR: remote key not set");
-    perform_symmetric_ratchet(true);
-
-    RatchetMessage m{};
-    m.dh_public_key = state_.dh_public_key;
-    m.prev_chain_count = state_.recv_chain_count;
-    m.message_count = state_.send_message_count;
-
-    // SECURITY: Use deterministic nonce derived from message count
-    // This provides defense-in-depth against RNG failures
-    std::array<uint8_t, 32> nonce_key{};
-    crypto_generichash(nonce_key.data(), nonce_key.size(),
-        state_.send_message_key.data(), state_.send_message_key.size(),
-        reinterpret_cast<const unsigned char*>("nocturne-nonce"), sizeof("nocturne-nonce") - 1);
-
-    // Derive nonce from message count and key
-    std::array<uint8_t, 8> counter_bytes{};
-    for (int i = 0; i < 8; ++i) {
-        counter_bytes[i] = static_cast<uint8_t>((static_cast<uint64_t>(m.message_count) >> (8 * i)) & 0xFF);
-    }
-    crypto_generichash(m.nonce.data(), m.nonce.size(),
-        counter_bytes.data(), counter_bytes.size(),
-        nonce_key.data(), nonce_key.size());
-
-    std::vector<uint8_t> aad;
-    aad.insert(aad.end(), m.dh_public_key.begin(), m.dh_public_key.end());
-    for (int i = 0; i < 4; ++i) aad.push_back(static_cast<uint8_t>((m.prev_chain_count >> (8 * i)) & 0xFF));
-    for (int i = 0; i < 4; ++i) aad.push_back(static_cast<uint8_t>((m.message_count >> (8 * i)) & 0xFF));
-
-    m.ciphertext.resize(plaintext.size() + crypto_aead_xchacha20poly1305_ietf_ABYTES);
-    unsigned long long ct_len = 0;
-    if (crypto_aead_xchacha20poly1305_ietf_encrypt(
-            m.ciphertext.data(), &ct_len,
-            plaintext.data(), plaintext.size(),
-            aad.data(), aad.size(),
-            nullptr,
-            m.nonce.data(), state_.send_message_key.data()) != 0) {
-        throw std::runtime_error("DR: aead encrypt failed");
-    }
-    m.ciphertext.resize(static_cast<size_t>(ct_len));
-    return m;
-}
-
-inline std::vector<uint8_t> DoubleRatchet::decrypt_message(const RatchetMessage& message) {
-    if (!state_.is_initialized) throw std::runtime_error("DR: not initialized");
-    if (!state_.dh_remote_public_key.has_value() || *state_.dh_remote_public_key != message.dh_public_key) {
-        set_remote_public_key(message.dh_public_key);
-        perform_dh_ratchet();
-    }
-
-    if (auto mk = get_message_key(message.message_count)) {
-        std::vector<uint8_t> aad;
-        aad.insert(aad.end(), message.dh_public_key.begin(), message.dh_public_key.end());
-        for (int i = 0; i < 4; ++i) aad.push_back(static_cast<uint8_t>((message.prev_chain_count >> (8 * i)) & 0xFF));
-        for (int i = 0; i < 4; ++i) aad.push_back(static_cast<uint8_t>((message.message_count >> (8 * i)) & 0xFF));
-
-        std::vector<uint8_t> pt(message.ciphertext.size() - crypto_aead_xchacha20poly1305_ietf_ABYTES);
-        unsigned long long pt_len = 0;
-        if (crypto_aead_xchacha20poly1305_ietf_decrypt(
-                pt.data(), &pt_len, nullptr,
-                message.ciphertext.data(), message.ciphertext.size(),
-                aad.data(), aad.size(),
-                message.nonce.data(), mk->data()) != 0) {
-            throw std::runtime_error("DR: aead decrypt failed (skipped)");
-        }
-        pt.resize(static_cast<size_t>(pt_len));
-        return pt;
-    }
-
-    // SECURITY: Enforce maximum message gap to prevent DoS attacks
-    constexpr uint32_t MAX_MESSAGE_GAP = 10000;
-    if (message.message_count > state_.recv_message_count) {
-        uint32_t gap = message.message_count - state_.recv_message_count;
-        if (gap > MAX_MESSAGE_GAP) {
-            throw std::runtime_error("DR: message gap too large - possible DoS attack");
-        }
-    }
-
-    while (state_.recv_message_count < message.message_count) {
-        auto mk = derive_message_key(state_.recv_chain_key);
-        store_skipped_message_key(state_.recv_message_count + 1, mk);
-        state_.recv_chain_key = derive_chain_key(state_.recv_chain_key, "nocturne-dr-recv-next");
-        state_.recv_message_count++;
-    }
-
-    perform_symmetric_ratchet(false);
-
-    std::vector<uint8_t> aad;
-    aad.insert(aad.end(), message.dh_public_key.begin(), message.dh_public_key.end());
-    for (int i = 0; i < 4; ++i) aad.push_back(static_cast<uint8_t>((message.prev_chain_count >> (8 * i)) & 0xFF));
-    for (int i = 0; i < 4; ++i) aad.push_back(static_cast<uint8_t>((message.message_count >> (8 * i)) & 0xFF));
-
-    std::vector<uint8_t> pt(message.ciphertext.size() - crypto_aead_xchacha20poly1305_ietf_ABYTES);
-    unsigned long long pt_len = 0;
-    if (crypto_aead_xchacha20poly1305_ietf_decrypt(
-            pt.data(), &pt_len, nullptr,
-            message.ciphertext.data(), message.ciphertext.size(),
-            aad.data(), aad.size(),
-            message.nonce.data(), state_.recv_message_key.data()) != 0) {
-        throw std::runtime_error("DR: aead decrypt failed");
-    }
-    pt.resize(static_cast<size_t>(pt_len));
-    return pt;
-}
-
 inline size_t DoubleRatchet::get_skipped_message_count() const {
     return state_.skipped_message_keys.size();
 }
@@ -422,54 +418,272 @@ inline void DoubleRatchet::clear_skipped_messages() {
     state_.skipped_message_keys.clear();
 }
 
+inline void DoubleRatchet::dh_ratchet(RatchetState& s, const dr::Pub& remote_pub) {
+    s.prev_send_count = s.send_message_count;
+    s.send_message_count = 0;
+    s.recv_message_count = 0;
+    s.dh_remote_public_key = remote_pub;
+
+    dr::Key dh_out{};
+    dr::KeyWiper wipe_dh(dh_out);
+    dr::x25519(dh_out, s.dh_private_key, remote_pub);
+    dr::kdf_rk(s.root_key, dh_out, s.root_key, s.recv_chain_key);
+    s.has_recv_chain = true;
+
+    auto kp = generate_keypair();
+    s.dh_private_key = kp.sk;
+    s.dh_public_key = kp.pk;
+
+    dr::x25519(dh_out, s.dh_private_key, remote_pub);
+    dr::kdf_rk(s.root_key, dh_out, s.root_key, s.send_chain_key);
+    s.has_send_chain = true;
+}
+
+inline void DoubleRatchet::skip_message_keys(RatchetState& s, std::uint32_t until) {
+    if (until <= s.recv_message_count) return;
+    if (static_cast<std::uint64_t>(until) - s.recv_message_count > dr::MAX_SKIP) {
+        throw std::runtime_error("DR: too many skipped messages");
+    }
+    if (!s.has_recv_chain) {
+        // No receiving chain yet: there is nothing that could have been sent
+        // on it, so a non-zero skip request is bogus.
+        throw std::runtime_error("DR: skip requested without a receiving chain");
+    }
+    const dr::Pub remote = s.dh_remote_public_key.value();
+    dr::Key mk{};
+    dr::KeyWiper wipe_mk(mk);
+    while (s.recv_message_count < until) {
+        dr::kdf_ck(s.recv_chain_key, s.recv_chain_key, mk);
+        if (s.skipped_message_keys.size() >= dr::MAX_SKIPPED_KEYS) {
+            s.skipped_message_keys.pop_front();
+        }
+        s.skipped_message_keys.emplace_back(remote, s.recv_message_count, mk);
+        ++s.recv_message_count;
+    }
+}
+
+inline std::vector<uint8_t> DoubleRatchet::aead_open(const dr::Key& mk,
+                                                     const RatchetMessage& message,
+                                                     const std::vector<uint8_t>& associated_data) {
+    constexpr std::size_t ABYTES = crypto_aead_xchacha20poly1305_ietf_ABYTES;
+    if (message.ciphertext.size() < ABYTES) {
+        throw std::runtime_error("DR: ciphertext too short");
+    }
+    const auto ad = dr::build_ad(associated_data, message.dh_public_key,
+                                 message.prev_chain_count, message.message_count);
+    const std::size_t pt_cap = message.ciphertext.size() - ABYTES;
+    std::vector<uint8_t> pt(pt_cap == 0 ? 1 : pt_cap);
+    unsigned long long pt_len = 0;
+    if (crypto_aead_xchacha20poly1305_ietf_decrypt(
+            pt.data(), &pt_len, nullptr,
+            message.ciphertext.data(), message.ciphertext.size(),
+            ad.data(), ad.size(),
+            message.nonce.data(), mk.data()) != 0) {
+        sodium_memzero(pt.data(), pt.size());
+        throw std::runtime_error("DR: message authentication failed");
+    }
+    pt.resize(static_cast<std::size_t>(pt_len));
+    return pt;
+}
+
+inline RatchetMessage DoubleRatchet::encrypt_message(const std::vector<uint8_t>& plaintext,
+                                                     const std::vector<uint8_t>& associated_data) {
+    if (!state_.is_initialized) throw std::runtime_error("DR: not initialized");
+    if (!state_.has_send_chain) {
+        throw std::runtime_error("DR: no sending chain (responder must receive first)");
+    }
+    if (state_.send_message_count == UINT32_MAX) {
+        throw std::runtime_error("DR: send counter exhausted");
+    }
+    if (plaintext.size() > SIZE_MAX - crypto_aead_xchacha20poly1305_ietf_ABYTES) {
+        throw std::runtime_error("DR: plaintext too large");
+    }
+
+    dr::Key next_ck{};
+    dr::Key mk{};
+    dr::KeyWiper wipe_next(next_ck);
+    dr::KeyWiper wipe_mk(mk);
+    dr::kdf_ck(state_.send_chain_key, next_ck, mk);
+
+    RatchetMessage m{};
+    m.dh_public_key = state_.dh_public_key;
+    m.prev_chain_count = state_.prev_send_count;
+    m.message_count = state_.send_message_count;
+    randombytes_buf(m.nonce.data(), m.nonce.size());
+
+    const auto ad = dr::build_ad(associated_data, m.dh_public_key,
+                                 m.prev_chain_count, m.message_count);
+    static const std::uint8_t kEmpty = 0;
+    const std::uint8_t* pt_ptr = plaintext.empty() ? &kEmpty : plaintext.data();
+
+    m.ciphertext.resize(plaintext.size() + crypto_aead_xchacha20poly1305_ietf_ABYTES);
+    unsigned long long ct_len = 0;
+    const int rc = crypto_aead_xchacha20poly1305_ietf_encrypt(
+        m.ciphertext.data(), &ct_len,
+        pt_ptr, plaintext.size(),
+        ad.data(), ad.size(),
+        nullptr,
+        m.nonce.data(), mk.data());
+    if (rc != 0) {
+        throw std::runtime_error("DR: AEAD encryption failed");
+    }
+    m.ciphertext.resize(static_cast<std::size_t>(ct_len));
+
+    // Commit only after successful encryption.
+    state_.send_chain_key = next_ck;
+    ++state_.send_message_count;
+    return m;
+}
+
+inline std::vector<uint8_t> DoubleRatchet::decrypt_message(const RatchetMessage& message,
+                                                           const std::vector<uint8_t>& associated_data) {
+    if (!state_.is_initialized) throw std::runtime_error("DR: not initialized");
+    if (message.ciphertext.size() < crypto_aead_xchacha20poly1305_ietf_ABYTES) {
+        throw std::runtime_error("DR: ciphertext too short");
+    }
+    // The sender never emits n == UINT32_MAX (its counter is exhausted
+    // first). prev_chain_count CAN legitimately be UINT32_MAX (a chain that
+    // ran to exhaustion before a DH ratchet); skip_message_keys handles it
+    // without overflow and MAX_SKIP still bounds the work.
+    if (message.message_count == UINT32_MAX) {
+        throw std::runtime_error("DR: message counter out of range");
+    }
+
+    // 1. A key skipped earlier? Delete it only after successful decryption.
+    for (auto it = state_.skipped_message_keys.begin();
+         it != state_.skipped_message_keys.end(); ++it) {
+        if (it->message_number == message.message_count &&
+            it->dh_public_key == message.dh_public_key) {
+            auto pt = aead_open(it->message_key, message, associated_data);
+            state_.skipped_message_keys.erase(it);
+            return pt;
+        }
+    }
+
+    // 2. Work on a copy; commit only once the AEAD tag verifies.
+    RatchetState s = state_;
+    if (!s.dh_remote_public_key.has_value() || *s.dh_remote_public_key != message.dh_public_key) {
+        if (s.has_recv_chain) {
+            skip_message_keys(s, message.prev_chain_count);
+        }
+        dh_ratchet(s, message.dh_public_key);
+    }
+    if (message.message_count < s.recv_message_count) {
+        throw std::runtime_error("DR: duplicate or expired message");
+    }
+    skip_message_keys(s, message.message_count);
+    if (!s.has_recv_chain) {
+        // Only reachable when the header repeats the responder's initial
+        // ratchet key to an initiator that has not received anything yet.
+        throw std::runtime_error("DR: no receiving chain for this ratchet key");
+    }
+
+    dr::Key mk{};
+    dr::KeyWiper wipe_mk(mk);
+    dr::kdf_ck(s.recv_chain_key, s.recv_chain_key, mk);
+    ++s.recv_message_count;
+
+    // Throws on failure: `s` is then discarded (and wiped), state_ untouched.
+    std::vector<uint8_t> pt = aead_open(mk, message, associated_data);
+
+    state_ = std::move(s);
+    return pt;
+}
+
 inline std::vector<uint8_t> DoubleRatchet::serialize_state() const {
+    // Layout (all integers little-endian):
+    //   "NDR2" | u8 flags (b0 initialized, b1 has_remote, b2 has_send, b3 has_recv)
+    //   | DHs.sk 32 | DHs.pk 32 | DHr 32 (zero if absent) | RK 32 | CKs 32 | CKr 32
+    //   | Ns u32 | Nr u32 | PN u32 | u32 skipped_count
+    //   | skipped_count x (dh 32 | n u32 | mk 32)
+    const auto& s = state_;
     std::vector<uint8_t> out;
-    auto append = [&](const uint8_t* p, size_t n){ out.insert(out.end(), p, p + n); };
-    append(state_.root_key.data(), state_.root_key.size());
-    append(state_.header_key.data(), state_.header_key.size());
-    append(state_.send_chain_key.data(), state_.send_chain_key.size());
-    append(state_.recv_chain_key.data(), state_.recv_chain_key.size());
-    append(state_.send_message_key.data(), state_.send_message_key.size());
-    append(state_.recv_message_key.data(), state_.recv_message_key.size());
-    append(reinterpret_cast<const uint8_t*>(&state_.send_chain_count), sizeof(state_.send_chain_count));
-    append(reinterpret_cast<const uint8_t*>(&state_.recv_chain_count), sizeof(state_.recv_chain_count));
-    append(reinterpret_cast<const uint8_t*>(&state_.send_message_count), sizeof(state_.send_message_count));
-    append(reinterpret_cast<const uint8_t*>(&state_.recv_message_count), sizeof(state_.recv_message_count));
-    append(state_.dh_public_key.data(), state_.dh_public_key.size());
-    append(state_.dh_private_key.data(), state_.dh_private_key.size());
-    uint8_t has_remote = state_.dh_remote_public_key.has_value() ? 1 : 0;
-    append(&has_remote, 1);
-    if (has_remote) append(state_.dh_remote_public_key->data(), state_.dh_remote_public_key->size());
+    out.reserve(4 + 1 + 6 * 32 + 16 + s.skipped_message_keys.size() * (32 + 4 + 32));
+    out.insert(out.end(), dr::kStateMagic, dr::kStateMagic + 4);
+    std::uint8_t flags = 0;
+    if (s.is_initialized) flags |= 0x01;
+    if (s.dh_remote_public_key.has_value()) flags |= 0x02;
+    if (s.has_send_chain) flags |= 0x04;
+    if (s.has_recv_chain) flags |= 0x08;
+    out.push_back(flags);
+    out.insert(out.end(), s.dh_private_key.begin(), s.dh_private_key.end());
+    out.insert(out.end(), s.dh_public_key.begin(), s.dh_public_key.end());
+    if (s.dh_remote_public_key.has_value()) {
+        out.insert(out.end(), s.dh_remote_public_key->begin(), s.dh_remote_public_key->end());
+    } else {
+        out.insert(out.end(), dr::PUB_BYTES, std::uint8_t{0});
+    }
+    out.insert(out.end(), s.root_key.begin(), s.root_key.end());
+    out.insert(out.end(), s.send_chain_key.begin(), s.send_chain_key.end());
+    out.insert(out.end(), s.recv_chain_key.begin(), s.recv_chain_key.end());
+    dr::put_u32le(out, s.send_message_count);
+    dr::put_u32le(out, s.recv_message_count);
+    dr::put_u32le(out, s.prev_send_count);
+    dr::put_u32le(out, static_cast<std::uint32_t>(s.skipped_message_keys.size()));
+    for (const auto& e : s.skipped_message_keys) {
+        out.insert(out.end(), e.dh_public_key.begin(), e.dh_public_key.end());
+        dr::put_u32le(out, e.message_number);
+        out.insert(out.end(), e.message_key.begin(), e.message_key.end());
+    }
     return out;
 }
 
 inline std::optional<DoubleRatchet> DoubleRatchet::deserialize_state(const std::vector<uint8_t>& data) {
-    RatchetState st{};
-    size_t off = 0;
-    auto need = [&](size_t n){ if (off + n > data.size()) throw std::runtime_error("DR: state truncated"); };
-    auto get = [&](void* dst, size_t n){ need(n); std::memcpy(dst, data.data() + off, n); off += n; };
+    constexpr std::size_t FIXED = 4 + 1 + 6 * 32 + 4 * 4;
+    constexpr std::size_t ENTRY = 32 + 4 + 32;
     try {
-        get(st.root_key.data(), st.root_key.size());
-        get(st.header_key.data(), st.header_key.size());
-        get(st.send_chain_key.data(), st.send_chain_key.size());
-        get(st.recv_chain_key.data(), st.recv_chain_key.size());
-        get(st.send_message_key.data(), st.send_message_key.size());
-        get(st.recv_message_key.data(), st.recv_message_key.size());
-        get(&st.send_chain_count, sizeof(st.send_chain_count));
-        get(&st.recv_chain_count, sizeof(st.recv_chain_count));
-        get(&st.send_message_count, sizeof(st.send_message_count));
-        get(&st.recv_message_count, sizeof(st.recv_message_count));
-        get(st.dh_public_key.data(), st.dh_public_key.size());
-        get(st.dh_private_key.data(), st.dh_private_key.size());
-        uint8_t has_remote = 0; get(&has_remote, 1);
-        if (has_remote) {
-            std::array<uint8_t, crypto_kx_PUBLICKEYBYTES> r{};
-            get(r.data(), r.size());
-            st.dh_remote_public_key = r;
-        }
+        if (data.size() < FIXED) return std::nullopt;
+        if (std::memcmp(data.data(), dr::kStateMagic, 4) != 0) return std::nullopt;
+        const std::uint8_t* p = data.data() + 4;
+        const std::uint8_t flags = *p++;
+        if ((flags & ~0x0Fu) != 0) return std::nullopt;
+        const bool initialized = (flags & 0x01) != 0;
+        const bool has_remote = (flags & 0x02) != 0;
+        const bool has_send = (flags & 0x04) != 0;
+        const bool has_recv = (flags & 0x08) != 0;
+        if (!initialized) return std::nullopt;
+        // Reachable combinations: responder-initial (0,0,0),
+        // initiator-initial (1,1,0), after first DH ratchet (1,1,1).
+        const bool valid_combo = (!has_remote && !has_send && !has_recv) ||
+                                 (has_remote && has_send && !has_recv) ||
+                                 (has_remote && has_send && has_recv);
+        if (!valid_combo) return std::nullopt;
+
+        RatchetState st{};
+        auto take = [&p](auto& arr) { std::memcpy(arr.data(), p, arr.size()); p += arr.size(); };
+        take(st.dh_private_key);
+        take(st.dh_public_key);
+        dr::Pub remote{};
+        take(remote);
+        take(st.root_key);
+        take(st.send_chain_key);
+        take(st.recv_chain_key);
+        st.send_message_count = dr::get_u32le(p); p += 4;
+        st.recv_message_count = dr::get_u32le(p); p += 4;
+        st.prev_send_count = dr::get_u32le(p); p += 4;
+        const std::uint32_t count = dr::get_u32le(p); p += 4;
+        if (count > dr::MAX_SKIPPED_KEYS) return std::nullopt;
+        if (data.size() != FIXED + static_cast<std::size_t>(count) * ENTRY) return std::nullopt;
+
+        if (has_remote) st.dh_remote_public_key = remote;
+        st.has_send_chain = has_send;
+        st.has_recv_chain = has_recv;
         st.is_initialized = true;
-        DoubleRatchet dr(st);
-        return dr;
+
+        // DHs.pk must match DHs.sk.
+        dr::Pub derived{};
+        if (crypto_scalarmult_base(derived.data(), st.dh_private_key.data()) != 0 ||
+            sodium_memcmp(derived.data(), st.dh_public_key.data(), derived.size()) != 0) {
+            return std::nullopt;
+        }
+        for (std::uint32_t i = 0; i < count; ++i) {
+            SkippedMessageKey e;
+            take(e.dh_public_key);
+            e.message_number = dr::get_u32le(p); p += 4;
+            take(e.message_key);
+            st.skipped_message_keys.push_back(std::move(e));
+        }
+        return DoubleRatchet(st);
     } catch (...) {
         return std::nullopt;
     }
@@ -494,15 +708,22 @@ public:
     ~RatchetSessionManager();
     
     // Session management
+    /// Create an initiator session targeting the peer's ratchet public key.
     std::string create_session(const std::array<uint8_t, crypto_kx_SESSIONKEYBYTES>& shared_secret,
                               const std::array<uint8_t, crypto_kx_PUBLICKEYBYTES>& remote_pk);
+
+    /// Create a responder session owning @p own_ratchet_keypair.
+    std::string create_responder_session(const std::array<uint8_t, crypto_kx_SESSIONKEYBYTES>& shared_secret,
+                                         const RatchetKeyPair& own_ratchet_keypair);
     
     bool has_session(const std::string& session_id) const;
     void remove_session(const std::string& session_id);
     
     // Message operations
-    RatchetMessage encrypt_message(const std::string& session_id, const std::vector<uint8_t>& plaintext);
-    std::vector<uint8_t> decrypt_message(const std::string& session_id, const RatchetMessage& message);
+    RatchetMessage encrypt_message(const std::string& session_id, const std::vector<uint8_t>& plaintext,
+                                   const std::vector<uint8_t>& associated_data = {});
+    std::vector<uint8_t> decrypt_message(const std::string& session_id, const RatchetMessage& message,
+                                         const std::vector<uint8_t>& associated_data = {});
     
     // Session information
     std::vector<SessionInfo> list_sessions() const;
@@ -666,9 +887,23 @@ inline std::string RatchetSessionManager::create_session(
     randombytes_buf(id_bytes.data(), id_bytes.size());
     std::string session_id = detail::dr_session_id_hex(id_bytes.data(), id_bytes.size());
 
-    auto dr = std::make_unique<DoubleRatchet>(shared_secret);
-    dr->set_remote_public_key(remote_pk);
-    sessions_[session_id] = std::move(dr);
+    sessions_[session_id] = std::make_unique<DoubleRatchet>(
+        DoubleRatchet::initiator(shared_secret, remote_pk));
+    return session_id;
+}
+
+inline std::string RatchetSessionManager::create_responder_session(
+    const std::array<uint8_t, crypto_kx_SESSIONKEYBYTES>& shared_secret,
+    const RatchetKeyPair& own_ratchet_keypair) {
+
+    std::lock_guard<std::mutex> lock(sessions_mutex_);
+
+    std::array<uint8_t, 16> id_bytes{};
+    randombytes_buf(id_bytes.data(), id_bytes.size());
+    std::string session_id = detail::dr_session_id_hex(id_bytes.data(), id_bytes.size());
+
+    sessions_[session_id] = std::make_unique<DoubleRatchet>(
+        DoubleRatchet::responder(shared_secret, own_ratchet_keypair));
     return session_id;
 }
 
@@ -687,23 +922,25 @@ inline void RatchetSessionManager::remove_session(const std::string& session_id)
 }
 
 inline RatchetMessage RatchetSessionManager::encrypt_message(
-    const std::string& session_id, const std::vector<uint8_t>& plaintext) {
+    const std::string& session_id, const std::vector<uint8_t>& plaintext,
+    const std::vector<uint8_t>& associated_data) {
     std::lock_guard<std::mutex> lock(sessions_mutex_);
     auto it = sessions_.find(session_id);
     if (it == sessions_.end()) {
         throw std::runtime_error("RatchetSessionManager: unknown session id");
     }
-    return it->second->encrypt_message(plaintext);
+    return it->second->encrypt_message(plaintext, associated_data);
 }
 
 inline std::vector<uint8_t> RatchetSessionManager::decrypt_message(
-    const std::string& session_id, const RatchetMessage& message) {
+    const std::string& session_id, const RatchetMessage& message,
+    const std::vector<uint8_t>& associated_data) {
     std::lock_guard<std::mutex> lock(sessions_mutex_);
     auto it = sessions_.find(session_id);
     if (it == sessions_.end()) {
         throw std::runtime_error("RatchetSessionManager: unknown session id");
     }
-    return it->second->decrypt_message(message);
+    return it->second->decrypt_message(message, associated_data);
 }
 
 inline std::vector<RatchetSessionManager::SessionInfo>
@@ -769,8 +1006,12 @@ inline bool RatchetSessionManager::serialize_session(
             std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
             if (!f) return false;
             auto blob = ratchet.serialize_state();
+            struct BlobWiper {
+                std::vector<uint8_t>& b;
+                ~BlobWiper() { if (!b.empty()) sodium_memzero(b.data(), b.size()); }
+            } wiper{blob};
             // Magic header + length + payload
-            const char magic[4] = {'D','R','S','1'};
+            const char magic[4] = {'D','R','S','2'};
             f.write(magic, 4);
             uint32_t n = static_cast<uint32_t>(blob.size());
             uint8_t lenbuf[4] = {
@@ -811,13 +1052,17 @@ RatchetSessionManager::deserialize_session(const std::string& session_id) {
         if (!f) return std::nullopt;
         char magic[4];
         f.read(magic, 4);
-        if (f.gcount() != 4 || std::memcmp(magic, "DRS1", 4) != 0) return std::nullopt;
+        if (f.gcount() != 4 || std::memcmp(magic, "DRS2", 4) != 0) return std::nullopt;
         uint8_t lenbuf[4];
         f.read(reinterpret_cast<char*>(lenbuf), 4);
         if (f.gcount() != 4) return std::nullopt;
         uint32_t n = detail::dr_read_u32_le(lenbuf);
-        if (n > 64u * 1024u) return std::nullopt; // sanity cap
+        if (n > 1024u * 1024u) return std::nullopt; // sanity cap
         std::vector<uint8_t> blob(n);
+        struct BlobWiper {
+            std::vector<uint8_t>& b;
+            ~BlobWiper() { if (!b.empty()) sodium_memzero(b.data(), b.size()); }
+        } wiper{blob};
         if (n > 0) {
             f.read(reinterpret_cast<char*>(blob.data()), static_cast<std::streamsize>(n));
             if (static_cast<uint32_t>(f.gcount()) != n) return std::nullopt;

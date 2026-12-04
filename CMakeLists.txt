@@ -382,6 +382,56 @@ if(BUILD_TESTS)
         )
         add_test(NAME protocol-integration-test COMMAND protocol-integration-test)
 
+        # Double Ratchet (header-only) — functional, adversarial and
+        # randomized-network end-to-end tests.
+        add_executable(double-ratchet-test
+            tests/protocol/test_double_ratchet.cpp
+        )
+        target_link_libraries(double-ratchet-test PRIVATE
+            Catch2::Catch2WithMain
+            ${SODIUM_LIBRARIES}
+        )
+        target_include_directories(double-ratchet-test PRIVATE
+            ${SODIUM_INCLUDE_DIRS}
+            ${CMAKE_CURRENT_SOURCE_DIR}/src
+        )
+        add_test(NAME double-ratchet-test COMMAND double-ratchet-test)
+
+        # Packet v4 header authentication + replay-DB semantics, exercised
+        # through the production encrypt/decrypt entry points.
+        add_executable(packet-security-test
+            tests/protocol/test_packet_security.cpp
+            src/core/side_channel.cpp
+            src/core/file_io.cpp
+            src/protocol/packet.cpp
+            src/protocol/messaging.cpp
+            src/security/inline/rate_limiter.cpp
+            src/security/inline/audit_logger.cpp
+            src/security/inline/memory_protection.cpp
+            src/security/inline/replay_db.cpp
+            src/pqc/kem/kem_interface.cpp
+            src/pqc/kem/kem_factory.cpp
+            src/pqc/sig/sig_interface.cpp
+            src/pqc/sig/sig_factory.cpp
+        )
+        target_link_libraries(packet-security-test PRIVATE
+            Catch2::Catch2WithMain
+            ${SODIUM_LIBRARIES}
+            ${CMAKE_DL_LIBS}
+        )
+        target_include_directories(packet-security-test PRIVATE
+            ${SODIUM_INCLUDE_DIRS}
+            ${CMAKE_CURRENT_SOURCE_DIR}/src
+        )
+        if(ENABLE_PQC)
+            target_include_directories(packet-security-test PRIVATE ${LIBOQS_INCLUDE_DIR})
+            target_link_libraries(packet-security-test PRIVATE ${LIBOQS_LIBRARY})
+            if(WIN32)
+                target_link_libraries(packet-security-test PRIVATE bcrypt)
+            endif()
+        endif()
+        add_test(NAME packet-security-test COMMAND packet-security-test)
+
         # SIEM connector network transport tests (P2.6) — UDP/TCP loopback
         # round-trip plus stub assertions for unwired transports.
         add_executable(security-siem-test
@@ -547,6 +597,26 @@ if(BUILD_TESTS)
     endif()
     if(ENABLE_PQC AND TARGET pqc-basic-test)
         install(TARGETS pqc-basic-test DESTINATION bin)
+    endif()
+
+    # CLI end-to-end tests: drive the real nocturne-kx binary (key
+    # generation, encrypt/decrypt, header tampering, signatures, replay DB,
+    # demos). Needs a POSIX shell and python3 for byte-level tampering.
+    if(TARGET nocturne-kx AND UNIX)
+        find_program(NOCTURNE_BASH bash)
+        find_package(Python3 COMPONENTS Interpreter QUIET)
+        if(NOCTURNE_BASH AND Python3_Interpreter_FOUND)
+            if(ENABLE_PQC)
+                set(_cli_e2e_pqc_flag --pqc)
+            else()
+                set(_cli_e2e_pqc_flag "")
+            endif()
+            add_test(NAME cli-e2e-test
+                     COMMAND ${NOCTURNE_BASH} ${CMAKE_CURRENT_SOURCE_DIR}/tests/e2e/cli_e2e.sh
+                             $<TARGET_FILE:nocturne-kx> ${_cli_e2e_pqc_flag})
+        else()
+            message(WARNING "bash/python3 not found: cli-e2e-test disabled")
+        endif()
     endif()
 endif()
 

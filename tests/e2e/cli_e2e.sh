@@ -1,0 +1,179 @@
+#!/usr/bin/env bash
+# End-to-end tests for the nocturne-kx CLI binary.
+#
+# Usage: cli_e2e.sh <path-to-nocturne-kx> [--pqc]
+#
+# Every check is hard: any unexpected success or failure exits non-zero.
+set -euo pipefail
+
+BIN="${1:?usage: cli_e2e.sh <nocturne-kx binary> [--pqc]}"
+PQC="${2:-}"
+BIN="$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")"
+
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/nocturne-e2e.XXXXXX")"
+trap 'rm -rf "$WORK"' EXIT
+cd "$WORK"
+export HOME="$WORK"   # keep the CLI's default ~/.nocturne state inside the sandbox
+
+PASS=0
+pass() { PASS=$((PASS + 1)); echo "  ok  - $1"; }
+fail() { echo "  FAIL - $1" >&2; exit 1; }
+
+# expect_fail <description> <pattern> <command...>
+# The command must exit non-zero and its combined output must match <pattern>.
+expect_fail() {
+    local desc="$1" pattern="$2"; shift 2
+    local out rc
+    set +e
+    out="$("$@" 2>&1)"; rc=$?
+    set -e
+    if [ "$rc" -eq 0 ]; then
+        fail "$desc: command unexpectedly succeeded"
+    fi
+    if ! grep -qiE "$pattern" <<<"$out"; then
+        echo "$out" >&2
+        fail "$desc: output did not match /$pattern/"
+    fi
+    pass "$desc"
+}
+
+# flip_byte <file> <offset>: XOR one byte with 0x01 in place.
+flip_byte() {
+    python3 - "$1" "$2" <<'PY'
+import sys
+path, off = sys.argv[1], int(sys.argv[2])
+data = bytearray(open(path, "rb").read())
+data[off] ^= 0x01
+open(path, "wb").write(bytes(data))
+PY
+}
+
+echo "== nocturne-kx CLI end-to-end tests =="
+
+# ---------------------------------------------------------------- demos
+"$BIN" dr-demo >dr.out 2>&1 || { cat dr.out; fail "dr-demo exit code"; }
+grep -q "all decrypted and verified" dr.out || fail "dr-demo did not verify messages"
+pass "dr-demo exchanges and verifies messages"
+
+"$BIN" hs-demo >/dev/null 2>&1 || fail "hs-demo"
+pass "hs-demo completes"
+
+# ---------------------------------------------------------------- keys
+"$BIN" gen-receiver keys >/dev/null
+"$BIN" gen-signer keys >/dev/null
+"$BIN" gen-signer mallory >/dev/null
+chmod 600 keys/*_sk.bin mallory/*_sk.bin
+head -c 32 /dev/urandom >mac.key
+printf 'The quick brown fox jumps over the lazy dog\n' >msg.txt
+
+# ---------------------------------------------------------------- basic round trip
+"$BIN" encrypt --rx-pk keys/receiver_x25519_pk.bin --aad "ctx" --in msg.txt --out c1.bin >/dev/null
+"$BIN" decrypt --rx-pk keys/receiver_x25519_pk.bin --rx-sk keys/receiver_x25519_sk.bin \
+    --in c1.bin --out p1.txt >/dev/null
+cmp -s msg.txt p1.txt || fail "unsigned round trip plaintext mismatch"
+pass "unsigned X25519 round trip"
+
+[ "$(head -c 1 c1.bin | od -An -tu1 | tr -d ' ')" = "4" ] || fail "wire version byte is not 4"
+pass "packets carry wire version 4"
+
+# ---------------------------------------------------------------- header authentication
+# Header layout: 0 version | 1 flags | 2..5 rotation_id | 6..37 eph_pk |
+#                38..61 nonce | 62..69 counter
+for spec in "2:rotation_id" "40:nonce" "62:counter" "69:counter-msb" "10:eph_pk"; do
+    off="${spec%%:*}"; name="${spec#*:}"
+    cp c1.bin t.bin
+    flip_byte t.bin "$off"
+    expect_fail "tampered $name is rejected" "auth|decrypt|fail" \
+        "$BIN" decrypt --rx-pk keys/receiver_x25519_pk.bin --rx-sk keys/receiver_x25519_sk.bin \
+        --in t.bin --out t.txt
+done
+cp c1.bin t.bin
+flip_byte t.bin $(( $(stat -c%s c1.bin) - 1 ))
+expect_fail "tampered ciphertext tag is rejected" "auth|decrypt|fail" \
+    "$BIN" decrypt --rx-pk keys/receiver_x25519_pk.bin --rx-sk keys/receiver_x25519_sk.bin \
+    --in t.bin --out t.txt
+[ ! -s t.txt ] || fail "plaintext written for a rejected packet"
+pass "no plaintext output on rejection"
+
+# Wrong receiver key
+"$BIN" gen-receiver other >/dev/null
+expect_fail "wrong receiver key is rejected" "auth|decrypt|fail" \
+    "$BIN" decrypt --rx-pk other/receiver_x25519_pk.bin --rx-sk other/receiver_x25519_sk.bin \
+    --in c1.bin --out t.txt
+
+# ---------------------------------------------------------------- signatures
+"$BIN" encrypt --rx-pk keys/receiver_x25519_pk.bin --sign-hsm-uri "file://$WORK/keys/sender_ed25519_sk.bin" \
+    --in msg.txt --out s1.bin >/dev/null
+"$BIN" decrypt --rx-pk keys/receiver_x25519_pk.bin --rx-sk keys/receiver_x25519_sk.bin \
+    --expect-signer keys/sender_ed25519_pk.bin --in s1.bin --out ps1.txt >/dev/null
+cmp -s msg.txt ps1.txt || fail "signed round trip plaintext mismatch"
+pass "signed round trip"
+
+expect_fail "unsigned packet rejected when a signer is pinned" "signature" \
+    "$BIN" decrypt --rx-pk keys/receiver_x25519_pk.bin --rx-sk keys/receiver_x25519_sk.bin \
+    --expect-signer keys/sender_ed25519_pk.bin --in c1.bin --out t.txt
+expect_fail "packet from a different signer is rejected" "signature" \
+    "$BIN" decrypt --rx-pk keys/receiver_x25519_pk.bin --rx-sk keys/receiver_x25519_sk.bin \
+    --expect-signer mallory/sender_ed25519_pk.bin --in s1.bin --out t.txt
+
+# ---------------------------------------------------------------- replay protection
+expect_fail "replay DB without a pinned signer fails closed" "ReplaySenderUnauthenticated|authenticated sender" \
+    "$BIN" decrypt --rx-pk keys/receiver_x25519_pk.bin --rx-sk keys/receiver_x25519_sk.bin \
+    --replay-db rx.db --mac-key mac.key --in c1.bin --out t.txt
+
+for i in 1 2 3; do
+    "$BIN" encrypt --rx-pk keys/receiver_x25519_pk.bin \
+        --sign-hsm-uri "file://$WORK/keys/sender_ed25519_sk.bin" \
+        --replay-db tx.db --mac-key mac.key --in msg.txt --out "r$i.bin" >/dev/null
+done
+dec_replay() {
+    "$BIN" decrypt --rx-pk keys/receiver_x25519_pk.bin --rx-sk keys/receiver_x25519_sk.bin \
+        --expect-signer keys/sender_ed25519_pk.bin --replay-db rx.db --mac-key mac.key \
+        --in "$1" --out "$2"
+}
+
+# A packet with a VALID signature from the pinned signer but an AEAD tag
+# that does not verify for this receiver (it was encrypted to another
+# receiver) and a high counter (5) must be rejected without advancing the
+# counter: the later counter-1 packet must still be accepted.
+for i in 1 2 3 4 5; do
+    "$BIN" encrypt --rx-pk other/receiver_x25519_pk.bin \
+        --sign-hsm-uri "file://$WORK/keys/sender_ed25519_sk.bin" \
+        --replay-db otx.db --mac-key mac.key --in msg.txt --out "o$i.bin" >/dev/null
+done
+expect_fail "signed packet failing AEAD is rejected" "AeadAuthFailed" dec_replay o5.bin t.txt
+[ ! -s t.txt ] || fail "plaintext written for an AEAD-rejected packet"
+
+# A corrupted packet is rejected at the signature check.
+cp r3.bin r3bad.bin
+flip_byte r3bad.bin $(( $(stat -c%s r3bad.bin) - 70 ))   # inside the signed ciphertext region
+expect_fail "corrupted signed packet rejected" "SignatureVerifyFailed" dec_replay r3bad.bin t.txt
+
+dec_replay r1.bin pr1.txt >/dev/null || fail "first delivery of r1 (counter must not have been burned)"
+cmp -s msg.txt pr1.txt || fail "replay-protected plaintext mismatch"
+pass "first delivery accepted"
+expect_fail "replayed packet rejected" "replay" dec_replay r1.bin t.txt
+dec_replay r3.bin pr3.txt >/dev/null || fail "r3 must still be accepted after the forged attempt"
+pass "counter not advanced by the rejected packet"
+expect_fail "older counter rejected after a newer one" "replay" dec_replay r2.bin t.txt
+expect_fail "replay rejected after process restart (persisted DB)" "replay" dec_replay r3.bin t.txt
+
+# ---------------------------------------------------------------- post-quantum path
+if [ "$PQC" = "--pqc" ]; then
+    "$BIN" gen-receiver pq --kem hybrid >/dev/null
+    "$BIN" encrypt --rx-pk pq/receiver_hybrid_pk.bin --kem hybrid --in msg.txt --out k1.bin >/dev/null
+    "$BIN" decrypt --rx-pk pq/receiver_hybrid_pk.bin --rx-sk pq/receiver_hybrid_sk.bin \
+        --in k1.bin --out pk1.txt >/dev/null
+    cmp -s msg.txt pk1.txt || fail "hybrid KEM round trip mismatch"
+    pass "hybrid X25519+ML-KEM-1024 round trip"
+
+    for off in 2 62; do
+        cp k1.bin t.bin
+        flip_byte t.bin "$off"
+        expect_fail "hybrid packet header byte $off tamper rejected" "auth|decrypt|fail" \
+            "$BIN" decrypt --rx-pk pq/receiver_hybrid_pk.bin --rx-sk pq/receiver_hybrid_sk.bin \
+            --in t.bin --out t.txt
+    done
+fi
+
+echo "== $PASS checks passed =="

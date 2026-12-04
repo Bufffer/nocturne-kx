@@ -2,7 +2,7 @@
 /// @brief Nocturne-KX packet wire format: data types and serialize /
 ///        deserialize free functions.
 ///
-/// The on-wire layout (current @c VERSION = 0x03):
+/// The on-wire layout (current @c VERSION = 0x04):
 ///
 /// @code
 ///   +------------------------------------------------------------+
@@ -223,5 +223,31 @@ constexpr void write_u64_le(Bytes& out, std::uint64_t v) {
 ///   No-throw on the protocol path; only `std::bad_alloc` from
 ///   variable-length field allocation can propagate (system fault).
 [[nodiscard]] Result<Packet> deserialize(BytesView in);
+
+/// @brief AEAD associated data for a packet (wire v4).
+///
+/// Authenticates every header field the receiver acts on, so none of
+/// them can be altered without failing the Poly1305 tag — even for
+/// unsigned packets:
+///
+/// @code
+///   "nocturne-pkt-aad-v4"
+///   | 1B version | 1B flags (signature bits masked out)
+///   | 4B LE rotation_id | 32B eph_pk | 24B nonce | 8B LE counter
+///   | if HasRatchet: 32B ratchet_pk
+///   | if HasPqcKem:  1B pqc_kem_type | 4B LE ct_len | ct
+///   | 4B LE aad_len | aad
+/// @endcode
+///
+/// The signature flag bits are masked because signatures are attached
+/// after encryption and cover the ciphertext themselves.
+///
+/// @pre  @p p satisfies the @ref Packet invariants (as produced by the
+///       encrypt path or returned by @ref deserialize); field sizes are
+///       bounded by the MAX_* caps so the u32 length prefixes cannot
+///       truncate.
+/// @par Thread safety: Pure function; no shared state.
+/// @par Exception safety: Only `std::bad_alloc` can propagate.
+[[nodiscard]] Bytes aead_associated_data(const Packet& p);
 
 }  // namespace nocturne

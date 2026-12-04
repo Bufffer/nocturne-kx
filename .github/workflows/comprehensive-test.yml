@@ -294,51 +294,39 @@ jobs:
         # Generate MAC key
         dd if=/dev/urandom of=replay-test/mac.key bs=32 count=1 2>/dev/null
 
-        # Encrypt with replay protection
-        "$BINARY" encrypt \
-          --rx-pk test-keys/receiver_x25519_pk.bin \
-          --replay-db replay-test/replay.db \
-          --mac-key replay-test/mac.key \
-          --in replay-message.txt \
-          --out replay-encrypted.bin
+        # Replay tracking requires an authenticated sender (wire v4): the
+        # packet is signed and the receiver pins the signer.
+        "$BINARY" encrypt           --rx-pk test-keys/receiver_x25519_pk.bin           --sign-hsm-uri "file://$(pwd)/test-keys/sender_ed25519_sk.bin"           --replay-db replay-test/tx.db           --mac-key replay-test/mac.key           --in replay-message.txt           --out replay-encrypted.bin
 
-        # First decryption should succeed
-        "$BINARY" decrypt \
-          --rx-pk test-keys/receiver_x25519_pk.bin \
-          --rx-sk test-keys/receiver_x25519_sk.bin \
-          --replay-db replay-test/replay.db \
-          --mac-key replay-test/mac.key \
-          --in replay-encrypted.bin \
-          --out replay-decrypted.txt
-
+        # First decryption must succeed
+        "$BINARY" decrypt           --rx-pk test-keys/receiver_x25519_pk.bin           --rx-sk test-keys/receiver_x25519_sk.bin           --expect-signer test-keys/sender_ed25519_pk.bin           --replay-db replay-test/rx.db           --mac-key replay-test/mac.key           --in replay-encrypted.bin           --out replay-decrypted.txt
+        diff replay-message.txt replay-decrypted.txt
         echo "First decryption: ✅"
 
-        # Second decryption should fail (replay attack)
-        set +e  # Temporarily allow errors
-        REPLAY_OUTPUT=$("$BINARY" decrypt \
-          --rx-pk test-keys/receiver_x25519_pk.bin \
-          --rx-sk test-keys/receiver_x25519_sk.bin \
-          --replay-db replay-test/replay.db \
-          --mac-key replay-test/mac.key \
-          --in replay-encrypted.bin \
-          --out replay-decrypted2.txt 2>&1)
+        # Second decryption must fail as a replay
+        set +e
+        REPLAY_OUTPUT=$("$BINARY" decrypt           --rx-pk test-keys/receiver_x25519_pk.bin           --rx-sk test-keys/receiver_x25519_sk.bin           --expect-signer test-keys/sender_ed25519_pk.bin           --replay-db replay-test/rx.db           --mac-key replay-test/mac.key           --in replay-encrypted.bin           --out replay-decrypted2.txt 2>&1)
         REPLAY_EXIT=$?
-        set -e  # Re-enable error checking
-
+        set -e
         if [ $REPLAY_EXIT -ne 0 ] && echo "$REPLAY_OUTPUT" | grep -qi "replay"; then
           echo "✅ Replay attack correctly detected"
         else
-          echo "⚠️  Replay detection behavior unclear (exit=$REPLAY_EXIT)"
+          echo "❌ Replay was not detected (exit=$REPLAY_EXIT)"
           echo "Output: $REPLAY_OUTPUT"
+          exit 1
         fi
 
-        # Check if replay DB was created
-        if [ -f replay-test/replay.db ]; then
-          echo "Replay DB size: $(stat -c%s replay-test/replay.db) bytes"
-          echo "✅ Replay DB created"
+        # Replay tracking without a pinned signer must fail closed
+        set +e
+        UNAUTH_OUTPUT=$("$BINARY" decrypt           --rx-pk test-keys/receiver_x25519_pk.bin           --rx-sk test-keys/receiver_x25519_sk.bin           --replay-db replay-test/rx.db           --mac-key replay-test/mac.key           --in replay-encrypted.bin           --out replay-decrypted3.txt 2>&1)
+        UNAUTH_EXIT=$?
+        set -e
+        if [ $UNAUTH_EXIT -ne 0 ] && echo "$UNAUTH_OUTPUT" | grep -q "ReplaySenderUnauthenticated"; then
+          echo "✅ Unauthenticated replay tracking refused"
+        else
+          echo "❌ Unauthenticated replay tracking was not refused (exit=$UNAUTH_EXIT)"
+          exit 1
         fi
-
-        echo "✅ Replay protection test completed"
 
     - name: Test 10 - Rate Limiting
       run: |

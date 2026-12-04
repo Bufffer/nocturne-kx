@@ -114,6 +114,38 @@ inline constexpr std::size_t MAX_CIPHERTEXT_SIZE = 1 * 1024 * 1024;  // 1 MiB
     return out;
 }
 
+[[nodiscard]] Bytes aead_associated_data(const Packet& p) {
+    static constexpr char kLabel[] = "nocturne-pkt-aad-v4";
+    const Flag flags = flag_from_byte(p.flags);
+    const std::uint8_t sig_mask =
+        static_cast<std::uint8_t>(~(FLAG_HAS_SIG | FLAG_HAS_PQC_SIG));
+
+    Bytes out;
+    out.reserve(sizeof(kLabel) - 1 + 1 + 1 + 4
+                + p.eph_pk.size() + p.nonce.size() + 8
+                + (p.ratchet_pk ? crypto_kx_PUBLICKEYBYTES : 0)
+                + 1 + 4 + p.pqc_kem_ct.size()
+                + 4 + p.aad.size());
+    out.insert(out.end(), kLabel, kLabel + sizeof(kLabel) - 1);
+    out.push_back(p.version);
+    out.push_back(static_cast<std::uint8_t>(p.flags & sig_mask));
+    write_u32_le(out, p.rotation_id);
+    out.insert(out.end(), p.eph_pk.begin(), p.eph_pk.end());
+    out.insert(out.end(), p.nonce.begin(), p.nonce.end());
+    write_u64_le(out, p.counter);
+    if (has_any(flags, Flag::HasRatchet) && p.ratchet_pk) {
+        out.insert(out.end(), p.ratchet_pk->begin(), p.ratchet_pk->end());
+    }
+    if (has_any(flags, Flag::HasPqcKem)) {
+        out.push_back(p.pqc_kem_type);
+        write_u32_le(out, static_cast<std::uint32_t>(p.pqc_kem_ct.size()));
+        out.insert(out.end(), p.pqc_kem_ct.begin(), p.pqc_kem_ct.end());
+    }
+    write_u32_le(out, static_cast<std::uint32_t>(p.aad.size()));
+    out.insert(out.end(), p.aad.begin(), p.aad.end());
+    return out;
+}
+
 [[nodiscard]] Result<Packet> deserialize(BytesView in) {
     Packet      p;
     std::size_t off = 0;
