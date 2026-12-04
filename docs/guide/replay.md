@@ -51,7 +51,17 @@ fails closed with `ReplaySenderUnauthenticated`.
 A stale counter is rejected before any decryption (read-only check). A
 new counter is recorded only **after** the AEAD tag verifies, so a
 forged or corrupted packet can never advance the stored counter. Counters
-are scoped per (receiver, session id).
+are scoped per (receiver, signer, session id).
+
+**Signer binding.** A signed packet carries its signer's identity (the
+Ed25519 public key and/or a 32-byte PQC key id) inside the AEAD
+associated data and the signed region. A receiver that pins a signer
+rejects packets bound to anyone else with `SignerBindingMismatch`, so a
+second correspondent the receiver also trusts cannot strip Alice's
+signature and re-sign her packet. That is what makes per-signer counters
+safe: several senders can share one receiver DB without blocking each
+other, and a packet always maps to the same counter scope no matter
+which subset of its signers the receiver pins.
 
 **Bidirectional separation in practice:** if Alice sends to Bob and Bob
 sends back to Alice, both counters are tracked independently under the

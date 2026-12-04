@@ -90,6 +90,7 @@ echo "meet at midnight" | ./build/nocturne-kx encrypt \
   --rx-pk ./keys/receiver_hybrid_pk.bin \
   --kem hybrid \
   --pqc-sign-key ./keys/sender_hybrid_sig_sk.bin \
+  --pqc-sign-pk ./keys/sender_hybrid_sig_pk.bin \
   --pqc-sig-type hybrid \
   --aad "session-7f3a" \
   --replay-db ./replay.db \

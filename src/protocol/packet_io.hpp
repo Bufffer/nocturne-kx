@@ -54,6 +54,13 @@ namespace nocturne::packet_io {
 /// flag bits cleared and the signature payload fields zeroed/empty,
 /// optionally followed by an opaque session-id binding.
 ///
+/// Both signers (classical and PQC) call this with both flags set, so
+/// they sign the same signature-free region, as documented in
+/// packet.hpp: either signature can be added, removed or verified
+/// without invalidating the other. (Previously the classical region kept
+/// the PQC signature, so a packet carrying both failed the classical
+/// verify.)
+///
 /// @param p                 Packet to derive the signing region from.
 ///                          Not modified.
 /// @param clear_classical   When true, clears @c FLAG_HAS_SIG and the
@@ -113,7 +120,7 @@ namespace nocturne::packet_io {
         return err(ErrorCode::HsmUnhealthy, "HSM is not healthy");
     }
     auto region = build_canonical_signing_region(p, /*clear_classical=*/true,
-                                                 /*clear_pqc=*/false,
+                                                 /*clear_pqc=*/true,
                                                  session_id);
     if (!region) {
         return std::unexpected{region.error()};
@@ -180,7 +187,7 @@ namespace nocturne::packet_io {
     }
     auto region = build_canonical_signing_region(p,
                                                  /*clear_classical=*/true,
-                                                 /*clear_pqc=*/false,
+                                                 /*clear_pqc=*/true,
                                                  session_id);
     if (!region) {
         return std::unexpected{region.error()};

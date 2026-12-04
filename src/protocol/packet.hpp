@@ -16,7 +16,13 @@
 ///   | if FLAG_HAS_RATCHET:                                       |
 ///   |   32B ratchet_pk                                           |
 ///   |                                                            |
-///   | if FLAG_HAS_PQC_KEM:                                       |
+///   | if FLAG_HAS_SIGNER_ED:                                     |
+///   |   32B signer_ed25519_pk (signer binding)                   |
+///   |                                                            |
+///   | if FLAG_HAS_SIGNER_PQC:                                    |
+///   |   32B signer_pqc_id    (see pqc_signer_id)                 |
+///   |                                                            |
+///   | if FLAG_HAS_PQC_KEM:                                    |
 ///   |   1B pqc_kem_type                                          |
 ///   |   4B LE pqc_kem_ct_len                                     |
 ///   |   N  pqc_kem_ct       (≤ MAX_PQC_KEM_CT_SIZE)              |
@@ -84,7 +90,10 @@ namespace nocturne {
 ///     @c pqc_kem_ct.size() ≤ MAX_PQC_KEM_CT_SIZE.
 ///   - @c (flags & HasPqcSig) implies @c !pqc_sig.empty() and
 ///     @c pqc_sig.size() ≤ MAX_PQC_SIG_SIZE.
-// Wire contract: the v3 layout hard-codes these libsodium sizes (32B
+///   - @c (flags & HasSignerEd) iff @c signer_ed25519_pk.has_value(), and
+///     @c (flags & HasSignerPqc) iff @c signer_pqc_id.has_value().
+///   - No flag bit outside @c KNOWN_FLAGS_MASK is set.
+// Wire contract: the v4 layout hard-codes these libsodium sizes (32B
 // X25519 pk, 24B XChaCha20 nonce, 64B Ed25519 sig). If a libsodium
 // upgrade ever changed them, serialized packets would silently become
 // incompatible — fail the build instead.
@@ -103,6 +112,12 @@ struct Packet {
     std::array<std::uint8_t, crypto_aead_xchacha20poly1305_ietf_NPUBBYTES>       nonce{};
     std::uint64_t                                                                counter{0};
     std::optional<std::array<std::uint8_t, crypto_kx_PUBLICKEYBYTES>>            ratchet_pk;
+    /// Signer binding: Ed25519 public key of the classical signer the packet
+    /// was encrypted for. Present iff @c FLAG_HAS_SIGNER_ED.
+    std::optional<std::array<std::uint8_t, crypto_sign_PUBLICKEYBYTES>>          signer_ed25519_pk;
+    /// Signer binding: @ref pqc_signer_id of the PQC signer the packet was
+    /// encrypted for. Present iff @c FLAG_HAS_SIGNER_PQC.
+    std::optional<std::array<std::uint8_t, 32>>                                  signer_pqc_id;
     /// PQC KEM type code, matching @c nocturne::pqc::KEMType.
     std::uint8_t                                                                 pqc_kem_type{0};
     Bytes                                                                        pqc_kem_ct;
@@ -125,6 +140,10 @@ struct Packet {
 struct PqcSignerConfig {
     pqc::SigType type;
     Bytes        secret_key;  ///< Raw bytes; size validated by SignatureFactory.
+    /// Matching public key. Required: the encrypt path binds
+    /// @ref pqc_signer_id of this key into the packet and verifies its own
+    /// signature against it, so a mismatched pair is rejected at encrypt.
+    Bytes        public_key;
 };
 
 /// @brief Caller-supplied parameters for the verify-side companion.
@@ -234,13 +253,17 @@ constexpr void write_u64_le(Bytes& out, std::uint64_t v) {
 ///   "nocturne-pkt-aad-v4"
 ///   | 1B version | 1B flags (signature bits masked out)
 ///   | 4B LE rotation_id | 32B eph_pk | 24B nonce | 8B LE counter
-///   | if HasRatchet: 32B ratchet_pk
-///   | if HasPqcKem:  1B pqc_kem_type | 4B LE ct_len | ct
+///   | if HasRatchet:   32B ratchet_pk
+///   | if HasSignerEd:  32B signer_ed25519_pk
+///   | if HasSignerPqc: 32B signer_pqc_id
+///   | if HasPqcKem:    1B pqc_kem_type | 4B LE ct_len | ct
 ///   | 4B LE aad_len | aad
 /// @endcode
 ///
 /// The signature flag bits are masked because signatures are attached
-/// after encryption and cover the ciphertext themselves.
+/// after encryption and cover the ciphertext themselves. The signer-
+/// binding bits and fields are NOT masked: they tie the ciphertext to the
+/// signer identity, so a packet cannot be re-signed by another key.
 ///
 /// @pre  @p p satisfies the @ref Packet invariants (as produced by the
 ///       encrypt path or returned by @ref deserialize); field sizes are
@@ -249,5 +272,18 @@ constexpr void write_u64_le(Bytes& out, std::uint64_t v) {
 /// @par Thread safety: Pure function; no shared state.
 /// @par Exception safety: Only `std::bad_alloc` can propagate.
 [[nodiscard]] Bytes aead_associated_data(const Packet& p);
+
+/// @brief Key id of a PQC signer, carried in @c Packet::signer_pqc_id.
+///
+/// @code
+///   BLAKE2b-256( "nocturne-pqc-signer-id-v1" | 1B sig_type
+///                | 4B LE pk_len | public_key )
+/// @endcode
+///
+/// The type byte and length prefix make the id unambiguous across schemes.
+/// @par Thread safety: Pure function; no shared state.
+/// @par Exception safety: noexcept (BLAKE2b over in-memory bytes).
+[[nodiscard]] std::array<std::uint8_t, 32> pqc_signer_id(pqc::SigType type,
+                                                        BytesView    public_key) noexcept;
 
 }  // namespace nocturne

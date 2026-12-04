@@ -66,9 +66,13 @@ struct EncryptOptions {
     /// (the KEM already supplies the ephemeral half).
     bool use_ratchet{false};
 
-    /// Optional classical Ed25519 signer. When set, the packet carries
-    /// @c FLAG_HAS_SIG and the receiver can pin the signer via
-    /// @c DecryptOptions::expected_signer_ed25519_pk.
+    /// Optional classical Ed25519 signer. When set, the packet is bound to
+    /// the signer's public key (@c FLAG_HAS_SIGNER_ED, inside the AEAD
+    /// associated data), carries @c FLAG_HAS_SIG, and the receiver can pin
+    /// the signer via @c DecryptOptions::expected_signer_ed25519_pk. The
+    /// HSM must report its public key (else @c HsmKeyNotFound), and a
+    /// public key that does not match the signing key is rejected with
+    /// @c SignerBindingMismatch.
     HSMInterface* signer{nullptr};
 
     /// Optional on-disk counter tracker. When set, the sender consumes
@@ -81,8 +85,10 @@ struct EncryptOptions {
     std::string session_id;
 
     /// Optional PQ signature config. When set, the packet additionally
-    /// carries @c FLAG_HAS_PQC_SIG. Orthogonal to @c signer — both can
-    /// be set together for a hybrid-signed packet.
+    /// carries @c FLAG_HAS_PQC_SIG and is bound to the signer's key id
+    /// (@c FLAG_HAS_SIGNER_PQC). @c PqcSignerConfig::public_key is
+    /// required (@c SignatureKeySizeMismatch otherwise) and must match the
+    /// secret key (@c SignerBindingMismatch otherwise).
     const PqcSignerConfig* pqc_signer{nullptr};
 };
 
@@ -91,9 +97,10 @@ struct EncryptOptions {
 /// All fields are optional; the default-constructed value verifies the
 /// AEAD tag and nothing else.
 struct DecryptOptions {
-    /// When set, require the packet to carry a classical Ed25519
-    /// signature and verify it against this public key. An unsigned
-    /// packet against a pinned signer is rejected.
+    /// When set, require the packet to be bound to this Ed25519 key
+    /// (@c FLAG_HAS_SIGNER_ED, else @c SignerBindingMismatch) and to carry
+    /// a valid classical signature by it. An unsigned packet against a
+    /// pinned signer is rejected.
     std::optional<std::array<std::uint8_t, crypto_sign_PUBLICKEYBYTES>>
         expected_signer_ed25519_pk;
 
@@ -102,10 +109,11 @@ struct DecryptOptions {
     /// pinned sender (@c expected_signer_ed25519_pk and/or
     /// @c pqc_verifier); otherwise decryption fails closed with
     /// @c ErrorCode::ReplaySenderUnauthenticated. Counters are scoped
-    /// per (receiver, session_id) and are advanced only after the AEAD
-    /// tag verifies. (Not per signer: signer identity is not yet bound
-    /// into the AEAD, so per-signer scopes would let a second trusted
-    /// signer replay a re-signed packet.)
+    /// per (receiver, signer binding, session_id) and are advanced only
+    /// after the AEAD tag verifies. The signer binding is the packet's
+    /// AEAD- and signature-covered signer identity, so independent
+    /// senders have independent counters and a packet cannot be re-signed
+    /// into another signer's scope.
     ReplayDB* replay_db{nullptr};
 
     /// Reject packets whose @c rotation_id is below this floor.
@@ -115,7 +123,9 @@ struct DecryptOptions {
     /// transcripts; opaque to the protocol.
     std::string session_id;
 
-    /// Optional PQ signature verifier. When set, require and verify
+    /// Optional PQ signature verifier. When set, require the packet to be
+    /// bound to this key (@c FLAG_HAS_SIGNER_PQC carrying its
+    /// @ref pqc_signer_id, else @c SignerBindingMismatch) and verify
     /// @c FLAG_HAS_PQC_SIG. Orthogonal to @c expected_signer_ed25519_pk.
     const PqcVerifierConfig* pqc_verifier{nullptr};
 };
@@ -149,6 +159,8 @@ struct DecryptOptions {
 /// @return Plaintext, or:
 ///         - @c ErrorCode::RateLimited,
 ///         - wire-format errors (2xx) from @ref deserialize,
+///         - @c ErrorCode::SignerBindingMismatch — packet not bound to
+///           the pinned signer identity,
 ///         - @c ErrorCode::SignatureMissing / @c SignatureVerifyFailed /
 ///           @c SignatureTypeMismatch — pinned-signer checks,
 ///         - @c ErrorCode::RotationStale — @c rotation_id below

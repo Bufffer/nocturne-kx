@@ -11,6 +11,7 @@
 
 #include "packet.hpp"
 
+#include <array>
 #include <cstdint>
 #include <cstring>
 
@@ -56,6 +57,20 @@ inline constexpr std::size_t MAX_CIPHERTEXT_SIZE = 1 * 1024 * 1024;  // 1 MiB
         return err(ErrorCode::PacketFlagInconsistent,
                    "flag set but signature missing");
     }
+    // Signer binding is strict in both directions: a field without its flag
+    // would be silently dropped from the wire while still looking bound in
+    // memory, so it is rejected rather than ignored.
+    if (has_any(flags, Flag::HasSignerEd) != p.signer_ed25519_pk.has_value()) {
+        return err(ErrorCode::PacketFlagInconsistent,
+                   "signer-ed flag and field disagree");
+    }
+    if (has_any(flags, Flag::HasSignerPqc) != p.signer_pqc_id.has_value()) {
+        return err(ErrorCode::PacketFlagInconsistent,
+                   "signer-pqc flag and field disagree");
+    }
+    if ((p.flags & static_cast<std::uint8_t>(~KNOWN_FLAGS_MASK)) != 0) {
+        return err(ErrorCode::PacketFlagInconsistent, "unknown flag bits set");
+    }
 
     Bytes out;
     out.reserve(
@@ -64,6 +79,8 @@ inline constexpr std::size_t MAX_CIPHERTEXT_SIZE = 1 * 1024 * 1024;  // 1 MiB
         + p.nonce.size()
         + 8
         + (p.ratchet_pk ? crypto_kx_PUBLICKEYBYTES : 0)
+        + (p.signer_ed25519_pk ? crypto_sign_PUBLICKEYBYTES : 0)
+        + (p.signer_pqc_id ? 32 : 0)
         + (has_any(flags, Flag::HasPqcKem) ? (1 + 4 + p.pqc_kem_ct.size()) : 0)
         + 4 + 4
         + p.aad.size()
@@ -80,6 +97,12 @@ inline constexpr std::size_t MAX_CIPHERTEXT_SIZE = 1 * 1024 * 1024;  // 1 MiB
 
     if (has_any(flags, Flag::HasRatchet)) {
         out.insert(out.end(), p.ratchet_pk->begin(), p.ratchet_pk->end());
+    }
+    if (has_any(flags, Flag::HasSignerEd)) {
+        out.insert(out.end(), p.signer_ed25519_pk->begin(), p.signer_ed25519_pk->end());
+    }
+    if (has_any(flags, Flag::HasSignerPqc)) {
+        out.insert(out.end(), p.signer_pqc_id->begin(), p.signer_pqc_id->end());
     }
 
     if (has_any(flags, Flag::HasPqcKem)) {
@@ -124,6 +147,7 @@ inline constexpr std::size_t MAX_CIPHERTEXT_SIZE = 1 * 1024 * 1024;  // 1 MiB
     out.reserve(sizeof(kLabel) - 1 + 1 + 1 + 4
                 + p.eph_pk.size() + p.nonce.size() + 8
                 + (p.ratchet_pk ? crypto_kx_PUBLICKEYBYTES : 0)
+                + crypto_sign_PUBLICKEYBYTES + 32
                 + 1 + 4 + p.pqc_kem_ct.size()
                 + 4 + p.aad.size());
     out.insert(out.end(), kLabel, kLabel + sizeof(kLabel) - 1);
@@ -135,6 +159,12 @@ inline constexpr std::size_t MAX_CIPHERTEXT_SIZE = 1 * 1024 * 1024;  // 1 MiB
     write_u64_le(out, p.counter);
     if (has_any(flags, Flag::HasRatchet) && p.ratchet_pk) {
         out.insert(out.end(), p.ratchet_pk->begin(), p.ratchet_pk->end());
+    }
+    if (has_any(flags, Flag::HasSignerEd) && p.signer_ed25519_pk) {
+        out.insert(out.end(), p.signer_ed25519_pk->begin(), p.signer_ed25519_pk->end());
+    }
+    if (has_any(flags, Flag::HasSignerPqc) && p.signer_pqc_id) {
+        out.insert(out.end(), p.signer_pqc_id->begin(), p.signer_pqc_id->end());
     }
     if (has_any(flags, Flag::HasPqcKem)) {
         out.push_back(p.pqc_kem_type);
@@ -218,6 +248,22 @@ inline constexpr std::size_t MAX_CIPHERTEXT_SIZE = 1 * 1024 * 1024;  // 1 MiB
         p.ratchet_pk = rpk;
     }
 
+    if (has_any(flags, Flag::HasSignerEd)) {
+        std::array<std::uint8_t, crypto_sign_PUBLICKEYBYTES> spk{};
+        if (auto s = get(spk.data(), spk.size()); !s) {
+            return std::unexpected{s.error()};
+        }
+        p.signer_ed25519_pk = spk;
+    }
+
+    if (has_any(flags, Flag::HasSignerPqc)) {
+        std::array<std::uint8_t, 32> sid{};
+        if (auto s = get(sid.data(), sid.size()); !s) {
+            return std::unexpected{s.error()};
+        }
+        p.signer_pqc_id = sid;
+    }
+
     if (has_any(flags, Flag::HasPqcKem)) {
         if (auto s = get(&p.pqc_kem_type, 1); !s) {
             return std::unexpected{s.error()};
@@ -247,6 +293,11 @@ inline constexpr std::size_t MAX_CIPHERTEXT_SIZE = 1 * 1024 * 1024;  // 1 MiB
 
     if (p.version != VERSION) {
         return err(ErrorCode::PacketUnknownVersion, "unsupported version");
+    }
+    // An unknown bit may announce a field this build does not parse; never
+    // guess its layout.
+    if ((p.flags & static_cast<std::uint8_t>(~KNOWN_FLAGS_MASK)) != 0) {
+        return err(ErrorCode::PacketFlagInconsistent, "unknown flag bits set");
     }
     if (aad_len > MAX_AAD_SIZE) {
         return err(ErrorCode::PacketFieldOversized,
@@ -302,6 +353,33 @@ inline constexpr std::size_t MAX_CIPHERTEXT_SIZE = 1 * 1024 * 1024;  // 1 MiB
     }
 
     return p;
+}
+
+std::array<std::uint8_t, 32> pqc_signer_id(pqc::SigType type, BytesView public_key) noexcept {
+    static constexpr char kLabel[] = "nocturne-pqc-signer-id-v1";
+    const std::uint8_t type_byte = static_cast<std::uint8_t>(type);
+    const std::uint32_t len = static_cast<std::uint32_t>(public_key.size());
+    const std::uint8_t len_le[4] = {
+        static_cast<std::uint8_t>(len & 0xff),
+        static_cast<std::uint8_t>((len >> 8) & 0xff),
+        static_cast<std::uint8_t>((len >> 16) & 0xff),
+        static_cast<std::uint8_t>((len >> 24) & 0xff),
+    };
+
+    std::array<std::uint8_t, 32> id{};
+    crypto_generichash_state st;
+    // BLAKE2b with a 32-byte output and no key cannot fail for in-range
+    // parameters; the return values are fixed at 0 by libsodium.
+    (void)crypto_generichash_init(&st, nullptr, 0, id.size());
+    (void)crypto_generichash_update(&st, reinterpret_cast<const unsigned char*>(kLabel),
+                                    sizeof(kLabel) - 1);
+    (void)crypto_generichash_update(&st, &type_byte, 1);
+    (void)crypto_generichash_update(&st, len_le, sizeof(len_le));
+    if (!public_key.empty()) {
+        (void)crypto_generichash_update(&st, public_key.data(), public_key.size());
+    }
+    (void)crypto_generichash_final(&st, id.data(), id.size());
+    return id;
 }
 
 }  // namespace nocturne

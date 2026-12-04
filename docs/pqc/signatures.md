@@ -68,13 +68,19 @@ rejects.
 canonical_bytes =
     [ver][flags][rotation_id][eph_pk OR zeros][nonce][counter]
     [optional ratchet_pk]
+    [optional signer_ed25519_pk]   (signer binding)
+    [optional signer_pqc_id]       (signer binding)
     [optional kem block]
     [aad_len][ct_len][aad][ct]
 ```
 
-Everything *before* the signature block. The KEM block (when present)
-is signed so an attacker can't swap a different ML-KEM ciphertext in
-without invalidating the signature.
+Everything *before* the signature blocks, with both signature flags
+cleared, so the classical and PQC signers sign the same bytes and either
+signature can be removed without invalidating the other. The KEM block
+(when present) is signed so an attacker can't swap a different ML-KEM
+ciphertext in without invalidating the signature. The signer-binding
+fields are both signed and part of the AEAD associated data, which is
+what stops a second trusted signer from re-signing a packet as their own.
 
 ## Failure modes
 
@@ -83,6 +89,7 @@ without invalidating the signature.
 | `SignatureMissing`          | `--expect-signer` or `--expect-pqc-signer` was set but the packet didn't carry the corresponding flag. |
 | `SignatureVerifyFailed`     | Signature failed to verify against the pinned PK. |
 | `SignatureTypeMismatch`     | Pinned signer expects one SigType; packet carries another. |
+| `SignerBindingMismatch`     | The signature is valid, but the packet is bound (inside the AEAD) to a different signer, e.g. another trusted party re-signed someone else's packet; or, at encrypt, the signer's public key does not match its signing key. |
 | `SignatureBackendFailure`   | liboqs internal failure (extremely rare). |
 
 ## HSM-backed Ed25519

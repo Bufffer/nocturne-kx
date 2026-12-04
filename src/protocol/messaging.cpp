@@ -96,13 +96,105 @@ class SecretGuard {
     return opts.expected_signer_ed25519_pk.has_value() || opts.pqc_verifier != nullptr;
 }
 
+/// Sender side: record the configured signer identities in the packet
+/// before encryption, so they become part of the AEAD associated data.
+/// Must run before @ref aead_associated_data is computed.
+[[nodiscard]] Status bind_signers(Packet& p, const EncryptOptions& opts) {
+    if (opts.signer != nullptr) {
+        if (!opts.signer->is_healthy()) {
+            return err(ErrorCode::HsmUnhealthy, "HSM is not healthy");
+        }
+        auto pk = opts.signer->get_public_key();
+        if (!pk.has_value()) {
+            return err(ErrorCode::HsmKeyNotFound,
+                       "signer public key unavailable; cannot bind signer");
+        }
+        p.flags |= FLAG_HAS_SIGNER_ED;
+        p.signer_ed25519_pk = *pk;
+    }
+    if (opts.pqc_signer != nullptr) {
+        std::size_t expected_pk = 0;
+        try {
+            expected_pk = pqc::SignatureFactory{}.create(opts.pqc_signer->type)->public_key_size();
+        } catch (const std::exception& e) {
+            return err(ErrorCode::SignatureTypeMismatch, e.what());
+        }
+        if (opts.pqc_signer->public_key.size() != expected_pk) {
+            return err(ErrorCode::SignatureKeySizeMismatch,
+                       "pqc signer public key size mismatch (expected " +
+                       std::to_string(expected_pk) + ", got " +
+                       std::to_string(opts.pqc_signer->public_key.size()) + ")");
+        }
+        p.flags |= FLAG_HAS_SIGNER_PQC;
+        p.signer_pqc_id = pqc_signer_id(opts.pqc_signer->type,
+                                        BytesView{opts.pqc_signer->public_key});
+    }
+    return ok();
+}
+
+/// Sender side: attach the configured signatures and verify each one
+/// against the bound public key. A signer whose key does not match the
+/// bound identity (misconfigured HSM, wrong pk file) is rejected here
+/// instead of producing packets every receiver would refuse.
+[[nodiscard]] Status attach_signatures(Packet& p, const EncryptOptions& opts) {
+    if (opts.signer != nullptr) {
+        if (auto s = packet_io::attach_classical_signature(
+                p, *opts.signer, opts.session_id); !s) {
+            return s;
+        }
+        if (!packet_io::verify_classical_signature(
+                p, *p.signer_ed25519_pk, opts.session_id)) {
+            return err(ErrorCode::SignerBindingMismatch,
+                       "signer public key does not match its signing key");
+        }
+    }
+    if (opts.pqc_signer != nullptr) {
+        if (auto s = packet_io::attach_pqc_signature(
+                p, *opts.pqc_signer, opts.session_id); !s) {
+            return s;
+        }
+        const PqcVerifierConfig self{opts.pqc_signer->type, opts.pqc_signer->public_key};
+        if (!packet_io::verify_pqc_signature(p, self, opts.session_id)) {
+            return err(ErrorCode::SignerBindingMismatch,
+                       "pqc signer public key does not match its secret key");
+        }
+    }
+    return ok();
+}
+
+/// Receiver side: every pinned signer must be the identity the packet is
+/// bound to. The binding fields are covered by the AEAD and by the
+/// signatures, so a packet re-signed by another trusted key fails here
+/// (and would fail the AEAD even if this check were skipped).
+[[nodiscard]] Status check_signer_binding(const Packet& p, const DecryptOptions& opts) {
+    if (opts.expected_signer_ed25519_pk.has_value()) {
+        if (!(p.flags & FLAG_HAS_SIGNER_ED) || !p.signer_ed25519_pk.has_value() ||
+            sodium_memcmp(p.signer_ed25519_pk->data(),
+                          opts.expected_signer_ed25519_pk->data(),
+                          crypto_sign_PUBLICKEYBYTES) != 0) {
+            return err(ErrorCode::SignerBindingMismatch,
+                       "packet is not bound to the pinned Ed25519 signer");
+        }
+    }
+    if (opts.pqc_verifier != nullptr) {
+        const auto id = pqc_signer_id(opts.pqc_verifier->type,
+                                      BytesView{opts.pqc_verifier->public_key});
+        if (!(p.flags & FLAG_HAS_SIGNER_PQC) || !p.signer_pqc_id.has_value() ||
+            sodium_memcmp(p.signer_pqc_id->data(), id.data(), id.size()) != 0) {
+            return err(ErrorCode::SignerBindingMismatch,
+                       "packet is not bound to the pinned PQC signer");
+        }
+    }
+    return ok();
+}
+
 /// Receive-side replay bookkeeping. `check()` is a read-only pre-filter
 /// run before any expensive crypto; `commit()` atomically records the
 /// counter and is called only after the AEAD tag has verified, so an
 /// unauthenticated packet can never move the stored counter.
 class ReplayGuard {
   public:
-    [[nodiscard]] Status init(const DecryptOptions& opts, std::string rid) {
+    [[nodiscard]] Status init(const DecryptOptions& opts, std::string rid, const Packet& p) {
         db_ = opts.replay_db;
         if (db_ == nullptr) {
             return ok();
@@ -113,10 +205,29 @@ class ReplayGuard {
                        "(pin an expected signer)");
         }
         rid_ = std::move(rid);
-        // Counters are scoped per (receiver, session) — deliberately NOT per
-        // signer. The signer identity is not bound into the AEAD, so a second
-        // trusted correspondent could strip a packet's signature and re-sign
-        // it; a per-signer scope would then accept the same packet again.
+        // Counters are scoped per (receiver, signer binding, session). The
+        // binding is taken from the packet, not from the receiver's pins:
+        // it is covered by the AEAD and by every signature, so it cannot be
+        // changed without failing authentication, and the same packet always
+        // lands in the same scope however the receiver is configured. A
+        // second trusted signer therefore cannot re-sign a packet into its
+        // own scope (check_signer_binding / the AEAD reject it), while
+        // independent senders no longer share one counter.
+        // Both components are fixed-length hex with a distinct prefix, so
+        // the encoding is unambiguous.
+        std::string sender;
+        if (p.signer_ed25519_pk.has_value()) {
+            sender += "e" + hexify(*p.signer_ed25519_pk);
+        }
+        if (p.signer_pqc_id.has_value()) {
+            sender += "q" + hexify(*p.signer_pqc_id);
+        }
+        // An unbound packet is rejected by check_signer_binding before
+        // check()/commit() run; sender_ stays empty and both refuse it
+        // rather than fall back to a scope shared by all senders.
+        if (!sender.empty()) {
+            sender_ = std::move(sender);
+        }
         // The session id is hex-encoded so arbitrary bytes (newline, ':',
         // '&', "-") cannot corrupt or collide in the ReplayDB key encoding.
         if (!opts.session_id.empty()) {
@@ -131,7 +242,11 @@ class ReplayGuard {
         if (db_ == nullptr) {
             return ok();
         }
-        const std::uint64_t last = db_->get_scoped(rid_, std::nullopt, session_);
+        if (!sender_.has_value()) {
+            return err(ErrorCode::SignerBindingMismatch,
+                       "packet carries no signer binding");
+        }
+        const std::uint64_t last = db_->get_scoped(rid_, sender_, session_);
         if (counter <= last) {
             return err(ErrorCode::ReplayDetected,
                        "replay detected: counter too small");
@@ -147,7 +262,11 @@ class ReplayGuard {
         if (db_ == nullptr) {
             return ok();
         }
-        if (!db_->advance_scoped(rid_, std::nullopt, session_, counter)) {
+        if (!sender_.has_value()) {
+            return err(ErrorCode::SignerBindingMismatch,
+                       "packet carries no signer binding");
+        }
+        if (!db_->advance_scoped(rid_, sender_, session_, counter)) {
             return err(ErrorCode::ReplayDetected,
                        "replay detected: counter already accepted");
         }
@@ -157,6 +276,7 @@ class ReplayGuard {
   private:
     ReplayDB*                  db_{nullptr};
     std::string                rid_;
+    std::optional<std::string> sender_;
     std::optional<std::string> session_;
 };
 
@@ -229,6 +349,10 @@ Result<Bytes> encrypt_packet(
     }
 
     p.aad = opts.aad;
+    // Signer identities go into the header before the AD is computed.
+    if (auto s = bind_signers(p, opts); !s) {
+        return std::unexpected{s.error()};
+    }
     const Bytes associated = aead_associated_data(p);
     auto ct = aead_encrypt_xchacha(*key, p.nonce, associated, plaintext);
     if (!ct) {
@@ -236,17 +360,8 @@ Result<Bytes> encrypt_packet(
     }
     p.ciphertext = std::move(*ct);
 
-    if (opts.signer != nullptr) {
-        if (auto s = packet_io::attach_classical_signature(
-                p, *opts.signer, opts.session_id); !s) {
-            return std::unexpected{s.error()};
-        }
-    }
-    if (opts.pqc_signer != nullptr) {
-        if (auto s = packet_io::attach_pqc_signature(
-                p, *opts.pqc_signer, opts.session_id); !s) {
-            return std::unexpected{s.error()};
-        }
+    if (auto s = attach_signatures(p, opts); !s) {
+        return std::unexpected{s.error()};
     }
 
     auto out = serialize(p);
@@ -276,7 +391,7 @@ Result<Bytes> decrypt_packet(
     Packet p = std::move(*parsed);
 
     ReplayGuard replay;
-    if (auto s = replay.init(opts, "rx:" + hexify(receiver_x25519_pk)); !s) {
+    if (auto s = replay.init(opts, "rx:" + hexify(receiver_x25519_pk), p); !s) {
         return std::unexpected{s.error()};
     }
 
@@ -291,6 +406,11 @@ Result<Bytes> decrypt_packet(
                 p, *opts.pqc_verifier, opts.session_id); !s) {
             return std::unexpected{s.error()};
         }
+    }
+    // A valid signature is not enough: the packet must also be bound to the
+    // pinned signer, otherwise it may be another sender's packet re-signed.
+    if (auto s = check_signer_binding(p, opts); !s) {
+        return std::unexpected{s.error()};
     }
 
     if (opts.min_rotation_id.has_value() && p.rotation_id < *opts.min_rotation_id) {
@@ -416,6 +536,10 @@ Result<Bytes> encrypt_packet_kem(
     }
 
     p.aad = opts.aad;
+    // Signer identities go into the header before the AD is computed.
+    if (auto s = bind_signers(p, opts); !s) {
+        return std::unexpected{s.error()};
+    }
     const Bytes associated = aead_associated_data(p);
     auto ct = aead_encrypt_xchacha(*key, p.nonce, associated, plaintext);
     if (!ct) {
@@ -423,17 +547,8 @@ Result<Bytes> encrypt_packet_kem(
     }
     p.ciphertext = std::move(*ct);
 
-    if (opts.signer != nullptr) {
-        if (auto s = packet_io::attach_classical_signature(
-                p, *opts.signer, opts.session_id); !s) {
-            return std::unexpected{s.error()};
-        }
-    }
-    if (opts.pqc_signer != nullptr) {
-        if (auto s = packet_io::attach_pqc_signature(
-                p, *opts.pqc_signer, opts.session_id); !s) {
-            return std::unexpected{s.error()};
-        }
+    if (auto s = attach_signatures(p, opts); !s) {
+        return std::unexpected{s.error()};
     }
 
     auto out = serialize(p);
@@ -494,7 +609,7 @@ Result<Bytes> decrypt_packet_kem(
     }
 
     ReplayGuard replay;
-    if (auto s = replay.init(opts, "rx-kem:" + hexify(pk_prefix)); !s) {
+    if (auto s = replay.init(opts, "rx-kem:" + hexify(pk_prefix), p); !s) {
         return std::unexpected{s.error()};
     }
 
@@ -509,6 +624,11 @@ Result<Bytes> decrypt_packet_kem(
                 p, *opts.pqc_verifier, opts.session_id); !s) {
             return std::unexpected{s.error()};
         }
+    }
+    // A valid signature is not enough: the packet must also be bound to the
+    // pinned signer, otherwise it may be another sender's packet re-signed.
+    if (auto s = check_signer_binding(p, opts); !s) {
+        return std::unexpected{s.error()};
     }
 
     if (opts.min_rotation_id.has_value() && p.rotation_id < *opts.min_rotation_id) {
