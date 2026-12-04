@@ -116,6 +116,9 @@ void ReplayDB::load() {
         if (raw.size() < 8 + npub.size() + 4 + ct_len) {
             throw std::runtime_error{"db truncated"};
         }
+        if (ct_len < crypto_aead_xchacha20poly1305_ietf_ABYTES) {
+            throw std::runtime_error{"db ciphertext too short"};
+        }
         const std::uint8_t* ct_ptr     = p;
         const std::uint64_t ver_plain  = file_version & ~(1ULL << 63);
 
@@ -150,7 +153,10 @@ void ReplayDB::load() {
             // audit-verify if they want to know about it.
         }
     }
-    version_ = file_version;
+    // Keep the plain counter: the MSB is only the on-disk "encrypted"
+    // marker. Storing it here made the next persist() authenticate the
+    // wrong version, so the file became undecryptable on the open after.
+    version_ = file_version & ~(1ULL << 63);
 }
 
 void ReplayDB::persist_unlocked() {
@@ -264,6 +270,33 @@ void ReplayDB::set_scoped(const std::string&                rx_hex,
     const auto key = make_scope_key(rx_hex, sender_pk_hex, session_id);
     m_[key] = v;
     persist_unlocked();
+}
+
+bool ReplayDB::advance_scoped(const std::string&                rx_hex,
+                              const std::optional<std::string>& sender_pk_hex,
+                              const std::optional<std::string>& session_id,
+                              std::uint64_t                      v)
+{
+    std::lock_guard<std::mutex> lk{mu_};
+    const auto key = make_scope_key(rx_hex, sender_pk_hex, session_id);
+    const auto it  = m_.find(key);
+    const bool existed = it != m_.end();
+    const std::uint64_t previous = existed ? it->second : 0;
+    if (v <= previous) {
+        return false;
+    }
+    m_[key] = v;
+    try {
+        persist_unlocked();
+    } catch (...) {
+        if (existed) {
+            m_[key] = previous;
+        } else {
+            m_.erase(key);
+        }
+        throw;
+    }
+    return true;
 }
 
 }  // namespace nocturne

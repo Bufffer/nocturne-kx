@@ -25,6 +25,7 @@ anything ≤ that". Nocturne extends it in two ways:
 ./build/nocturne-kx decrypt \
   --rx-pk ./keys/receiver_hybrid_pk.bin \
   --rx-sk ./keys/receiver_hybrid_sk.bin \
+  --expect-signer ./keys/sender_ed25519_pk.bin \
   --replay-db ./replay.db \
   --in msg.pkt --out plaintext
 # ok
@@ -33,15 +34,24 @@ anything ≤ that". Nocturne extends it in two ways:
 ./build/nocturne-kx decrypt \
   --rx-pk ./keys/receiver_hybrid_pk.bin \
   --rx-sk ./keys/receiver_hybrid_sk.bin \
+  --expect-signer ./keys/sender_ed25519_pk.bin \
   --replay-db ./replay.db \
   --in msg.pkt --out /dev/null
-# ReplayDetected: counter 1 <= last seen 1 for session 7f3a
+# ERR: ReplayDetected: replay detected: counter too small
 # exit 2
 ```
 
-The rejection happens before any decryption. The DB is read, the counter
-is compared, and the packet is dropped entirely if `counter <= last_seen`.
-No key material is loaded for a rejected packet.
+**A pinned sender is required.** Without `--expect-signer` (or
+`--expect-pqc-signer`) the sender is anonymous: anyone holding the
+receiver's public key can mint valid packets with any counter, so a
+replay DB would be meaningless and could be pushed to `2^64-1` to lock
+out legitimate traffic. `--replay-db` without a pinned signer therefore
+fails closed with `ReplaySenderUnauthenticated`.
+
+A stale counter is rejected before any decryption (read-only check). A
+new counter is recorded only **after** the AEAD tag verifies, so a
+forged or corrupted packet can never advance the stored counter. Counters
+are scoped per (receiver, session id).
 
 **Bidirectional separation in practice:** if Alice sends to Bob and Bob
 sends back to Alice, both counters are tracked independently under the

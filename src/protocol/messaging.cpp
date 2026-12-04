@@ -28,6 +28,7 @@
 #include <cstring>
 #include <exception>
 #include <iostream>
+#include <optional>
 #include <span>
 #include <string>
 #include <tuple>
@@ -83,6 +84,80 @@ class SecretGuard {
   private:
     std::uint8_t* ptr_;
     std::size_t   len_;
+};
+
+/// True when the receiver pinned at least one signer for this call.
+///
+/// Replay tracking is only meaningful for an authenticated sender: in
+/// unsigned mode anyone holding the receiver's public key can mint
+/// AEAD-valid packets with arbitrary counters, so the stored counter
+/// could be pushed to UINT64_MAX and lock out every legitimate sender.
+[[nodiscard]] bool has_pinned_sender(const DecryptOptions& opts) {
+    return opts.expected_signer_ed25519_pk.has_value() || opts.pqc_verifier != nullptr;
+}
+
+/// Receive-side replay bookkeeping. `check()` is a read-only pre-filter
+/// run before any expensive crypto; `commit()` atomically records the
+/// counter and is called only after the AEAD tag has verified, so an
+/// unauthenticated packet can never move the stored counter.
+class ReplayGuard {
+  public:
+    [[nodiscard]] Status init(const DecryptOptions& opts, std::string rid) {
+        db_ = opts.replay_db;
+        if (db_ == nullptr) {
+            return ok();
+        }
+        if (!has_pinned_sender(opts)) {
+            return err(ErrorCode::ReplaySenderUnauthenticated,
+                       "replay tracking requires an authenticated sender "
+                       "(pin an expected signer)");
+        }
+        rid_ = std::move(rid);
+        // Counters are scoped per (receiver, session) — deliberately NOT per
+        // signer. The signer identity is not bound into the AEAD, so a second
+        // trusted correspondent could strip a packet's signature and re-sign
+        // it; a per-signer scope would then accept the same packet again.
+        // The session id is hex-encoded so arbitrary bytes (newline, ':',
+        // '&', "-") cannot corrupt or collide in the ReplayDB key encoding.
+        if (!opts.session_id.empty()) {
+            session_ = "h:" + hexify(std::span{
+                reinterpret_cast<const std::uint8_t*>(opts.session_id.data()),
+                opts.session_id.size()});
+        }
+        return ok();
+    }
+
+    [[nodiscard]] Status check(std::uint64_t counter) {
+        if (db_ == nullptr) {
+            return ok();
+        }
+        const std::uint64_t last = db_->get_scoped(rid_, std::nullopt, session_);
+        if (counter <= last) {
+            return err(ErrorCode::ReplayDetected,
+                       "replay detected: counter too small");
+        }
+        if (counter - last > 1000) {
+            std::cerr << "WARNING: Large counter gap detected: "
+                      << last << " -> " << counter << std::endl;
+        }
+        return ok();
+    }
+
+    [[nodiscard]] Status commit(std::uint64_t counter) {
+        if (db_ == nullptr) {
+            return ok();
+        }
+        if (!db_->advance_scoped(rid_, std::nullopt, session_, counter)) {
+            return err(ErrorCode::ReplayDetected,
+                       "replay detected: counter already accepted");
+        }
+        return ok();
+    }
+
+  private:
+    ReplayDB*                  db_{nullptr};
+    std::string                rid_;
+    std::optional<std::string> session_;
 };
 
 }  // namespace
@@ -154,7 +229,8 @@ Result<Bytes> encrypt_packet(
     }
 
     p.aad = opts.aad;
-    auto ct = aead_encrypt_xchacha(*key, p.nonce, p.aad, plaintext);
+    const Bytes associated = aead_associated_data(p);
+    auto ct = aead_encrypt_xchacha(*key, p.nonce, associated, plaintext);
     if (!ct) {
         return std::unexpected{ct.error()};
     }
@@ -199,6 +275,11 @@ Result<Bytes> decrypt_packet(
     }
     Packet p = std::move(*parsed);
 
+    ReplayGuard replay;
+    if (auto s = replay.init(opts, "rx:" + hexify(receiver_x25519_pk)); !s) {
+        return std::unexpected{s.error()};
+    }
+
     if (opts.expected_signer_ed25519_pk.has_value()) {
         if (auto s = packet_io::verify_classical_signature(
                 p, *opts.expected_signer_ed25519_pk, opts.session_id); !s) {
@@ -216,18 +297,8 @@ Result<Bytes> decrypt_packet(
         return err(ErrorCode::RotationStale, "stale rotation_id: reject message");
     }
 
-    if (opts.replay_db != nullptr) {
-        const std::string rid = "rx:" + hexify(receiver_x25519_pk);
-        const std::uint64_t last = opts.replay_db->get(rid);
-        if (p.counter <= last) {
-            return err(ErrorCode::ReplayDetected,
-                       "replay detected: counter too small");
-        }
-        if (p.counter > last + 1000) {
-            std::cerr << "WARNING: Large counter gap detected: "
-                      << last << " -> " << p.counter << std::endl;
-        }
-        opts.replay_db->set(rid, p.counter);
+    if (auto s = replay.check(p.counter); !s) {
+        return std::unexpected{s.error()};
     }
 
     auto key = derive_rx_key_server(p.eph_pk, receiver_x25519_pk, receiver_x25519_sk);
@@ -257,14 +328,20 @@ Result<Bytes> decrypt_packet(
         side_channel::flush_cache_line(mixed->data());
     }
 
-    auto pt = aead_decrypt_xchacha(*key, p.nonce, p.aad, p.ciphertext);
+    const Bytes associated = aead_associated_data(p);
+    auto pt = aead_decrypt_xchacha(*key, p.nonce, associated, p.ciphertext);
     // key_guard wipes *key on every return below.
-
-    if (pt && pt->size() > 1024 * 1024) {
+    if (!pt) {
+        return pt;
+    }
+    if (pt->size() > 1024 * 1024) {
         return err(ErrorCode::PacketFieldOversized,
                    "decrypted plaintext too large");
     }
-
+    // Only an authenticated packet may advance the replay counter.
+    if (auto s = replay.commit(p.counter); !s) {
+        return std::unexpected{s.error()};
+    }
     return pt;
 }
 
@@ -339,7 +416,8 @@ Result<Bytes> encrypt_packet_kem(
     }
 
     p.aad = opts.aad;
-    auto ct = aead_encrypt_xchacha(*key, p.nonce, p.aad, plaintext);
+    const Bytes associated = aead_associated_data(p);
+    auto ct = aead_encrypt_xchacha(*key, p.nonce, associated, plaintext);
     if (!ct) {
         return std::unexpected{ct.error()};
     }
@@ -415,6 +493,11 @@ Result<Bytes> decrypt_packet_kem(
                    "rate limit exceeded for kem decryption operation");
     }
 
+    ReplayGuard replay;
+    if (auto s = replay.init(opts, "rx-kem:" + hexify(pk_prefix)); !s) {
+        return std::unexpected{s.error()};
+    }
+
     if (opts.expected_signer_ed25519_pk.has_value()) {
         if (auto s = packet_io::verify_classical_signature(
                 p, *opts.expected_signer_ed25519_pk, opts.session_id); !s) {
@@ -432,18 +515,8 @@ Result<Bytes> decrypt_packet_kem(
         return err(ErrorCode::RotationStale, "stale rotation_id: reject message");
     }
 
-    if (opts.replay_db != nullptr) {
-        const std::string rid = "rx-kem:" + hexify(pk_prefix);
-        const std::uint64_t last = opts.replay_db->get(rid);
-        if (p.counter <= last) {
-            return err(ErrorCode::ReplayDetected,
-                       "replay detected: counter too small");
-        }
-        if (p.counter > last + 1000) {
-            std::cerr << "WARNING: Large counter gap detected: "
-                      << last << " -> " << p.counter << std::endl;
-        }
-        opts.replay_db->set(rid, p.counter);
+    if (auto s = replay.check(p.counter); !s) {
+        return std::unexpected{s.error()};
     }
 
     pqc::KEMCiphertext ct;
@@ -472,12 +545,19 @@ Result<Bytes> decrypt_packet_kem(
     }
     SecretGuard key_guard{key->data(), key->size()};
 
-    auto pt = aead_decrypt_xchacha(*key, p.nonce, p.aad, p.ciphertext);
+    const Bytes associated = aead_associated_data(p);
+    auto pt = aead_decrypt_xchacha(*key, p.nonce, associated, p.ciphertext);
     // key_guard wipes *key on every return below.
-
-    if (pt && pt->size() > 1024 * 1024) {
+    if (!pt) {
+        return pt;
+    }
+    if (pt->size() > 1024 * 1024) {
         return err(ErrorCode::PacketFieldOversized,
                    "decrypted plaintext too large");
+    }
+    // Only an authenticated packet may advance the replay counter.
+    if (auto s = replay.commit(p.counter); !s) {
+        return std::unexpected{s.error()};
     }
     return pt;
 }

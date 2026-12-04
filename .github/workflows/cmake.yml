@@ -104,6 +104,16 @@ jobs:
       run: |
         ./nocturne-tests "[pqc-sig]"
 
+    # Double Ratchet (adversarial + randomized-network), packet v4 header
+    # authentication / replay-DB semantics, and the CLI end-to-end script.
+    # These guard the session-layer and replay fixes; a regression here is a
+    # security bug, so they are must-pass (not covered by `ctest || true`).
+    - name: Double Ratchet + packet security + CLI E2E (must pass)
+      working-directory: ${{github.workspace}}/build
+      run: |
+        ctest --output-on-failure -R '^(double-ratchet-test|packet-security-test|cli-e2e-test)$'
+        test "$(ctest -N -R '^(double-ratchet-test|packet-security-test|cli-e2e-test)$' | grep -c 'Test *#')" -eq 3
+
     # SoftHSM2 integration: drives nocturne::hsm::PKCS11HSM against the
     # libsofthsm2.so token initialised above. Proves the PKCS#11 path —
     # CKM_EC_EDWARDS_KEY_PAIR_GEN keygen, CKM_EDDSA sign, slot-by-label

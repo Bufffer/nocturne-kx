@@ -79,6 +79,7 @@ enum class ErrorCode : std::uint16_t {
     CounterGapTooLarge          = 502,  ///< Gap exceeds policy (advisory in most paths).
     ReplayDbCorrupt             = 503,  ///< On-disk DB failed structural validation.
     ReplayMacFailed             = 504,  ///< HMAC over DB contents didn't verify.
+    ReplaySenderUnauthenticated = 505,  ///< Replay tracking requested without sender authentication.
 
     // --- Key rotation / policy ----------------------------------------
     RotationStale               = 600,  ///< Packet's rotation_id < required minimum.
@@ -147,6 +148,7 @@ enum class ErrorCode : std::uint16_t {
         case ErrorCode::CounterGapTooLarge:          return "CounterGapTooLarge";
         case ErrorCode::ReplayDbCorrupt:             return "ReplayDbCorrupt";
         case ErrorCode::ReplayMacFailed:             return "ReplayMacFailed";
+        case ErrorCode::ReplaySenderUnauthenticated: return "ReplaySenderUnauthenticated";
         case ErrorCode::RotationStale:               return "RotationStale";
         case ErrorCode::RotationDualApprovalPending: return "RotationDualApprovalPending";
         case ErrorCode::RotationKeyExpired:          return "RotationKeyExpired";

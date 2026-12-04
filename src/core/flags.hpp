@@ -35,7 +35,11 @@ namespace nocturne {
 /// Bumped only when the wire layout changes in a backward-incompatible
 /// way. New optional fields are added via flag bits without a version
 /// bump (deserializer rejects unknown flag bits gracefully).
-inline constexpr std::uint8_t VERSION = 0x03;
+///
+/// v4: the AEAD associated data now authenticates the whole packet
+/// header (see @ref aead_associated_data), not only the caller's AAD.
+/// v3 packets are rejected with @c PacketUnknownVersion.
+inline constexpr std::uint8_t VERSION = 0x04;
 
 /// @brief Maximum accepted KEM ciphertext size (bytes).
 ///

@@ -914,42 +914,85 @@ int main(int argc, char** argv) {
             using namespace nocturne::transport;
             nocturne::check_sodium();
             std::cout << "Running Double Ratchet + transport demo...\n";
-            // Establish initial shared secret (simulate KX)
+            // Simulated key agreement: both sides end up with the same 32-byte
+            // secret (in production this comes from the authenticated handshake).
             auto a = gen_x25519(); auto b = gen_x25519();
-            std::array<uint8_t, crypto_kx_SESSIONKEYBYTES> rx{}, tx{};
-            if (crypto_kx_client_session_keys(rx.data(), tx.data(), a.pk.data(), a.sk.data(), b.pk.data()) != 0) throw std::runtime_error("kx fail");
-            DoubleRatchet dra(rx); DoubleRatchet drb(rx); // same seed for demo
-            dra.set_remote_public_key(drb.get_public_key());
-            drb.set_remote_public_key(dra.get_public_key());
+            std::array<uint8_t, crypto_kx_SESSIONKEYBYTES> a_rx{}, a_tx{}, b_rx{}, b_tx{};
+            if (crypto_kx_client_session_keys(a_rx.data(), a_tx.data(), a.pk.data(), a.sk.data(), b.pk.data()) != 0 ||
+                crypto_kx_server_session_keys(b_rx.data(), b_tx.data(), b.pk.data(), b.sk.data(), a.pk.data()) != 0) {
+                throw std::runtime_error("kx fail");
+            }
+            // a_tx == b_rx: use it as the DR shared secret on both ends.
+            auto bob_ratchet = DoubleRatchet::generate_keypair();
+            DoubleRatchet alice = DoubleRatchet::initiator(a_tx, bob_ratchet.pk);
+            DoubleRatchet bob   = DoubleRatchet::responder(b_rx, bob_ratchet);
+            sodium_memzero(a_rx.data(), a_rx.size()); sodium_memzero(a_tx.data(), a_tx.size());
+            sodium_memzero(b_rx.data(), b_rx.size()); sodium_memzero(b_tx.data(), b_tx.size());
+            const std::vector<uint8_t> session_ad = {'d','r','-','d','e','m','o'};
 
-            // Transport sessions
+            // DR header travels in the frame AAD: dh_pk(32) | pn(4 LE) | n(4 LE) | nonce(24).
+            auto pack_header = [](const RatchetMessage& m) {
+                Bytes h(m.dh_public_key.begin(), m.dh_public_key.end());
+                for (int i = 0; i < 4; ++i) h.push_back(static_cast<uint8_t>(m.prev_chain_count >> (8 * i)));
+                for (int i = 0; i < 4; ++i) h.push_back(static_cast<uint8_t>(m.message_count >> (8 * i)));
+                h.insert(h.end(), m.nonce.begin(), m.nonce.end());
+                return h;
+            };
+            auto unpack = [](const DataPayload& d) {
+                if (d.aad.size() != 32 + 4 + 4 + 24) throw std::runtime_error("bad DR header");
+                RatchetMessage m{};
+                std::memcpy(m.dh_public_key.data(), d.aad.data(), 32);
+                m.prev_chain_count = dr::get_u32le(d.aad.data() + 32);
+                m.message_count    = dr::get_u32le(d.aad.data() + 36);
+                std::memcpy(m.nonce.data(), d.aad.data() + 40, 24);
+                m.ciphertext = d.ciphertext;
+                return m;
+            };
+
+            // MemoryTransport delivers DATA synchronously inside send(). Retries are
+            // deliberately not pumped: the loopback transport re-delivers frames
+            // to on_data, and the ratchet (correctly) rejects duplicates.
             Session sa(1, FeatureSet{}), sb(2, FeatureSet{});
             MemoryTransport ta(sa), tb(sb); ta.set_peer(&tb); tb.set_peer(&ta);
+            ta.send(sa.make_negotiate());
 
-            // Negotiate
-            ta.send(sa.make_negotiate()); tb.pump_retries();
-
-            // Set receive handler to decrypt
+            std::vector<std::vector<uint8_t>> got_by_bob, got_by_alice;
+            std::string failure;
             tb.set_on_data([&](const DataPayload& d){
-                try {
-                    RatchetMessage msg{};
-                    // For demo, pack dra header into aad and DR ciphertext directly
-                    // Normally, you would serialize RatchetMessage separately.
-                    msg.dh_public_key = dra.get_public_key();
-                    msg.prev_chain_count = 0; msg.message_count = 1; msg.ciphertext = d.ciphertext;
-                    std::vector<uint8_t> pt = drb.decrypt_message(msg);
-                    (void)pt;
-                } catch(...) {}
+                try { got_by_bob.push_back(bob.decrypt_message(unpack(d), session_ad)); }
+                catch (const std::exception& e) { failure = std::string("bob: ") + e.what(); }
+            });
+            ta.set_on_data([&](const DataPayload& d){
+                try { got_by_alice.push_back(alice.decrypt_message(unpack(d), session_ad)); }
+                catch (const std::exception& e) { failure = std::string("alice: ") + e.what(); }
             });
 
-            // Encrypt one message and send
-            std::vector<uint8_t> pt = {1,2,3,4};
-            auto rm = dra.encrypt_message(pt);
-            Bytes aad; // could include rm headers
-            Frame f = sa.make_data(aad, rm.ciphertext);
-            ta.send(f);
-            tb.pump_retries();
-            std::cout << "  ✓ Transport data sent with seq and ACK/NAK handling\n";
+            // Three round trips => several DH ratchet steps in both directions.
+            std::vector<std::vector<uint8_t>> sent_by_alice, sent_by_bob;
+            for (uint8_t round = 0; round < 3; ++round) {
+                std::vector<uint8_t> pa = {'A', round, 1};
+                std::vector<uint8_t> pa2 = {'A', round, 2};
+                for (const auto& p : {pa, pa2}) {
+                    auto m = alice.encrypt_message(p, session_ad);
+                    ta.send(sa.make_data(pack_header(m), m.ciphertext));
+                    sent_by_alice.push_back(p);
+                }
+                std::vector<uint8_t> pb = {'B', round};
+                auto m = bob.encrypt_message(pb, session_ad);
+                tb.send(sb.make_data(pack_header(m), m.ciphertext));
+                sent_by_bob.push_back(pb);
+            }
+
+            if (!failure.empty()) {
+                std::cerr << "  ✗ Double Ratchet decryption failed: " << failure << "\n";
+                return 1;
+            }
+            if (got_by_bob != sent_by_alice || got_by_alice != sent_by_bob) {
+                std::cerr << "  ✗ Double Ratchet plaintext mismatch\n";
+                return 1;
+            }
+            std::cout << "  ✓ " << sent_by_alice.size() + sent_by_bob.size()
+                      << " messages exchanged over the transport, all decrypted and verified\n";
             return 0;
         }
 
