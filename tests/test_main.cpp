@@ -315,7 +315,7 @@ TEST_CASE("PQC signature roundtrip on encrypt_packet", "[pqc-sig]") {
         INFO("sig type: " << label);
         auto scheme = nocturne::pqc::SignatureFactory{}.create(st);
         auto kp = scheme->generate_keypair();
-        nocturne::PqcSignerConfig signer{st, kp.secret_key};
+        nocturne::PqcSignerConfig signer{st, kp.secret_key, kp.public_key};
 
         auto packet = encrypt_packet(receiver.pk, pt,
             EncryptOptions{.aad = aad, .pqc_signer = &signer});
@@ -368,7 +368,7 @@ TEST_CASE("PQC signature roundtrip on encrypt_packet_kem (full hybrid)", "[pqc-s
     auto sig_type = nocturne::pqc::SigType::HYBRID_ED25519_MLDSA87;
     auto scheme   = nocturne::pqc::SignatureFactory{}.create(sig_type);
     auto sig_kp   = scheme->generate_keypair();
-    nocturne::PqcSignerConfig signer{sig_type, sig_kp.secret_key};
+    nocturne::PqcSignerConfig signer{sig_type, sig_kp.secret_key, sig_kp.public_key};
 
     nocturne::Bytes pt = {0x01, 0x02, 0x03, 0x04};
     auto packet = encrypt_packet_kem(

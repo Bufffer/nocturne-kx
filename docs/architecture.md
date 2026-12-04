@@ -28,7 +28,7 @@ AEAD, signing, replay-DB write, and audit-log entry into a transaction.
 | `nocturne-kx.cpp`                    | CLI dispatch; inline `FileHSM` + `PKCS11HSM` adapters; `encrypt`/`decrypt` flow.   |
 | `src/core/result.hpp` · `error.hpp`  | `Result&lt;T&gt;` + typed `ErrorCode`, wire/SIEM contract; numbers are stable.          |
 | `src/core/byte_span.hpp`             | `BytesView` / `MutableBytesView` (ptr+size collapsed via P6.3).                   |
-| `src/protocol/packet.{hpp,cpp}`      | v3 wire format. Compile-time sanity checks via `static_assert`.                   |
+| `src/protocol/packet.{hpp,cpp}`      | v4 wire format. Compile-time sanity checks via `static_assert`.                   |
 | `src/protocol/messaging.{hpp,cpp}`   | `encrypt_packet`, `decrypt_packet`, `*_kem` siblings. Single point of policy.     |
 | `src/protocol/{kdf,aead,signing}.hpp`| Tight wrappers over libsodium primitives. All return `Result&lt;T&gt;`.                  |
 | `src/pqc/kem/`                       | `KEMInterface` + `KEMFactory` + `HybridKEM` + ML-KEM-1024 wrapper.                  |
@@ -53,7 +53,7 @@ Sender side:
 2. `combine_secrets(NOCTURNE_PROTOCOL_VERSION=4)` runs the SP 800-56C R2 KDF over `x25519_ss || mlkem_ss`.
 3. The combined secret keys `aead.hpp`'s XChaCha20-Poly1305 over plaintext + AAD; output carries a 16 B Poly1305 tag.
 4. `SignatureFactory` signs the canonical-bytes head; the resulting signature lives in the packet's trailing block.
-5. `packet.cpp::serialize` writes the v3 wire format. Every step returns `Result<T>`; the first typed error short-circuits the chain.
+5. `packet.cpp::serialize` writes the v4 wire format. Every step returns `Result<T>`; the first typed error short-circuits the chain.
 
 The receiver runs the dual in reverse: `deserialize` first, then `peek`
 at the flags byte to pick the KEM mode, then `decapsulate` + `decrypt` +

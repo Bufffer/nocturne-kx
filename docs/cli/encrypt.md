@@ -19,7 +19,7 @@ nocturne-kx encrypt \
   [--aad <string>]
   [--rotation-id <u32>]
   [--ratchet]
-  [--pqc-sign-key <file> --pqc-sig-type ed25519|hybrid|mldsa]
+  [--pqc-sign-key <file> --pqc-sign-pk <file> --pqc-sig-type ed25519|hybrid|mldsa]
   --in <plaintext> --out <packet>
   [--replay-db <path>]
   [--mac-key <file>]
@@ -43,6 +43,7 @@ nocturne-kx encrypt \
 | `--rotation-id`       | `0`     | Key-rotation counter. Receiver enforces `--min-rotation` floor. |
 | `--ratchet`           | off     | Mix an ephemeral DH share into the AEAD key for forward secrecy. |
 | `--pqc-sign-key`      | unset   | Path to a PQ signer SK file (matches `--pqc-sig-type`'s SK size). |
+| `--pqc-sign-pk`       | unset   | Matching PQ signer PK file. Required with `--pqc-sign-key`; its key id is bound into the packet, and a PK that does not match the SK is refused (`SignerBindingMismatch`). |
 | `--pqc-sig-type`      | unset   | PQ signature algorithm. Required if `--pqc-sign-key` is set. |
 | `--replay-db`         | unset   | On-disk replay database. Counter increments per packet. |
 | `--mac-key`           | unset   | MAC key file for `--replay-db`. Recommended in production. |
@@ -65,6 +66,7 @@ nocturne-kx encrypt \
   --rx-pk ./keys/receiver_hybrid_pk.bin \
   --kem hybrid \
   --pqc-sign-key ./keys/sender_hybrid_sig_sk.bin \
+  --pqc-sign-pk ./keys/sender_hybrid_sig_pk.bin \
   --pqc-sig-type hybrid \
   --aad "session-7f3a" \
   --replay-db ./replay.db \

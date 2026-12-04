@@ -231,9 +231,10 @@ Subcommands:
 
   encrypt --rx-pk <file> [--kem x25519|hybrid|mlkem]
           [--sign-hsm-uri file://<skfile> or hsm://<id>] [--aad <str>] [--rotation-id <n>] [--ratchet]
-          [--pqc-sign-key <file> --pqc-sig-type ed25519|hybrid|mldsa]
+          [--pqc-sign-key <file> --pqc-sign-pk <file> --pqc-sig-type ed25519|hybrid|mldsa]
           --in <pt> --out <pkt> [--replay-db <path>] [--mac-key <file>]
       --pqc-sign-key uses the FLAG_HAS_PQC_SIG path (variable-length signature),
+      --pqc-sign-pk is its matching public key (bound into the packet),
       orthogonal to --sign-hsm-uri's classical Ed25519 path. Combine
       --kem hybrid + --pqc-sig-type hybrid for full PQ-resistant E2E.
 
@@ -413,8 +414,9 @@ int main(int argc, char** argv) {
             uint32_t rotation_id = 0; bool use_ratchet = false;
             std::string kem_str = "x25519"; // x25519 (classic) | hybrid | mlkem
             std::filesystem::path pqc_sign_key_path;
+            std::filesystem::path pqc_sign_pk_path;
             std::string pqc_sig_str; // ed25519 | hybrid | mldsa (empty = disabled)
-            
+
             // ERROR HANDLING: Comprehensive input validation and error management
             try {
                 for (int i=2; i<argc; ++i) {
@@ -439,6 +441,7 @@ int main(int argc, char** argv) {
                     else if (a=="--replay-db") replaydb_path = cli_next_arg(i, argc, argv, a);
                     else if (a=="--mac-key") mac_key_path = cli_next_arg(i, argc, argv, a);
                     else if (a=="--pqc-sign-key") pqc_sign_key_path = cli_next_arg(i, argc, argv, a);
+                    else if (a=="--pqc-sign-pk") pqc_sign_pk_path = cli_next_arg(i, argc, argv, a);
                     else if (a=="--pqc-sig-type") pqc_sig_str = cli_next_arg(i, argc, argv, a);
                     else throw std::runtime_error("unknown argument: " + a);
                 }
@@ -548,9 +551,9 @@ int main(int argc, char** argv) {
             // encrypt_packet / encrypt_packet_kem will use to populate the
             // FLAG_HAS_PQC_SIG block.
             std::optional<nocturne::PqcSignerConfig> pqc_signer_cfg;
-            if (!pqc_sign_key_path.empty() || !pqc_sig_str.empty()) {
-                if (pqc_sign_key_path.empty() || pqc_sig_str.empty()) {
-                    std::cerr << "ERR: --pqc-sign-key and --pqc-sig-type must both be set\n";
+            if (!pqc_sign_key_path.empty() || !pqc_sign_pk_path.empty() || !pqc_sig_str.empty()) {
+                if (pqc_sign_key_path.empty() || pqc_sign_pk_path.empty() || pqc_sig_str.empty()) {
+                    std::cerr << "ERR: --pqc-sign-key, --pqc-sign-pk and --pqc-sig-type must all be set\n";
                     return 1;
                 }
                 const auto st = sig_str_to_type(pqc_sig_str);
@@ -563,7 +566,17 @@ int main(int argc, char** argv) {
                               << sk_bytes.size() << ")\n";
                     return 1;
                 }
-                pqc_signer_cfg = nocturne::PqcSignerConfig{st, std::move(sk_bytes)};
+                auto pk_bytes = read_all(pqc_sign_pk_path);
+                if (pk_bytes.size() != scheme->public_key_size()) {
+                    std::cerr << "ERR: --pqc-sign-pk size mismatch (expected "
+                              << scheme->public_key_size() << " for "
+                              << scheme->algorithm_name() << ", got "
+                              << pk_bytes.size() << ")\n";
+                    return 1;
+                }
+                // A pk that does not match the sk is rejected by encrypt
+                // (SignerBindingMismatch) after a self-verify of the signature.
+                pqc_signer_cfg = nocturne::PqcSignerConfig{st, std::move(sk_bytes), std::move(pk_bytes)};
             }
 
             std::optional<std::filesystem::path> mac_key = mac_key_path.empty()?std::nullopt:std::optional<std::filesystem::path>(mac_key_path);

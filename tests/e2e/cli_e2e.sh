@@ -158,6 +158,24 @@ pass "counter not advanced by the rejected packet"
 expect_fail "older counter rejected after a newer one" "replay" dec_replay r2.bin t.txt
 expect_fail "replay rejected after process restart (persisted DB)" "replay" dec_replay r3.bin t.txt
 
+# Signer binding: a second signer writing to the same receiver DB has its own
+# counter (its counter-1 packet is accepted after the first signer reached 3),
+# and each signer's replays are still rejected.
+"$BIN" encrypt --rx-pk keys/receiver_x25519_pk.bin \
+    --sign-hsm-uri "file://$WORK/mallory/sender_ed25519_sk.bin" \
+    --replay-db mtx.db --mac-key mac.key --in msg.txt --out m1.bin >/dev/null
+dec_as_mallory() {
+    "$BIN" decrypt --rx-pk keys/receiver_x25519_pk.bin --rx-sk keys/receiver_x25519_sk.bin \
+        --expect-signer mallory/sender_ed25519_pk.bin --replay-db rx.db --mac-key mac.key \
+        --in "$1" --out "$2"
+}
+dec_as_mallory m1.bin pm1.txt >/dev/null || fail "second signer's first packet must use its own counter"
+cmp -s msg.txt pm1.txt || fail "second signer plaintext mismatch"
+pass "independent signers keep independent replay counters"
+expect_fail "second signer's replay rejected" "replay" dec_as_mallory m1.bin t.txt
+expect_fail "first signer's replay still rejected" "replay" dec_replay r3.bin t.txt
+expect_fail "packet of one signer rejected under the other's pin" "signature" dec_as_mallory r1.bin t.txt
+
 # ---------------------------------------------------------------- post-quantum path
 if [ "$PQC" = "--pqc" ]; then
     "$BIN" gen-receiver pq --kem hybrid >/dev/null
@@ -174,6 +192,30 @@ if [ "$PQC" = "--pqc" ]; then
             "$BIN" decrypt --rx-pk pq/receiver_hybrid_pk.bin --rx-sk pq/receiver_hybrid_sk.bin \
             --in t.bin --out t.txt
     done
+
+    # PQC signer: the public key is required and is bound into the packet.
+    "$BIN" gen-signer pqs --sig-type mldsa >/dev/null
+    "$BIN" gen-signer pqm --sig-type mldsa >/dev/null
+    chmod 600 pqs/*_sk.bin pqm/*_sk.bin
+    "$BIN" encrypt --rx-pk pq/receiver_hybrid_pk.bin --kem hybrid \
+        --pqc-sign-key pqs/sender_mldsa87_sk.bin --pqc-sign-pk pqs/sender_mldsa87_pk.bin \
+        --pqc-sig-type mldsa --in msg.txt --out ks1.bin >/dev/null
+    "$BIN" decrypt --rx-pk pq/receiver_hybrid_pk.bin --rx-sk pq/receiver_hybrid_sk.bin \
+        --expect-pqc-signer pqs/sender_mldsa87_pk.bin --pqc-sig-type mldsa \
+        --in ks1.bin --out pks1.txt >/dev/null
+    cmp -s msg.txt pks1.txt || fail "PQC-signed round trip mismatch"
+    pass "hybrid KEM + ML-DSA-87 signed round trip"
+    expect_fail "PQC packet rejected under another PQC signer" "signature|binding" \
+        "$BIN" decrypt --rx-pk pq/receiver_hybrid_pk.bin --rx-sk pq/receiver_hybrid_sk.bin \
+        --expect-pqc-signer pqm/sender_mldsa87_pk.bin --pqc-sig-type mldsa \
+        --in ks1.bin --out t.txt
+    expect_fail "PQC signing without --pqc-sign-pk is refused" "pqc-sign-pk" \
+        "$BIN" encrypt --rx-pk pq/receiver_hybrid_pk.bin --kem hybrid \
+        --pqc-sign-key pqs/sender_mldsa87_sk.bin --pqc-sig-type mldsa --in msg.txt --out t.bin
+    expect_fail "PQC signing with a mismatched public key is refused" "SignerBindingMismatch" \
+        "$BIN" encrypt --rx-pk pq/receiver_hybrid_pk.bin --kem hybrid \
+        --pqc-sign-key pqs/sender_mldsa87_sk.bin --pqc-sign-pk pqm/sender_mldsa87_pk.bin \
+        --pqc-sig-type mldsa --in msg.txt --out t.bin
 fi
 
 echo "== $PASS checks passed =="

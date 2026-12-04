@@ -34,11 +34,13 @@ namespace nocturne {
 ///
 /// Bumped only when the wire layout changes in a backward-incompatible
 /// way. New optional fields are added via flag bits without a version
-/// bump (deserializer rejects unknown flag bits gracefully).
+/// bump (the deserializer rejects unknown flag bits).
 ///
 /// v4: the AEAD associated data now authenticates the whole packet
-/// header (see @ref aead_associated_data), not only the caller's AAD.
-/// v3 packets are rejected with @c PacketUnknownVersion.
+/// header (see @ref aead_associated_data), not only the caller's AAD,
+/// and signed packets carry signer-binding fields (@c Flag::HasSignerEd,
+/// @c Flag::HasSignerPqc). v3 packets are rejected with
+/// @c PacketUnknownVersion.
 inline constexpr std::uint8_t VERSION = 0x04;
 
 /// @brief Maximum accepted KEM ciphertext size (bytes).
@@ -64,27 +66,44 @@ inline constexpr std::size_t MAX_PQC_SIG_SIZE = 8 * 1024;
 /// | 0x02 | HasRatchet| 32-byte ephemeral X25519 ratchet pk after the header.       |
 /// | 0x04 | HasPqcKem | [1B kem_type][4B LE len][N bytes ct] block after counter.   |
 /// | 0x08 | HasPqcSig | [1B sig_type][4B LE len][N bytes sig] block before HasSig.  |
+/// | 0x10 | HasSignerEd | 32-byte Ed25519 signer public key (signer binding).       |
+/// | 0x20 | HasSignerPqc| 32-byte PQC signer key id (see @c pqc_signer_id).          |
+///
+/// The two signer-binding bits are set by the encrypt path whenever the
+/// corresponding signer is configured. Unlike the signature bits they are
+/// part of the AEAD associated data and of the signed region, so a packet
+/// is cryptographically tied to the signer identity it was encrypted for.
 enum class Flag : std::uint8_t {
-    None       = 0x00,
-    HasSig     = 0x01,
-    HasRatchet = 0x02,
-    HasPqcKem  = 0x04,
-    HasPqcSig  = 0x08,
+    None         = 0x00,
+    HasSig       = 0x01,
+    HasRatchet   = 0x02,
+    HasPqcKem    = 0x04,
+    HasPqcSig    = 0x08,
+    HasSignerEd  = 0x10,
+    HasSignerPqc = 0x20,
 };
 
 // Wire contract: every flag is a single distinct bit. has_single_bit
-// proves each is a power of two; the OR-sum equaling 0x0F proves no two
+// proves each is a power of two; the OR-sum equaling 0x3F proves no two
 // flags share a bit (a collision would shrink the OR below the sum).
 static_assert(std::has_single_bit(static_cast<std::uint8_t>(Flag::HasSig)) &&
               std::has_single_bit(static_cast<std::uint8_t>(Flag::HasRatchet)) &&
               std::has_single_bit(static_cast<std::uint8_t>(Flag::HasPqcKem)) &&
-              std::has_single_bit(static_cast<std::uint8_t>(Flag::HasPqcSig)),
+              std::has_single_bit(static_cast<std::uint8_t>(Flag::HasPqcSig)) &&
+              std::has_single_bit(static_cast<std::uint8_t>(Flag::HasSignerEd)) &&
+              std::has_single_bit(static_cast<std::uint8_t>(Flag::HasSignerPqc)),
               "every Flag must be a single bit");
 static_assert((static_cast<std::uint8_t>(Flag::HasSig) |
                static_cast<std::uint8_t>(Flag::HasRatchet) |
                static_cast<std::uint8_t>(Flag::HasPqcKem) |
-               static_cast<std::uint8_t>(Flag::HasPqcSig)) == 0x0F,
+               static_cast<std::uint8_t>(Flag::HasPqcSig) |
+               static_cast<std::uint8_t>(Flag::HasSignerEd) |
+               static_cast<std::uint8_t>(Flag::HasSignerPqc)) == 0x3F,
               "Flag bits must be distinct (wire values are frozen)");
+
+/// @brief Every flag bit this build understands. The deserializer rejects
+///        packets carrying any other bit (@c PacketFlagInconsistent).
+inline constexpr std::uint8_t KNOWN_FLAGS_MASK = 0x3F;
 
 // -----------------------------------------------------------------------
 // Bitwise operators
@@ -156,5 +175,7 @@ inline constexpr std::uint8_t FLAG_HAS_SIG     = to_underlying(Flag::HasSig);
 inline constexpr std::uint8_t FLAG_HAS_RATCHET = to_underlying(Flag::HasRatchet);
 inline constexpr std::uint8_t FLAG_HAS_PQC_KEM = to_underlying(Flag::HasPqcKem);
 inline constexpr std::uint8_t FLAG_HAS_PQC_SIG = to_underlying(Flag::HasPqcSig);
+inline constexpr std::uint8_t FLAG_HAS_SIGNER_ED  = to_underlying(Flag::HasSignerEd);
+inline constexpr std::uint8_t FLAG_HAS_SIGNER_PQC = to_underlying(Flag::HasSignerPqc);
 
 }  // namespace nocturne

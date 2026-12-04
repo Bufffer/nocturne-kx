@@ -65,6 +65,7 @@ enum class ErrorCode : std::uint16_t {
     SignatureTypeMismatch       = 302,  ///< Packet's SigType ≠ verifier's expected.
     SignatureKeySizeMismatch    = 303,  ///< pk/sk length doesn't match algorithm.
     SignatureKeygenFailed       = 304,  ///< Backend keypair generation failed.
+    SignerBindingMismatch       = 305,  ///< Packet not bound to the pinned signer, or signer pk ≠ signing key.
 
     // --- KEM ----------------------------------------------------------
     KemEncapsulateFailed        = 400,
@@ -138,6 +139,7 @@ enum class ErrorCode : std::uint16_t {
         case ErrorCode::SignatureTypeMismatch:       return "SignatureTypeMismatch";
         case ErrorCode::SignatureKeySizeMismatch:    return "SignatureKeySizeMismatch";
         case ErrorCode::SignatureKeygenFailed:       return "SignatureKeygenFailed";
+        case ErrorCode::SignerBindingMismatch:       return "SignerBindingMismatch";
         case ErrorCode::KemEncapsulateFailed:        return "KemEncapsulateFailed";
         case ErrorCode::KemDecapsulateFailed:        return "KemDecapsulateFailed";
         case ErrorCode::KemKeygenFailed:             return "KemKeygenFailed";
