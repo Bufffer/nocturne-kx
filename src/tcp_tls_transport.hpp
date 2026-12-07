@@ -16,7 +16,9 @@
 //   - Framing on top of TLS stream: 4-byte big-endian length prefix, then the
 //     output of transport::serialize_frame(). The Session's frame format
 //     already self-describes its own length, but length-prefixing makes the
-//     reader trivial and bounds the per-call allocation.
+//     reader trivial and bounds the per-call allocation. Prefix and frame
+//     share one buffer and leave in one SSL_write, and TCP_NODELAY is set,
+//     so a frame is not split into a tiny record that Nagle holds back.
 //   - Synchronous API: send() and receive_blocking() block the calling
 //     thread; the caller decides threading. Every wait is bounded by
 //     TlsConfig::connect_timeout / handshake_timeout / io_timeout: sockets
@@ -270,6 +272,15 @@ inline std::string socket_error_text(int err) {
     return msg + " (" + std::to_string(err) + ")";
 }
 
+/// Frames are small request/response units: send each one at once instead
+/// of letting Nagle hold it back until the previous segment is ACKed. Best
+/// effort: without it the connection is slower, not wrong.
+inline void set_nodelay(const Socket& s) noexcept {
+    int one = 1;
+    (void)::setsockopt(s.get(), IPPROTO_TCP, TCP_NODELAY,
+                       reinterpret_cast<const char*>(&one), sizeof(one));
+}
+
 inline void set_nonblocking(const Socket& s) {
 #ifdef _WIN32
     u_long on = 1;
@@ -426,7 +437,10 @@ inline Socket tcp_connect(const std::string& host, uint16_t port,
         std::string why;
         bool timed_out = false;
         Socket sock = connect_one(*it, timeout, why, timed_out);
-        if (sock.valid()) return sock;
+        if (sock.valid()) {
+            set_nodelay(sock);
+            return sock;
+        }
         all_timed_out = all_timed_out && timed_out;
         if (!failures.empty()) failures += "; ";
         failures += endpoint_text(it->ai_addr, static_cast<socklen_t>(it->ai_addrlen)) +
@@ -778,30 +792,46 @@ public:
         return *this;
     }
 
+    /// Each frame travels as a 4-byte big-endian length, then the frame.
+    static constexpr std::size_t kLengthPrefix = 4;
+    /// Largest frame either side accepts, prefix excluded.
+    static constexpr std::size_t kMaxFrameSize = 16u * 1024u * 1024u;
+
     bool is_open() const noexcept { return ssl_ != nullptr; }
+
+    /// The OS socket, for inspecting socket options. Reading or writing
+    /// through it bypasses TLS and corrupts the stream.
+    detail::native_socket native_handle() const noexcept { return sock_.get(); }
 
     /**
      * @brief Serialize @p f, prefix with 4-byte BE length, push over TLS.
      *        Tracks the frame in Session for retry accounting (consistent
      *        with MemoryTransport::send).
+     *
+     * The prefix is written into headroom that serialize_frame() reserves,
+     * so the payload is copied once and the frame leaves in one SSL_write:
+     * one TLS record (up to 16 KiB), not a 4-byte record followed by the
+     * rest. The retry queue gets that buffer, i.e. the bytes as they went
+     * on the wire.
+     *
+     * @throws std::length_error for a frame over kMaxFrameSize, before
+     *         anything is written (the peer would refuse it).
      */
     void send(const Frame& f) {
         if (!is_open()) throw std::runtime_error("TLS send on closed transport");
-        auto raw = serialize_frame(f);
-        if (raw.size() > 0xFFFFFFFFu) {
-            throw std::runtime_error("TLS frame too large for u32 length");
+        Bytes wire = serialize_frame(f, kLengthPrefix);
+        const std::size_t n = wire.size() - kLengthPrefix;
+        if (n > kMaxFrameSize) {
+            throw std::length_error("TLS frame of " + std::to_string(n) +
+                                    " bytes exceeds the 16 MiB cap");
         }
+        wire[0] = static_cast<uint8_t>((n >> 24) & 0xFF);
+        wire[1] = static_cast<uint8_t>((n >> 16) & 0xFF);
+        wire[2] = static_cast<uint8_t>((n >> 8) & 0xFF);
+        wire[3] = static_cast<uint8_t>(n & 0xFF);
 
-        std::array<uint8_t, 4> hdr{};
-        uint32_t n = static_cast<uint32_t>(raw.size());
-        hdr[0] = static_cast<uint8_t>((n >> 24) & 0xFF);
-        hdr[1] = static_cast<uint8_t>((n >> 16) & 0xFF);
-        hdr[2] = static_cast<uint8_t>((n >> 8) & 0xFF);
-        hdr[3] = static_cast<uint8_t>(n & 0xFF);
-
-        write_all(hdr.data(), hdr.size());
-        write_all(raw.data(), raw.size());
-        sess_->track_sent(f, std::move(raw));  // Last use: hand the buffer over.
+        write_all(wire.data(), wire.size());
+        sess_->track_sent(f, std::move(wire));  // Last use: hand the buffer over.
     }
 
     /**
@@ -817,7 +847,7 @@ public:
     std::optional<Frame> receive_blocking() {
         if (!is_open()) return std::nullopt;
 
-        std::array<uint8_t, 4> hdr{};
+        std::array<uint8_t, kLengthPrefix> hdr{};
         if (!read_exact(hdr.data(), hdr.size(), /*frame_start=*/true)) {
             return std::nullopt;
         }
@@ -828,7 +858,7 @@ public:
                        static_cast<uint32_t>(hdr[3]);
         // Cap frame size to prevent a malicious peer from forcing a huge
         // allocation. 16 MiB is well above any expected Nocturne frame.
-        if (len > (16u * 1024u * 1024u)) {
+        if (len > kMaxFrameSize) {
             fail<TlsConnectionError>("TLS frame length exceeds 16 MiB cap");
         }
 
@@ -979,6 +1009,7 @@ inline TcpTlsTransport TlsAcceptor::accept(Session& sess) {
     // From here on every failure belongs to this client. The locals own the
     // socket and the SSL, so throwing closes them; the acceptor is untouched.
     detail::set_nonblocking(client);
+    detail::set_nodelay(client);
     detail::SslPtr ssl = detail::new_ssl(ctx_.get(), client);
     detail::run_handshake(ssl.get(), client, /*server=*/true, handshake_timeout_, peer);
     return TcpTlsTransport(sess, std::move(client), std::move(ssl), io_timeout_);

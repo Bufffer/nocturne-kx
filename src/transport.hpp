@@ -68,14 +68,17 @@ inline void write_u64(Bytes& out, uint64_t v){ for(int i=0;i<8;i++) out.push_bac
 [[nodiscard]] inline Bytes serialize_features(const FeatureSet& f){ Bytes b; b.reserve(4); b.push_back((uint8_t)(f.version & 0xFF)); b.push_back((uint8_t)((f.version>>8)&0xFF)); b.push_back((uint8_t)f.supports_ratchet); b.push_back((uint8_t)f.supports_signatures); return b; }
 [[nodiscard]] inline FeatureSet parse_features(const Bytes& b){ if (b.size()!=4) throw std::runtime_error("feat size"); FeatureSet f{}; f.version = (uint16_t)(b[0] | (b[1]<<8)); f.supports_ratchet = b[2]!=0; f.supports_signatures = b[3]!=0; return f; }
 
-[[nodiscard]] inline Bytes serialize_frame(const Frame& f) {
+// @p headroom zero bytes come first, for a transport header the caller fills
+// in (TcpTlsTransport's length prefix), so the wire buffer is allocated and
+// the payload copied exactly once.
+[[nodiscard]] inline Bytes serialize_frame(const Frame& f, std::size_t headroom = 0) {
     // Reserve the exact size up front: a DATA frame carries up to a whole
     // packet, and growing from 32 bytes re-copied it on every reallocation.
     std::size_t capacity = 1 + 1 + 4 + 8 + 16;
     if ((FrameType)f.header.type == FrameType::DATA && f.data) {
         capacity = 1 + 1 + 4 + 8 + 4 + 4 + f.data->aad.size() + f.data->ciphertext.size();
     }
-    Bytes out; out.reserve(capacity);
+    Bytes out; out.reserve(headroom + capacity); out.resize(headroom);
     out.push_back(f.header.type); out.push_back(f.header.flags);
     write_u32(out, f.header.session_id); write_u64(out, f.header.seq);
     switch ((FrameType)f.header.type) {

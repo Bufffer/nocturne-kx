@@ -43,6 +43,7 @@
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -379,6 +380,59 @@ private:
     RawSocket sock_;
     std::unique_ptr<SSL, SslFree> ssl_;  // destroyed before the socket
 };
+
+// A TLS server driven by OpenSSL directly, to see record boundaries that
+// TcpTlsTransport's reader hides. Blocking I/O; accept_one() and
+// read_one_record() run on a worker thread, so they throw instead of using
+// Catch2 assertions.
+class RawTlsServer {
+public:
+    explicit RawTlsServer(const EphemeralCert& ec) : ctx_(SSL_CTX_new(TLS_server_method())) {
+        REQUIRE(ctx_ != nullptr);
+        REQUIRE(SSL_CTX_use_certificate_chain_file(ctx_.get(), ec.cert.c_str()) == 1);
+        REQUIRE(SSL_CTX_use_PrivateKey_file(ctx_.get(), ec.key.c_str(), SSL_FILETYPE_PEM) == 1);
+        SSL_CTX_set_num_tickets(ctx_.get(), 0);
+    }
+
+    uint16_t port() const { return listener_.port(); }
+
+    void accept_one() {
+        conn_ = listener_.accept_within(10s);
+        if (!conn_.valid()) throw std::runtime_error("no client connected");
+        ssl_.reset(SSL_new(ctx_.get()));
+        if (!ssl_ || SSL_set_fd(ssl_.get(), static_cast<int>(conn_.get())) != 1 ||
+            SSL_accept(ssl_.get()) != 1) {
+            throw std::runtime_error("TLS handshake failed");
+        }
+    }
+
+    // OpenSSL hands out at most one record per SSL_read.
+    Bytes read_one_record() {
+        Bytes buf(64 * 1024);
+        size_t n = 0;
+        if (SSL_read_ex(ssl_.get(), buf.data(), buf.size(), &n) != 1) {
+            throw std::runtime_error("SSL_read failed");
+        }
+        buf.resize(n);
+        return buf;
+    }
+
+private:
+    struct CtxFree { void operator()(SSL_CTX* p) const { SSL_CTX_free(p); } };
+    struct SslFree { void operator()(SSL* p) const { SSL_free(p); } };
+    RawListener listener_;
+    std::unique_ptr<SSL_CTX, CtxFree> ctx_;
+    RawSocket conn_;
+    std::unique_ptr<SSL, SslFree> ssl_;  // destroyed before the socket
+};
+
+int nodelay_of(raw_handle h) {
+    int value = 0;
+    socklen_t len = sizeof(value);
+    REQUIRE(::getsockopt(h, IPPROTO_TCP, TCP_NODELAY,
+                         reinterpret_cast<char*>(&value), &len) == 0);
+    return value != 0 ? 1 : 0;
+}
 
 TlsConfig server_config(const EphemeralCert& ec) {
     TlsConfig cfg;
@@ -847,4 +901,102 @@ TEST_CASE("TcpTlsTransport carries multi-megabyte frames both ways",
     REQUIRE(back.has_value());
     REQUIRE(back->data.has_value());
     CHECK(back->data->ciphertext == down);
+}
+
+TEST_CASE("serialize_frame leaves headroom for a transport header",
+          "[transport]") {
+    using nocturne::transport::serialize_frame;
+
+    Session s(9, FeatureSet{});
+    const Frame f = s.make_data(Bytes{1, 2, 3}, Bytes(70000, 0x5A));
+    const Bytes plain = serialize_frame(f);
+    const Bytes wire = serialize_frame(f, 4);
+
+    CHECK(wire.size() == wire.capacity());  // allocated once, no regrowth
+    REQUIRE(wire.size() == plain.size() + 4);
+    CHECK(Bytes(wire.begin(), wire.begin() + 4) == Bytes(4, 0));
+    CHECK(Bytes(wire.begin() + 4, wire.end()) == plain);
+}
+
+TEST_CASE("TcpTlsTransport::send puts a whole frame into one TLS record",
+          "[transport][tls]") {
+    using nocturne::transport::serialize_frame;
+
+    EphemeralCert ec;
+    RawTlsServer server(ec);         // outlives the worker that uses it
+    std::future<Bytes> first_record;  // the client below closes before it
+    first_record = std::async(std::launch::async, [&server] {
+        server.accept_one();
+        return server.read_one_record();
+    });
+
+    Session sess(2, FeatureSet{});
+    TcpTlsTransport client(sess, "127.0.0.1", server.port(), client_config(ec));
+    const Frame f = sess.make_data(Bytes{0xAA}, Bytes(1000, 0xBB));
+    client.send(f);
+
+    REQUIRE(first_record.wait_for(10s) == std::future_status::ready);
+    const Bytes record = first_record.get();
+    const Bytes body = serialize_frame(f);
+    // Two SSL_writes used to put the 4-byte length into a record of its own.
+    REQUIRE(record.size() == 4 + body.size());
+    const Bytes length_prefix{0, 0, static_cast<uint8_t>(body.size() >> 8),
+                              static_cast<uint8_t>(body.size() & 0xFF)};
+    CHECK(Bytes(record.begin(), record.begin() + 4) == length_prefix);
+    CHECK(Bytes(record.begin() + 4, record.end()) == body);
+}
+
+TEST_CASE("TcpTlsTransport disables Nagle on both ends", "[transport][tls]") {
+    EphemeralCert ec;
+    TlsAcceptor acceptor("127.0.0.1", 0, server_config(ec));
+    const uint16_t port = acceptor.local_port();
+
+    std::future<int> server_nodelay;
+    AcceptUnblocker unblock(port);
+    server_nodelay = std::async(std::launch::async, [&acceptor] {
+        Session sess(1, FeatureSet{});
+        TcpTlsTransport srv = acceptor.accept(sess);
+        int value = 0;
+        socklen_t len = sizeof(value);
+        if (::getsockopt(srv.native_handle(), IPPROTO_TCP, TCP_NODELAY,
+                         reinterpret_cast<char*>(&value), &len) != 0) {
+            throw std::runtime_error("getsockopt(TCP_NODELAY) failed");
+        }
+        return value != 0 ? 1 : 0;
+    });
+
+    Session sess(2, FeatureSet{});
+    TcpTlsTransport client(sess, "127.0.0.1", port, client_config(ec));
+    CHECK(nodelay_of(client.native_handle()) == 1);
+    REQUIRE(server_nodelay.wait_for(10s) == std::future_status::ready);
+    unblock.dismiss();
+    CHECK(server_nodelay.get() == 1);
+}
+
+TEST_CASE("TcpTlsTransport::send refuses a frame over the cap before writing it",
+          "[transport][tls]") {
+    EphemeralCert ec;
+    TlsAcceptor acceptor("127.0.0.1", 0, server_config(ec));
+    const uint16_t port = acceptor.local_port();
+
+    std::future<Bytes> server;
+    AcceptUnblocker unblock(port);
+    server = std::async(std::launch::async, [&acceptor] {
+        Session sess(1, FeatureSet{});
+        TcpTlsTransport srv = acceptor.accept(sess);
+        auto f = srv.receive_blocking();
+        if (!f || !f->data) throw std::runtime_error("no DATA frame arrived");
+        return std::move(f->data->ciphertext);
+    });
+
+    Session sess(2, FeatureSet{});
+    TcpTlsTransport client(sess, "127.0.0.1", port, client_config(ec));
+    Bytes huge(TcpTlsTransport::kMaxFrameSize, 0x11);  // plus the frame header: too big
+    CHECK_THROWS_AS(client.send(sess.make_data({}, std::move(huge))), std::length_error);
+    // Nothing reached the wire: the connection still carries the next frame.
+    REQUIRE(client.is_open());
+    client.send(sess.make_data({}, Bytes{1, 2}));
+    REQUIRE(server.wait_for(10s) == std::future_status::ready);
+    unblock.dismiss();
+    CHECK(server.get() == Bytes{1, 2});
 }
