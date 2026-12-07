@@ -3,13 +3,15 @@
 //   * replay counters advance only after authentication,
 //   * replay tracking fails closed without an authenticated sender,
 //   * counters are scoped per pinned sender,
-//   * sender counters never repeat and strictly increase, with or without a DB.
+//   * sender counters never repeat and strictly increase, with or without a DB,
+//   * ReplayDB creation is exclusive.
 //
 // These call the production entry points in src/protocol/messaging.cpp.
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
 
+#include "core/file_io.hpp"
 #include "core/flags.hpp"
 #include "core/types.hpp"
 #include "hsm/inline/hsm_interface.hpp"
@@ -933,6 +935,7 @@ TEST_CASE("ReplayDB: with an external counter a deleted store cannot be recreate
     CHECK_THROWS_WITH(ReplayDB(t.path, t.key, ctr), Catch::Matchers::ContainsSubstring("not found"));
     CHECK_THROWS_WITH(ReplayDB(t.path, t.key, ctr, ReplayDbOpen::CreateNew),
                       Catch::Matchers::ContainsSubstring("rollback"));
+    CHECK_FALSE(std::filesystem::exists(t.path));  // The refused creation left nothing behind.
     std::filesystem::remove(ctr);
 }
 
@@ -979,6 +982,66 @@ TEST_CASE("ReplayDB: next_scoped hands out each value once and rolls back on fai
     t.db.reset();
     t.db.emplace(t.path, t.key);
     REQUIRE(t.get()->next_scoped("tx", std::nullopt, std::nullopt) == 4);
+}
+
+TEST_CASE("ReplayDB: CreateNew loses cleanly against an existing file",
+          "[replay][security][regression]") {
+    // CreateNew checked exists() and wrote the file later, so creators racing
+    // on one path could all "succeed", each replacing the store before it.
+    init_once();
+    using Catch::Matchers::ContainsSubstring;
+
+    SECTION("an existing store is left untouched") {
+        TempReplayDB t;
+        REQUIRE(t.get()->advance_scoped("rx", std::string("snd"), std::nullopt, 7));
+        t.db.reset();
+        const Bytes before = read_all(t.path);
+        REQUIRE_THROWS_WITH(ReplayDB(t.path, t.key, std::nullopt, ReplayDbOpen::CreateNew),
+                            ContainsSubstring("already exists"));
+        REQUIRE(read_all(t.path) == before);
+        REQUIRE_FALSE(std::filesystem::exists(t.path.string() + ".tmp"));
+        REQUIRE(ReplayDB(t.path, t.key).get_scoped("rx", std::string("snd"), std::nullopt) == 7);
+    }
+    SECTION("of many racing creators exactly one wins") {
+        constexpr int kCreators = 8;
+        constexpr int kRounds   = 10;
+        // Each creator has its own MAC key, so the store on disk shows who won.
+        std::array<TempReplayDB, kCreators> creators;
+        for (int round = 0; round < kRounds; ++round) {
+            CAPTURE(round);
+            TempReplayDB target;  // A fresh path, removed again on scope exit.
+            target.db.reset();
+            std::filesystem::remove(target.path);
+
+            std::array<bool, kCreators>        won{};
+            std::array<std::string, kCreators> errors;
+            std::latch                         start{kCreators};
+            {
+                std::vector<std::jthread> threads;
+                for (std::size_t i = 0; i < kCreators; ++i) {
+                    threads.emplace_back([&, i] {
+                        start.arrive_and_wait();
+                        try {
+                            const ReplayDB db(target.path, creators[i].key, std::nullopt,
+                                              ReplayDbOpen::CreateNew);
+                            won[i] = true;
+                        } catch (const std::exception& e) {
+                            errors[i] = e.what();
+                        }
+                    });
+                }
+            }
+            REQUIRE(std::ranges::count(won, true) == 1);
+            const auto winner = static_cast<std::size_t>(std::ranges::find(won, true) - won.begin());
+            for (std::size_t i = 0; i < kCreators; ++i) {
+                if (i == winner) continue;
+                CAPTURE(i);
+                CHECK_THAT(errors[i], ContainsSubstring("already exists"));
+                CHECK_THROWS(ReplayDB(target.path, creators[i].key));  // Not this creator's store.
+            }
+            REQUIRE_NOTHROW(ReplayDB(target.path, creators[winner].key));
+        }
+    }
 }
 
 TEST_CASE("encrypt refuses what decrypt would reject: payload and AAD caps",

@@ -59,7 +59,10 @@ enum class ReplayDbOpen {
     ExistingOnly,
     /// Create a new, empty store and write it to disk immediately. Refused
     /// if the file already exists, or if the external counter shows that a
-    /// store existed before (it was deleted).
+    /// store existed before (it was deleted). The existence check and the
+    /// creation are one atomic step (O_EXCL / CREATE_NEW), so of two
+    /// concurrent creators exactly one succeeds. A creation that fails
+    /// before the store is complete leaves no file behind.
     CreateNew,
 };
 
@@ -153,7 +156,12 @@ class ReplayDB {
   private:
     void persist_unlocked();
     void load(ReplayDbOpen mode);
+    void create_unlocked();
+    /// Serialize and encrypt the store as version @p version.
+    [[nodiscard]] Bytes seal_unlocked(std::uint64_t version) const;
     [[nodiscard]] std::optional<std::uint64_t> read_external_counter() const;
+    /// @pre tpm_counter_path_ is set.
+    void write_external_counter(std::uint64_t value) const;
 
     static std::string db_temp_path(const std::filesystem::path& p) {
         return p.string() + ".tmp";
@@ -177,6 +185,7 @@ class ReplayDB {
     std::mutex                                                                        mu_;
     std::array<std::uint8_t, crypto_generichash_KEYBYTES>                             mac_key_{};
     std::array<std::uint8_t, crypto_aead_xchacha20poly1305_ietf_KEYBYTES>             enc_key_{};
+    /// Version of the store as last read from or written to disk.
     std::uint64_t                                                                     version_{1};
     std::optional<std::filesystem::path>                                              tpm_counter_path_{};
 };

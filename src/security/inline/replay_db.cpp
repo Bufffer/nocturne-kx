@@ -8,12 +8,110 @@
 #include "../../core/side_channel.hpp"
 #include "../../protocol/packet.hpp"  // write_u64_le / write_u32_le / read_u64_le / read_u32_le
 
+#include <algorithm>
+#include <cerrno>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
 #include <system_error>
+#include <utility>
+
+#include <fcntl.h>
+#if defined(_WIN32)
+#include <io.h>
+#include <sys/stat.h>
+#else
+#include <unistd.h>
+#endif
 
 namespace nocturne {
+namespace {
+
+/// A store file this process has just created with exclusive-create
+/// semantics (POSIX O_CREAT|O_EXCL; on Windows _O_EXCL, i.e. CreateFileW
+/// with CREATE_NEW). The existence check and the creation are one atomic
+/// step, so of two racing creators exactly one constructs this object.
+/// Until commit() the file is incomplete and useless to anyone else, so the
+/// destructor deletes it: a creation that fails leaves nothing behind.
+class ExclusiveNewFile {
+  public:
+    /// @throws std::runtime_error if anything already exists at @p path,
+    ///         IOError on any other failure to create it.
+    explicit ExclusiveNewFile(const std::filesystem::path& path) : path_{path} {
+#if defined(_WIN32)
+        fd_ = ::_wopen(path_.c_str(), _O_WRONLY | _O_CREAT | _O_EXCL | _O_BINARY | _O_NOINHERIT,
+                       _S_IREAD | _S_IWRITE);
+#else
+        fd_ = ::open(path_.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
+#endif
+        if (fd_ < 0) {
+            const int e = errno;
+            if (e == EEXIST) {
+                throw std::runtime_error{"replay db already exists: refusing to overwrite it"};
+            }
+            throw IOError{"cannot create replay db " + path_.string() + ": " +
+                          std::generic_category().message(e)};
+        }
+    }
+
+    ExclusiveNewFile(const ExclusiveNewFile&)            = delete;
+    ExclusiveNewFile& operator=(const ExclusiveNewFile&) = delete;
+
+    ~ExclusiveNewFile() {
+        if (committed_) {
+            return;
+        }
+        close_fd();  // Windows cannot delete a file that is still open.
+        std::error_code ec;
+        std::filesystem::remove(path_, ec);
+    }
+
+    /// Write all of @p data, close the file and keep it.
+    /// @throws IOError; the destructor then deletes the partial file.
+    void commit(BytesView data) {
+        const std::uint8_t* p    = data.data();
+        std::size_t         left = data.size();
+        while (left > 0) {
+#if defined(_WIN32)
+            const int n = ::_write(fd_, p, static_cast<unsigned>(std::min<std::size_t>(left, 1U << 30)));
+#else
+            const ssize_t n = ::write(fd_, p, left);
+#endif
+            if (n < 0 && errno == EINTR) {
+                continue;
+            }
+            if (n <= 0) {
+                throw IOError{"write replay db failed: " + path_.string()};
+            }
+            p    += n;
+            left -= static_cast<std::size_t>(n);
+        }
+        // close() can report a deferred write error (NFS, quota).
+        if (close_fd() != 0) {
+            throw IOError{"close replay db failed: " + path_.string()};
+        }
+        committed_ = true;
+    }
+
+  private:
+    int close_fd() noexcept {
+        const int fd = std::exchange(fd_, -1);
+        if (fd < 0) {
+            return 0;
+        }
+#if defined(_WIN32)
+        return ::_close(fd);
+#else
+        return ::close(fd);
+#endif
+    }
+
+    const std::filesystem::path& path_;  // A scope guard: never outlives the store's path.
+    int                          fd_{-1};
+    bool                         committed_{false};
+};
+
+}  // namespace
 
 ReplayDB::ReplayDB(std::filesystem::path                       p,
                    const std::optional<std::filesystem::path>& keyfile,
@@ -70,6 +168,35 @@ std::optional<std::uint64_t> ReplayDB::read_external_counter() const {
     return read_u64_le(cbuf.data());
 }
 
+void ReplayDB::write_external_counter(std::uint64_t value) const {
+    const std::string ctmp = tpm_counter_path_->string() + ".tmp";
+    Bytes              cbuf;
+    cbuf.reserve(8);
+    write_u64_le(cbuf, value);
+    {
+        std::ofstream f{ctmp, std::ios::binary | std::ios::trunc};
+        f.write(reinterpret_cast<const char*>(cbuf.data()),
+                static_cast<std::streamsize>(cbuf.size()));
+        f.flush();
+        if (!f) {
+            audit_log::security("ReplayDB", "counter",
+                                "Failed to write external monotonic counter");
+            throw std::runtime_error{"external monotonic counter write failed"};
+        }
+    }
+    std::error_code ec2;
+    std::filesystem::rename(ctmp, *tpm_counter_path_, ec2);
+    if (ec2) {
+        std::filesystem::remove(*tpm_counter_path_, ec2);
+        std::filesystem::rename(ctmp, *tpm_counter_path_, ec2);
+        if (ec2) {
+            audit_log::security("ReplayDB", "counter",
+                                "Failed to replace external monotonic counter");
+            throw std::runtime_error{"external monotonic counter update failed: " + ec2.message()};
+        }
+    }
+}
+
 ReplayDB::~ReplayDB() {
     side_channel::secure_zero_memory(mac_key_.data(), mac_key_.size());
     side_channel::secure_zero_memory(enc_key_.data(), enc_key_.size());
@@ -78,23 +205,13 @@ ReplayDB::~ReplayDB() {
 void ReplayDB::load(ReplayDbOpen mode) {
     std::lock_guard<std::mutex> lk{mu_};
     m_.clear();
-    const bool file_exists = std::filesystem::exists(path_);
 
     if (mode == ReplayDbOpen::CreateNew) {
-        if (file_exists) {
-            throw std::runtime_error{"replay db already exists: refusing to overwrite it"};
-        }
-        if (const auto ctr = read_external_counter(); ctr && *ctr > 0) {
-            audit_log::security("ReplayDB", "rollback",
-                                "Replay DB missing while the external counter shows earlier history");
-            throw std::runtime_error{"replaydb rollback detected by external counter: the db was deleted"};
-        }
-        version_ = 0;
-        persist_unlocked();  // Initialisation is durable: the file exists from now on.
+        create_unlocked();
         return;
     }
 
-    if (!file_exists) {
+    if (!std::filesystem::exists(path_)) {
         // Never restart from empty state implicitly (NKX-AUD-004).
         throw std::runtime_error{"replay db not found: refusing to start with empty replay state "
                                  "(deleted, moved, or never initialised)"};
@@ -199,9 +316,28 @@ void ReplayDB::load(ReplayDbOpen mode) {
     version_ = file_version & ~(1ULL << 63);
 }
 
-void ReplayDB::persist_unlocked() {
+void ReplayDB::create_unlocked() {
+    // The exclusive create is the existence check. A separate exists()
+    // followed by a later write let two concurrent creators both succeed,
+    // the second silently replacing the first one's store.
+    ExclusiveNewFile file{path_};
+    if (const auto ctr = read_external_counter(); ctr && *ctr > 0) {
+        audit_log::security("ReplayDB", "rollback",
+                            "Replay DB missing while the external counter shows earlier history");
+        throw std::runtime_error{"replaydb rollback detected by external counter: the db was deleted"};
+    }
+    version_ = 0;
+    const Bytes sealed = seal_unlocked(1);
+    file.commit(sealed);  // Initialisation is durable: the file exists from now on.
+    version_ = 1;
+    if (tpm_counter_path_) {
+        write_external_counter(version_);
+    }
+}
+
+Bytes ReplayDB::seal_unlocked(std::uint64_t version) const {
     std::ostringstream oss;
-    for (const auto& [k, v] : m_) oss << k << ':' << v << '\n';
+    for (const auto& [key, counter] : m_) oss << key << ':' << counter << '\n';
     const std::string js = oss.str();
 
     std::array<std::uint8_t, crypto_aead_xchacha20poly1305_ietf_NPUBBYTES> npub{};
@@ -209,12 +345,11 @@ void ReplayDB::persist_unlocked() {
 
     std::vector<std::uint8_t> ct(js.size() + crypto_aead_xchacha20poly1305_ietf_ABYTES);
     unsigned long long         ct_len = 0;
-    const std::uint64_t        v      = ++version_;
-    const std::uint64_t        v_enc  = v | (1ULL << 63);
+    const std::uint64_t        v_enc  = version | (1ULL << 63);
     if (crypto_aead_xchacha20poly1305_ietf_encrypt(
             ct.data(), &ct_len,
             reinterpret_cast<const unsigned char*>(js.data()), js.size(),
-            reinterpret_cast<const unsigned char*>(&v), sizeof(v),
+            reinterpret_cast<const unsigned char*>(&version), sizeof(version),
             nullptr,
             npub.data(), enc_key_.data()) != 0) {
         throw std::runtime_error{"db encrypt failed"};
@@ -227,13 +362,21 @@ void ReplayDB::persist_unlocked() {
     buf.insert(buf.end(), npub.begin(), npub.end());
     write_u32_le(buf, static_cast<std::uint32_t>(ct.size()));
     buf.insert(buf.end(), ct.begin(), ct.end());
+    return buf;
+}
+
+void ReplayDB::persist_unlocked() {
+    // version_ moves only once the new file is in place, so it always names
+    // what is on disk.
+    const std::uint64_t v      = version_ + 1;
+    const Bytes         sealed = seal_unlocked(v);
 
     const std::string tmp = db_temp_path(path_);
     {
         std::ofstream f{tmp, std::ios::binary | std::ios::trunc};
         if (!f) throw std::runtime_error{"open tmp db failed"};
-        f.write(reinterpret_cast<const char*>(buf.data()),
-                static_cast<std::streamsize>(buf.size()));
+        f.write(reinterpret_cast<const char*>(sealed.data()),
+                static_cast<std::streamsize>(sealed.size()));
         f.flush();
         if (!f) throw std::runtime_error{"write tmp db failed"};
     }
@@ -244,38 +387,14 @@ void ReplayDB::persist_unlocked() {
         std::filesystem::rename(tmp, path_, ec);
         if (ec) throw std::runtime_error{"atomic rename failed: " + ec.message()};
     }
+    version_ = v;
 
     // The DB is committed first: a counter left behind the DB still opens,
     // whereas a counter ahead of it would lock the store out. A failed
     // counter update is an error, not a warning. It used to be swallowed,
     // which silently disabled rollback detection from then on.
     if (tpm_counter_path_) {
-        const std::string ctmp = tpm_counter_path_->string() + ".tmp";
-        Bytes              cbuf;
-        cbuf.reserve(8);
-        write_u64_le(cbuf, v);
-        {
-            std::ofstream f{ctmp, std::ios::binary | std::ios::trunc};
-            f.write(reinterpret_cast<const char*>(cbuf.data()),
-                    static_cast<std::streamsize>(cbuf.size()));
-            f.flush();
-            if (!f) {
-                audit_log::security("ReplayDB", "counter",
-                                    "Failed to write external monotonic counter");
-                throw std::runtime_error{"external monotonic counter write failed"};
-            }
-        }
-        std::error_code ec2;
-        std::filesystem::rename(ctmp, *tpm_counter_path_, ec2);
-        if (ec2) {
-            std::filesystem::remove(*tpm_counter_path_, ec2);
-            std::filesystem::rename(ctmp, *tpm_counter_path_, ec2);
-            if (ec2) {
-                audit_log::security("ReplayDB", "counter",
-                                    "Failed to replace external monotonic counter");
-                throw std::runtime_error{"external monotonic counter update failed: " + ec2.message()};
-            }
-        }
+        write_external_counter(v);
     }
 }
 
