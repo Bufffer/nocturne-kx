@@ -819,8 +819,7 @@ int main(int argc, char** argv) {
                 throw std::runtime_error("tls-recv requires --cert, --key and --out");
             }
             TlsAcceptor acc(bind_host, port, cfg);
-            std::cout << "Listening on " << (bind_host.empty() ? "*" : bind_host)
-                      << ":" << acc.local_port() << " (TLS 1.3"
+            std::cout << "Listening on " << acc.local_address() << " (TLS 1.3"
                       << (require_client_cert ? ", mTLS required" : "") << ")...\n";
 
             // Serve clients until one delivers a packet. A client that fails

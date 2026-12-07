@@ -48,6 +48,7 @@
 #include <string>
 #include <system_error>
 #include <utility>
+#include <vector>
 
 #ifdef _WIN32
   #ifndef WIN32_LEAN_AND_MEAN
@@ -462,6 +463,16 @@ inline bool accept_error_is_transient(int err) noexcept {
 #endif
 }
 
+/**
+ * @brief Listens on @p bind_host:@p port, trying each address it resolves
+ *        to until one can be bound.
+ *
+ * An empty @p bind_host means every interface: IPv6 "::" with IPV6_V6ONLY
+ * off, which takes IPv4 clients too, and "0.0.0.0" only where that is not
+ * possible. The first getaddrinfo() result used to win, which is "::" with
+ * V6ONLY on by default on Windows (IPv4 clients were refused) and
+ * "0.0.0.0" with glibc (IPv6 clients were refused) (NKX-AUD-013).
+ */
 inline Socket tcp_listen(const std::string& bind_host, uint16_t port) {
     ensure_winsock_initialized();
 
@@ -481,30 +492,55 @@ inline Socket tcp_listen(const std::string& bind_host, uint16_t port) {
                                  std::string(gai_strerror(rc)));
     }
 
-    Socket sock(::socket(result->ai_family, result->ai_socktype,
-                         result->ai_protocol));
-    if (!sock.valid()) {
-        throw std::runtime_error("TLS listen socket() failed");
+    std::vector<const struct addrinfo*> candidates;
+    for (const struct addrinfo* it = result.get(); it != nullptr; it = it->ai_next) {
+        if (it->ai_family == AF_INET || it->ai_family == AF_INET6) candidates.push_back(it);
+    }
+    if (bind_host.empty()) {
+        std::stable_partition(candidates.begin(), candidates.end(),
+                              [](const struct addrinfo* ai) { return ai->ai_family == AF_INET6; });
     }
 
-    int yes = 1;
-    ::setsockopt(sock.get(), SOL_SOCKET, SO_REUSEADDR,
-                 reinterpret_cast<const char*>(&yes), sizeof(yes));
+    std::string failures;
+    const auto note = [&failures](const struct addrinfo* ai, const std::string& why) {
+        if (!failures.empty()) failures += "; ";
+        failures += endpoint_text(ai->ai_addr, static_cast<socklen_t>(ai->ai_addrlen)) +
+                    ": " + why;
+    };
+    for (const struct addrinfo* ai : candidates) {
+        Socket sock(::socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol));
+        if (!sock.valid()) {
+            note(ai, "socket(): " + socket_error_text(last_socket_error()));
+            continue;
+        }
 
-    if (::bind(sock.get(), result->ai_addr,
-#ifdef _WIN32
-               static_cast<int>(result->ai_addrlen)
-#else
-               result->ai_addrlen
-#endif
-               ) != 0) {
-        throw std::runtime_error("TLS bind() failed");
-    }
+        int yes = 1;
+        ::setsockopt(sock.get(), SOL_SOCKET, SO_REUSEADDR,
+                     reinterpret_cast<const char*>(&yes), sizeof(yes));
+        if (ai->ai_family == AF_INET6) {
+            int v6only = 0;
+            if (::setsockopt(sock.get(), IPPROTO_IPV6, IPV6_V6ONLY,
+                             reinterpret_cast<const char*>(&v6only), sizeof(v6only)) != 0 &&
+                bind_host.empty()) {
+                // No dual-stack here: listen on IPv4 rather than IPv6 only.
+                note(ai, "IPV6_V6ONLY=0: " + socket_error_text(last_socket_error()));
+                continue;
+            }
+        }
 
-    if (::listen(sock.get(), 8) != 0) {
-        throw std::runtime_error("TLS listen() failed");
+        if (::bind(sock.get(), ai->ai_addr, static_cast<socklen_t>(ai->ai_addrlen)) != 0) {
+            note(ai, "bind(): " + socket_error_text(last_socket_error()));
+            continue;
+        }
+        if (::listen(sock.get(), 8) != 0) {
+            note(ai, "listen(): " + socket_error_text(last_socket_error()));
+            continue;
+        }
+        return sock;
     }
-    return sock;
+    throw std::runtime_error("TLS listen on " + (bind_host.empty() ? "*" : bind_host) +
+                             ":" + port_str + " failed: " +
+                             (failures.empty() ? "no IPv4/IPv6 address" : failures));
 }
 
 /// Port the listening socket is bound to (resolves an ephemeral port 0).
@@ -522,6 +558,17 @@ inline uint16_t bound_port(const Socket& sock) {
         return ntohs(reinterpret_cast<const sockaddr_in6*>(&ss)->sin6_port);
     }
     throw std::runtime_error("TLS listen socket has an unexpected address family");
+}
+
+/// The address the listening socket is bound to, e.g. "[::]:4433".
+inline std::string bound_address(const Socket& sock) {
+    struct sockaddr_storage ss{};
+    socklen_t len = sizeof(ss);
+    if (::getsockname(sock.get(), reinterpret_cast<struct sockaddr*>(&ss),
+                      &len) != 0) {
+        throw std::runtime_error("TLS getsockname() failed");
+    }
+    return endpoint_text(reinterpret_cast<const struct sockaddr*>(&ss), len);
 }
 
 inline void apply_tls13_only(SSL_CTX* ctx) {
@@ -710,6 +757,7 @@ public:
         : ctx_(detail::make_server_ctx(cfg)),
           listen_sock_(detail::tcp_listen(bind_host, port)),
           local_port_(detail::bound_port(listen_sock_)),
+          local_address_(detail::bound_address(listen_sock_)),
           handshake_timeout_(cfg.handshake_timeout),
           io_timeout_(cfg.io_timeout) {}
 
@@ -717,6 +765,10 @@ public:
     TlsAcceptor& operator=(const TlsAcceptor&) = delete;
 
     uint16_t local_port() const { return local_port_; }
+
+    /// Numeric address and port actually bound, e.g. "[::]:4433" for every
+    /// interface (IPv4 clients included) or "127.0.0.1:4433".
+    const std::string& local_address() const noexcept { return local_address_; }
 
     /**
      * @brief Waits for the next client, then runs the TLS handshake with it
@@ -737,6 +789,7 @@ private:
     detail::CtxPtr ctx_;
     detail::Socket listen_sock_;
     uint16_t local_port_ = 0;
+    std::string local_address_;
     std::chrono::milliseconds handshake_timeout_;
     std::chrono::milliseconds io_timeout_;
 };

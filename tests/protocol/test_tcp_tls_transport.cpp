@@ -339,19 +339,48 @@ public:
     void dismiss() noexcept { port_ = 0; }
     ~AcceptUnblocker() {
         if (port_ == 0) return;
-        const raw_handle h = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-        if (h == kRawInvalid) return;
-        sockaddr_in a{};
-        a.sin_family = AF_INET;
-        a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-        a.sin_port = htons(port_);
-        (void)::connect(h, reinterpret_cast<const sockaddr*>(&a), sizeof(a));
-        raw_close(h);
+        // IPv4 first, then IPv6: the listener may be bound to either.
+        if (poke(AF_INET)) return;
+        (void)poke(AF_INET6);
     }
 
 private:
+    bool poke(int family) const noexcept {
+        const raw_handle h = ::socket(family, SOCK_STREAM, IPPROTO_TCP);
+        if (h == kRawInvalid) return false;
+        sockaddr_storage ss{};
+        socklen_t len = 0;
+        if (family == AF_INET6) {
+            auto* a = reinterpret_cast<sockaddr_in6*>(&ss);
+            a->sin6_family = AF_INET6;
+            a->sin6_port = htons(port_);
+            a->sin6_addr.s6_addr[15] = 1;  // ::1
+            len = sizeof(sockaddr_in6);
+        } else {
+            auto* a = reinterpret_cast<sockaddr_in*>(&ss);
+            a->sin_family = AF_INET;
+            a->sin_port = htons(port_);
+            a->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            len = sizeof(sockaddr_in);
+        }
+        const bool ok = ::connect(h, reinterpret_cast<const sockaddr*>(&ss), len) == 0;
+        raw_close(h);
+        return ok;
+    }
+
     uint16_t port_;
 };
+
+// True if this host can bind [::1] (some CI containers have no IPv6).
+bool ipv6_loopback_available() {
+    nocturne::transport::tls::detail::ensure_winsock_initialized();
+    RawSocket s(::socket(AF_INET6, SOCK_STREAM, IPPROTO_TCP));
+    if (!s.valid()) return false;
+    sockaddr_in6 a{};
+    a.sin6_family = AF_INET6;
+    a.sin6_addr.s6_addr[15] = 1;  // ::1
+    return ::bind(s.get(), reinterpret_cast<const sockaddr*>(&a), sizeof(a)) == 0;
+}
 
 // A TLS client driven by OpenSSL directly, for byte streams TcpTlsTransport
 // never produces (a frame cut off half-way). It does not verify the server.
@@ -446,9 +475,10 @@ TlsConfig client_config(const EphemeralCert&) {
     return TlsConfig{};  // no CA: the client skips server verification
 }
 
-// Sends one DATA frame from a fresh client and returns once @p acceptor
-// delivered it: proof that the acceptor still serves clients.
-void expect_acceptor_serves(TlsAcceptor& acceptor, const EphemeralCert& ec) {
+// Sends one DATA frame from a fresh client connecting to @p host and returns
+// once @p acceptor delivered it: proof that the acceptor serves clients.
+void expect_acceptor_serves(TlsAcceptor& acceptor, const EphemeralCert& ec,
+                            const std::string& host = "127.0.0.1") {
     const uint16_t port = acceptor.local_port();
     std::future<Bytes> server;
     AcceptUnblocker unblock(port);
@@ -462,7 +492,7 @@ void expect_acceptor_serves(TlsAcceptor& acceptor, const EphemeralCert& ec) {
         return std::move(f->data->ciphertext);
     });
     Session client_sess(12, FeatureSet{});
-    TcpTlsTransport client(client_sess, "127.0.0.1", port, client_config(ec));
+    TcpTlsTransport client(client_sess, host, port, client_config(ec));
     client.send(client_sess.make_data({}, Bytes{7, 7, 7}));
     REQUIRE(server.wait_for(10s) == std::future_status::ready);
     unblock.dismiss();
@@ -999,4 +1029,58 @@ TEST_CASE("TcpTlsTransport::send refuses a frame over the cap before writing it"
     REQUIRE(server.wait_for(10s) == std::future_status::ready);
     unblock.dismiss();
     CHECK(server.get() == Bytes{1, 2});
+}
+
+TEST_CASE("TlsAcceptor on every interface accepts IPv4 and IPv6 clients",
+          "[transport][tls]") {
+    EphemeralCert ec;
+    TlsAcceptor acceptor("", 0, server_config(ec));
+    INFO("bound to " << acceptor.local_address());
+    // IPv4 used to be refused on Windows ("::" with IPV6_V6ONLY on) ...
+    expect_acceptor_serves(acceptor, ec, "127.0.0.1");
+    if (!ipv6_loopback_available()) {
+        WARN("this host has no IPv6 loopback; the IPv6 half is skipped");
+        return;
+    }
+    // ... and IPv6 with glibc, which lists 0.0.0.0 first.
+    expect_acceptor_serves(acceptor, ec, "::1");
+}
+
+TEST_CASE("TlsAcceptor reports the address it is bound to", "[transport][tls]") {
+    EphemeralCert ec;
+    TlsAcceptor loopback("127.0.0.1", 0, server_config(ec));
+    CHECK(loopback.local_address() ==
+          "127.0.0.1:" + std::to_string(loopback.local_port()));
+
+    TlsAcceptor any("", 0, server_config(ec));
+    const std::string port = ":" + std::to_string(any.local_port());
+    CHECK((any.local_address() == "[::]" + port || any.local_address() == "0.0.0.0" + port));
+}
+
+TEST_CASE("TcpTlsTransport tries every address a name resolves to",
+          "[transport][tls]") {
+    // "localhost" resolves to ::1 and 127.0.0.1 on most hosts (Windows lists
+    // ::1 first). Only 127.0.0.1 listens here.
+    EphemeralCert ec;
+    TlsAcceptor acceptor("127.0.0.1", 0, server_config(ec));
+    const uint16_t port = acceptor.local_port();
+
+    std::future<Bytes> server;
+    AcceptUnblocker unblock(port);
+    server = std::async(std::launch::async, [&acceptor] {
+        Session sess(1, FeatureSet{});
+        TcpTlsTransport srv = acceptor.accept(sess);
+        auto f = srv.receive_blocking();
+        if (!f || !f->data) throw std::runtime_error("no DATA frame arrived");
+        return std::move(f->data->ciphertext);
+    });
+
+    TlsConfig cfg = client_config(ec);
+    cfg.connect_timeout = 1s;  // Windows reports a closed port only after ~2 s of retries
+    Session sess(2, FeatureSet{});
+    TcpTlsTransport client(sess, "localhost", port, cfg);
+    client.send(sess.make_data({}, Bytes{9}));
+    REQUIRE(server.wait_for(10s) == std::future_status::ready);
+    unblock.dismiss();
+    CHECK(server.get() == Bytes{9});
 }
