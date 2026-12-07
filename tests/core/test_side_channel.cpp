@@ -1,21 +1,20 @@
 /**
  * @file test_side_channel.cpp
- * @brief Side-channel protection validation tests
+ * @brief Tests for the libsodium-backed side-channel helpers
  *
  * Tests:
- * - Constant-time operations
- * - Timing attack resistance
- * - Memory safety
+ * - Constant-time comparison (results and timing)
+ * - Secure memory zeroing
  */
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/benchmark/catch_benchmark.hpp>
 #include "../../src/core/side_channel.hpp"
 #include <sodium.h>
+#include <algorithm>
+#include <array>
 #include <vector>
 #include <chrono>
-#include <numeric>
-#include <cmath>
 
 using namespace nocturne::side_channel;
 
@@ -205,104 +204,6 @@ TEST_CASE("Secure Memory Zeroing", "[side-channel][memory]") {
                 REQUIRE(buffer[i] == 0);
             }
         }
-    }
-}
-
-TEST_CASE("Constant-Time Conditional Copy", "[side-channel][ct-copy]") {
-    SECTION("Copy When True") {
-        std::array<uint8_t, 32> dst, src;
-        std::fill(dst.begin(), dst.end(), 0x00);
-        std::fill(src.begin(), src.end(), 0xFF);
-
-        constant_time_conditional_copy(dst.data(), src.data(), 32, true);
-
-        for (auto b : dst) {
-            REQUIRE(b == 0xFF);
-        }
-    }
-
-    SECTION("No Copy When False") {
-        std::array<uint8_t, 32> dst, src;
-        std::fill(dst.begin(), dst.end(), 0x00);
-        std::fill(src.begin(), src.end(), 0xFF);
-
-        constant_time_conditional_copy(dst.data(), src.data(), 32, false);
-
-        for (auto b : dst) {
-            REQUIRE(b == 0x00);
-        }
-    }
-
-    SECTION("Partial Copy") {
-        std::array<uint8_t, 64> dst, src;
-        std::fill(dst.begin(), dst.end(), 0xAA);
-        std::fill(src.begin(), src.end(), 0x55);
-
-        // Copy first 32 bytes
-        constant_time_conditional_copy(dst.data(), src.data(), 32, true);
-
-        // First 32 should be copied
-        for (size_t i = 0; i < 32; ++i) {
-            REQUIRE(dst[i] == 0x55);
-        }
-
-        // Last 32 should be unchanged
-        for (size_t i = 32; i < 64; ++i) {
-            REQUIRE(dst[i] == 0xAA);
-        }
-    }
-}
-
-TEST_CASE("Constant-Time String Comparison", "[side-channel][ct-string]") {
-    SECTION("Equal Strings") {
-        std::string a = "Hello, World!";
-        std::string b = "Hello, World!";
-
-        REQUIRE(constant_time_string_compare(a, b));
-    }
-
-    SECTION("Different Strings Same Length") {
-        std::string a = "Hello, World!";
-        std::string b = "Hello, Alice!";
-
-        REQUIRE_FALSE(constant_time_string_compare(a, b));
-    }
-
-    SECTION("Different String Lengths") {
-        std::string a = "Short";
-        std::string b = "Much Longer String";
-
-        REQUIRE_FALSE(constant_time_string_compare(a, b));
-    }
-
-    SECTION("Empty Strings") {
-        std::string a = "";
-        std::string b = "";
-
-        REQUIRE(constant_time_string_compare(a, b));
-    }
-}
-
-TEST_CASE("Constant-Time Mask Operations", "[side-channel][ct-ops]") {
-    SECTION("CT Mask True") {
-        uint32_t mask = ct_mask(true);
-        REQUIRE(mask == 0xFFFFFFFF);
-    }
-
-    SECTION("CT Mask False") {
-        uint32_t mask = ct_mask(false);
-        REQUIRE(mask == 0x00000000);
-    }
-
-    SECTION("CT Select") {
-        uint32_t a = 0x12345678;
-        uint32_t b = 0xABCDEF00;
-
-        uint32_t result_true = ct_select_u32(a, b, true);
-        uint32_t result_false = ct_select_u32(a, b, false);
-
-        REQUIRE(result_true == b);
-        REQUIRE(result_false == a);
     }
 }
 

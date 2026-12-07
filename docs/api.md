@@ -19,7 +19,7 @@ The full API reference is generated from source headers by Doxygen on every push
 | `nocturne::hsm` | `HSMInterface`, `PKCS11HSM`, `FileHSM`, `HSMError`, `KeyPolicy`, `KeyRotationManager` |
 | `nocturne::security` | `AuditLogger`, `SIEMConnector`, `KeyRotationManager` |
 | `nocturne::protocol` | `Packet`, `encrypt_packet`, `decrypt_packet`, `EncryptOptions`, `DecryptOptions` |
-| `nocturne::side_channel` | `secure_zero_memory`, `constant_time_compare`, `ct_select` |
+| `nocturne::side_channel` | `secure_zero_memory`, `constant_time_compare` |
 | `nocturne` (root) | `Result<T>`, `Error`, `ErrorCode`, `BytesView`, `MutableBytesView`, `Session`, `TrustStore` |
 
 ## Important types

@@ -11,7 +11,7 @@ C++23 cryptographic communication toolkit. libsodium + optional liboqs (ML-KEM-1
 - `src/hsm/{hsm_interface,pkcs11_hsm,hsm_errors}.hpp` — production HSM hierarchy
 - `src/security/{audit_logger,key_rotation,siem_connector}.hpp` — hash-chained signed audit, dual-control rotation, SIEM formatters
 - `src/pqc/pqc_config.hpp`, `src/pqc/kem/{kem_interface,kem_factory,mlkem_wrapper,hybrid_kem}` — ML-KEM-1024 + X25519 hybrid KEM (NIST SP 800-56Cr2 combiner)
-- `src/core/side_channel.{hpp,cpp}` — sodium_memcmp/memzero, branchless ct_select
+- `src/core/side_channel.{hpp,cpp}` — `constant_time_compare` (sodium_memcmp) and `secure_zero_memory` (sodium_memzero), nothing else
 
 ## Build
 - Single canonical `CMakeLists.txt` (v4.0.0). Defaults: ENABLE_PQC=ON, ENABLE_TLS_TRANSPORT=ON, BUILD_TESTS=OFF. liboqs falls back to FetchContent 0.12.0 when not system-installed.
