@@ -34,6 +34,12 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     endif()
 endif()
 
+# Windows: <windows.h> pulls in <wingdi.h>, whose ERROR macro (0) breaks the
+# Severity::ERROR / AuditSeverity::ERROR enumerators. Nothing here uses GDI.
+if(WIN32)
+    add_compile_definitions(NOGDI)
+endif()
+
 # Hardening flags (used by the production/Dockerfile build path).
 # MIL-STD-style hardening: full RELRO, NX stack, stack canaries, fortified
 # libc, deterministic integer overflow, plus Intel CET on x86_64.
@@ -243,6 +249,12 @@ if(NOT BUILD_FUZZER)
     # CMAKE_DL_LIBS resolves to "dl" on Linux/Alpine and "" on Windows
     # (where kernel32 is auto-linked by MSVC).
     target_link_libraries(nocturne-kx ${CMAKE_DL_LIBS})
+
+    # Winsock: only MSVC honours the headers' #pragma comment(lib, "Ws2_32.lib"),
+    # so MinGW and Clang need the import library named explicitly.
+    if(WIN32)
+        target_link_libraries(nocturne-kx ws2_32)
+    endif()
 
     # tls-send / tls-recv subcommands use src/tcp_tls_transport.hpp.
     if(ENABLE_TLS_TRANSPORT)
@@ -487,10 +499,10 @@ if(BUILD_TESTS)
     if(ENABLE_PQC)
         add_executable(pqc-basic-test tests/pqc/test_liboqs_basic.cpp)
         target_include_directories(pqc-basic-test PRIVATE ${LIBOQS_INCLUDE_DIR})
-        target_link_libraries(pqc-basic-test ${LIBOQS_LIBRARY})
+        target_link_libraries(pqc-basic-test PRIVATE ${LIBOQS_LIBRARY})
 
         if(WIN32)
-            target_link_libraries(pqc-basic-test bcrypt)
+            target_link_libraries(pqc-basic-test PRIVATE bcrypt)
         endif()
 
         add_test(NAME pqc-basic-test COMMAND pqc-basic-test)
@@ -515,7 +527,7 @@ if(BUILD_TESTS)
             )
 
             if(WIN32)
-                target_link_libraries(pqc-comprehensive-test bcrypt)
+                target_link_libraries(pqc-comprehensive-test PRIVATE bcrypt)
             endif()
 
             add_test(NAME pqc-comprehensive-test COMMAND pqc-comprehensive-test)
