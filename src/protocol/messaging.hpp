@@ -4,8 +4,8 @@
 /// Bridges the wire format in @c packet.hpp with the crypto primitives in
 /// @c kdf.hpp / @c aead.hpp / @c signing.hpp into a single one-call API
 /// that handles AEAD key derivation, optional ratchet mixing, optional
-/// classical and/or PQC signatures, optional replay-DB counter tracking,
-/// and rate limiting.
+/// classical and/or PQC signatures, and optional replay-DB counter
+/// tracking.
 ///
 /// Two pairs:
 ///   - @ref encrypt_packet / @ref decrypt_packet for the classical

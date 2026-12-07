@@ -45,10 +45,6 @@ data:
   audit-log-path: "/state/audit.jsonl"
   audit-log-level: "INFO"
 
-  # Rate limiting configuration
-  rate-limit-max-requests-per-minute: "60"
-  rate-limit-max-requests-per-hour: "1000"
-
   # Key rotation configuration
   key-rotation-max-lifetime-days: "30"
   key-rotation-max-operations: "1000000"
