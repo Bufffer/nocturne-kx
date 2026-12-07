@@ -71,6 +71,17 @@ inline constexpr std::size_t MAX_CIPHERTEXT_SIZE = 1 * 1024 * 1024;  // 1 MiB
     if ((p.flags & static_cast<std::uint8_t>(~KNOWN_FLAGS_MASK)) != 0) {
         return err(ErrorCode::PacketFlagInconsistent, "unknown flag bits set");
     }
+    // Same caps as deserialize(): never emit a packet the receiver is
+    // guaranteed to reject. Without these, encrypting more than ~1 MiB
+    // "succeeded" and produced a packet that could never be decrypted.
+    if (p.aad.size() > MAX_AAD_SIZE) {
+        return err(ErrorCode::PacketFieldOversized,
+                   "AAD size exceeds maximum allowed");
+    }
+    if (p.ciphertext.size() > MAX_CIPHERTEXT_SIZE) {
+        return err(ErrorCode::PacketFieldOversized,
+                   "ciphertext size exceeds maximum allowed");
+    }
 
     Bytes out;
     out.reserve(

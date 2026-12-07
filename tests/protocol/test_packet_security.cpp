@@ -752,6 +752,34 @@ TEST_CASE("ReplayDB: a legacy length field that wraps 32-bit arithmetic is rejec
     }
 }
 
+TEST_CASE("encrypt refuses what decrypt would reject: payload and AAD caps",
+          "[packet][regression]") {
+    // A plaintext just over 1 MiB used to encrypt "successfully" into a
+    // packet whose ciphertext exceeded MAX_CIPHERTEXT_SIZE, so every decrypt
+    // of it failed. serialize() now enforces the same caps as deserialize().
+    init_once();
+    auto rx = gen_x25519();
+    constexpr std::size_t kMaxCt  = 1024 * 1024;
+    constexpr std::size_t kMaxAad = 64 * 1024;
+    constexpr std::size_t kTag    = crypto_aead_xchacha20poly1305_ietf_ABYTES;
+
+    const Bytes largest(kMaxCt - kTag, 0x42);  // Ciphertext exactly at the cap.
+    auto wire = encrypt_packet(rx.pk, largest, EncryptOptions{});
+    REQUIRE(wire.has_value());
+    auto back = decrypt_packet(rx.pk, rx.sk, *wire);
+    REQUIRE(back.has_value());
+    REQUIRE(*back == largest);
+
+    const Bytes too_big(kMaxCt - kTag + 1, 0x42);
+    auto refused = encrypt_packet(rx.pk, too_big, EncryptOptions{});
+    REQUIRE_FALSE(refused.has_value());
+    REQUIRE(refused.error().code == ErrorCode::PacketFieldOversized);
+
+    auto big_aad = encrypt_packet(rx.pk, kPlain, EncryptOptions{.aad = Bytes(kMaxAad + 1, 0x01)});
+    REQUIRE_FALSE(big_aad.has_value());
+    REQUIRE(big_aad.error().code == ErrorCode::PacketFieldOversized);
+}
+
 TEST_CASE("encrypt/decrypt: no per-process operation budget", "[packet][regression]") {
     // NKX-AUD-016: a process-wide limiter inside encrypt/decrypt refused every
     // operation after the 10th per receiver key for the rest of the process,
