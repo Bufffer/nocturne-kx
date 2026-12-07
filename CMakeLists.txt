@@ -361,6 +361,21 @@ if(BUILD_TESTS)
         )
         add_test(NAME side-channel-test COMMAND side-channel-test)
 
+        # Secure allocator regression tests (NKX-AUD-002).
+        add_executable(memory-protection-test
+            tests/security/test_memory_protection.cpp
+            src/security/inline/memory_protection.cpp
+        )
+        target_link_libraries(memory-protection-test PRIVATE
+            Catch2::Catch2WithMain
+            ${SODIUM_LIBRARIES}
+        )
+        target_include_directories(memory-protection-test PRIVATE
+            ${SODIUM_INCLUDE_DIRS}
+            ${CMAKE_CURRENT_SOURCE_DIR}/src
+        )
+        add_test(NAME memory-protection-test COMMAND memory-protection-test)
+
         # Foundation tests (P5.0/P5.1) — error/result/byte_span/flags/types.
         # types.hpp pulls in <sodium.h> for the libsodium-derived KeyPair
         # sizes (crypto_kx_*BYTES, crypto_sign_*BYTES), so the test
