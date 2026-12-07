@@ -123,15 +123,17 @@ jobs:
       run: |
         ./nocturne-tests "[softhsm]"
 
-  # The whole test suite under AddressSanitizer (+ LeakSanitizer) and
-  # UndefinedBehaviorSanitizer. These jobs used to build with
-  # BUILD_TESTS=OFF and only echo "Tests disabled" (NKX-AUD-026).
+  # The whole test suite under AddressSanitizer (+ LeakSanitizer),
+  # UndefinedBehaviorSanitizer and ThreadSanitizer. These jobs used to build
+  # with BUILD_TESTS=OFF and only echo "Tests disabled" (NKX-AUD-026). TSan
+  # turns the probabilistic concurrency tests (e.g. the global allocator's
+  # first-use race, NKX-AUD-003) into deterministic reports.
   build-debug:
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        sanitizer: [address, undefined]
+        sanitizer: [address, undefined, thread]
 
     steps:
     - uses: actions/checkout@v4
@@ -159,11 +161,18 @@ jobs:
     - name: Build with sanitizer
       run: cmake --build ${{github.workspace}}/build-${{matrix.sanitizer}} --config Debug
 
+    # Ubuntu 24.04 kernels use 32 bits of mmap ASLR entropy, which makes
+    # TSan abort with "unexpected memory mapping" before any test runs.
+    - name: Reduce ASLR entropy for ThreadSanitizer
+      if: matrix.sanitizer == 'thread'
+      run: sudo sysctl vm.mmap_rnd_bits=28
+
     - name: Run tests with sanitizer
       working-directory: ${{github.workspace}}/build-${{matrix.sanitizer}}
       env:
         ASAN_OPTIONS: detect_leaks=1:abort_on_error=1:strict_string_checks=1
         UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        TSAN_OPTIONS: halt_on_error=1:second_deadlock_stack=1
       run: |
         ctest --output-on-failure --timeout 600
 
