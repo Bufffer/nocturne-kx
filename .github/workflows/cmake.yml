@@ -151,8 +151,14 @@ jobs:
 
     - name: Configure CMake with sanitizer
       run: |
+        # One toolchain for C and C++: liboqs (C, built from source) used to be
+        # compiled by GCC while the tests were compiled by Clang, and every
+        # binary linking liboqs aborted with "linked against incompatible ASan
+        # runtimes" (TSan: segfault at start-up). liboqs stays uninstrumented;
+        # the sanitizer flags apply to the C++ code only.
         cmake -B ${{github.workspace}}/build-${{matrix.sanitizer}} \
           -DCMAKE_BUILD_TYPE=Debug \
+          -DCMAKE_C_COMPILER=clang-19 \
           -DCMAKE_CXX_COMPILER=clang++-19 \
           -DBUILD_TESTS=ON \
           -DCMAKE_CXX_FLAGS="-fsanitize=${{matrix.sanitizer}} -fno-sanitize-recover=all -fno-omit-frame-pointer" \
@@ -175,6 +181,13 @@ jobs:
         TSAN_OPTIONS: halt_on_error=1:second_deadlock_stack=1
       run: |
         ctest --output-on-failure --timeout 600
+
+    # Diagnostics only: which runtimes a liboqs-linked binary pulls in.
+    - name: Show sanitizer runtime linkage on failure
+      if: failure()
+      working-directory: ${{github.workspace}}/build-${{matrix.sanitizer}}
+      run: |
+        ldd ./pqc-basic-test | grep -iE "asan|tsan|ubsan|clang_rt|libstdc|libgcc" || true
 
   # Native Windows build with MSYS2 UCRT64 (GCC). Catches MinGW-only
   # breakage that the Linux jobs cannot see, such as the configure/link

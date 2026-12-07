@@ -65,12 +65,17 @@ void generate_self_signed_pem(const std::string& cert_path,
     REQUIRE(X509_gmtime_adj(X509_getm_notAfter(x), 60 * 60 * 24) != nullptr);
     REQUIRE(X509_set_pubkey(x, pkey) == 1);
 
-    X509_NAME* name = X509_get_subject_name(x);
+    // Build the name separately: OpenSSL 4 returns a const X509_NAME* from
+    // X509_get_subject_name, so editing it in place no longer compiles.
+    X509_NAME* name = X509_NAME_new();
+    REQUIRE(name != nullptr);
     REQUIRE(X509_NAME_add_entry_by_txt(
                 name, "CN", MBSTRING_ASC,
                 reinterpret_cast<const unsigned char*>("localhost"),
                 -1, -1, 0) == 1);
+    REQUIRE(X509_set_subject_name(x, name) == 1);  // Both setters copy the name.
     REQUIRE(X509_set_issuer_name(x, name) == 1);
+    X509_NAME_free(name);
 
     // Ed25519 self-sign requires nullptr digest.
     REQUIRE(X509_sign(x, pkey, nullptr) > 0);
