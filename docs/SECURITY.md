@@ -52,6 +52,7 @@ Every primitive is a libsodium or liboqs call. The constructions built from them
 ## What Nocturne-KX does not protect against
 
 - **Endpoint compromise.** If the process's memory is readable by an attacker, session keys are exposed. Secure enclaves (SGX, TrustZone) are out of scope.
+- **Compromise of a receiver's long-term key.** Packets have no forward secrecy: whoever obtains a receiver's secret key can decrypt every packet ever sent to it. `--ratchet` adds a second ephemeral DH, but with the same long-term key, so it changes nothing (NKX-AUD-007). The Double Ratchet in `src/double_ratchet.hpp` has forward secrecy but is not used by packets.
 - **Network metadata.** Packet sizes and timing are observable. Traffic analysis is not addressed.
 - **Denial of service.** The library does not rate-limit. Callers must enforce limits at the transport or service layer, per connection or per authenticated peer. `MAX_PACKET_SIZE` bounds the work done for a single packet.
 - **Compromised HSM PIN.** If an attacker obtains the HSM PIN and physical/network access to the token, they can sign arbitrary messages. Dual-control rotation requires two operators, which raises the bar but does not eliminate the risk.

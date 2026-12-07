@@ -22,7 +22,7 @@ const fields: Field[] = [
   { name: 'eph_pk',    size: '32 B', description: 'X25519 ephemeral public key. Zeroed when HAS_PQC_KEM is set.', group: 'header' },
   { name: 'nonce',     size: '24 B', description: 'XChaCha20-Poly1305 nonce. Derived deterministically per session.', group: 'header' },
   { name: 'counter',   size: '8 B',  description: 'Monotonic per-receiver counter; replay DB enforces strict ordering.', group: 'header' },
-  { name: 'ratchet_pk', size: '32 B', description: 'Optional DH-ratchet public key (HAS_RATCHET).', optional: true, group: 'header' },
+  { name: 'ratchet_pk', size: '32 B', description: 'Optional second ephemeral key (--ratchet, HAS_RATCHET). Its DH is with the receiver\'s long-term key, so it adds no forward secrecy.', optional: true, group: 'header' },
   { name: 'kem_type',  size: '1 B',  description: 'KEMType byte: HYBRID_X25519_MLKEM1024 (1) or PURE_MLKEM1024 (2).', optional: true, group: 'kem' },
   { name: 'kem_ct_len', size: '4 B', description: 'KEM ciphertext length (1568 for ML-KEM-1024 alone, 1600 for hybrid).', optional: true, group: 'kem' },
   { name: 'kem_ct',    size: '1568–1600 B', description: 'KEM ciphertext. Receiver decapsulates with sk; sender derives via encapsulate.', optional: true, group: 'kem' },

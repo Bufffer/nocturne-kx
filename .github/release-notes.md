@@ -12,7 +12,7 @@ First tagged release of Nocturne-KX, a C++23 hybrid post-quantum cryptographic t
 - **PKCS#11 HSM integration** — full OASIS v2.40 `CK_FUNCTION_LIST`, validated against SoftHSM2 in CI. Compatible with Thales Luna, Utimaco, YubiHSM2, AWS CloudHSM.
 - **BLAKE2b hash-chained audit log** — optional per-record Ed25519 signatures, WORM directory mirroring, `audit-verify` CLI command.
 - **TLS 1.3 transport** — `tls-send` / `tls-recv` CLI subcommands, optional mTLS, SNI.
-- **SIGMA handshake + Double Ratchet** — for long-lived bidirectional sessions.
+- **SIGMA handshake + Double Ratchet** — library code with `hs-demo` / `dr-demo`; not wired to packets. Packets have no forward secrecy, with or without `--ratchet`.
 - **Complete documentation site** — [bufffer.github.io/nocturne-kx](https://bufffer.github.io/nocturne-kx/)
 
 ### Linux binary

@@ -55,6 +55,7 @@ Claims that the code did not back were corrected (NKX-AUD-027). Entries in the 1
 
 - **No FIPS mode (NKX-AUD-023):** `-DENABLE_FIPS=ON` only defined `NOCTURNE_FIPS_MODE`, which no code read, while the build summary printed "FIPS mode: ON". The option is gone; passing it now prints a CMake warning, and the Dockerfile no longer sets it. PKCS11HSM's `require_fips` (and `NOCTURNE_HSM_FIPS`) is documented as what it is: a label that `get_status()` reports, never enforced. PKCS#11 v2.40 has no standard FIPS token flag to check.
 - **Hybrid KEM combiner (NKX-AUD-008):** the docs called it an "SP 800-56C R2" (HKDF-SHA-256) combiner. It is a project-specific keyed-BLAKE2b hash over both shared secrets that does not bind the KEM ciphertexts or public keys; packets bind the ciphertext through the AEAD associated data, stand-alone `HybridKEM` users must do it themselves. The docs now give the real construction and labels, the 1601-byte hybrid ciphertext, and the real CLI defaults (`--kem x25519`, no PQC signature; hybrid is recommended, not default). A hybrid PQC signature does not satisfy a receiver that pins only `--expect-signer`.
+- **`--ratchet` gives no forward secrecy (NKX-AUD-007):** the docs and `EncryptOptions::use_ratchet` promised forward secrecy, and the root SECURITY.md listed "forward secrecy via Double Ratchet". The extra DH is with the receiver's same long-term key, and the Double Ratchet is not wired to packets, so packets have no forward secrecy. The docs say so; the flag itself is unchanged.
 
 ---
 

@@ -27,7 +27,11 @@ Nocturne-KX implements multiple layers of security:
 - Audit logging for compliance
 
 ### Protocol Security
-- Forward secrecy via Double Ratchet protocol
+- No forward secrecy for packets: every packet is encrypted to the receiver's
+  long-term key, so whoever obtains that key can decrypt every recorded
+  packet. `--ratchet` does not change this (NKX-AUD-007). The Double Ratchet
+  in `src/double_ratchet.hpp` has forward secrecy, but it is a library and a
+  demo (`dr-demo`); packets do not use it.
 - Replay attack protection with nonce tracking
 - Authenticated encryption with XChaCha20-Poly1305
 - No built-in rate limiting: enforce DoS limits at the transport or service layer

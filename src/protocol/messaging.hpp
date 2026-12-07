@@ -62,9 +62,11 @@ struct EncryptOptions {
     /// @c DecryptOptions::min_rotation_id on the receive side.
     std::uint32_t rotation_id{0};
 
-    /// Mix an ephemeral DH share into the AEAD key for forward secrecy.
-    /// Honored by @ref encrypt_packet; ignored by @ref encrypt_packet_kem
-    /// (the KEM already supplies the ephemeral half).
+    /// Mix a second ephemeral DH share into the AEAD key. This gives NO
+    /// forward secrecy (NKX-AUD-007): the extra DH is with the receiver's
+    /// same long-term X25519 key, so whoever obtains that key recomputes
+    /// it from the public ratchet_pk in the packet. Honored by
+    /// @ref encrypt_packet; ignored by @ref encrypt_packet_kem.
     bool use_ratchet{false};
 
     /// Optional classical Ed25519 signer. When set, the packet is bound to

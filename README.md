@@ -21,7 +21,7 @@ The library ships as a single static binary with no runtime dependencies beyond 
 
 **Hash-chained audit log.** Every encrypt and decrypt writes a JSONL record whose BLAKE2b-256 hash is chained to the previous entry. Records can be Ed25519-signed per-entry. `audit-verify` checks the entire chain in a single pass.
 
-**SIGMA-style handshake and Double Ratchet.** For long-lived sessions, the optional handshake layer runs a 3-message SIGMA-I style exchange (Ed25519 identities bound into a BLAKE2b transcript, X25519 ephemerals, MAC key confirmation). It is not yet wired to the packet layer or to the separate Signal-style double ratchet with DH ratchet, send/receive chains, and skipped-key cache capped at 128 entries.
+**SIGMA-style handshake and Double Ratchet (library only).** The handshake layer runs a 3-message SIGMA-I style exchange (Ed25519 identities bound into a BLAKE2b transcript, X25519 ephemerals, MAC key confirmation). The separate Signal-style Double Ratchet has a DH ratchet, per-direction chains and a skipped-key store capped at 1000 entries. Neither is wired to the packet layer or the CLI beyond `hs-demo` and `dr-demo`. Packets themselves have no forward secrecy: they are encrypted to the receiver's long-term key, and `--ratchet` does not change that (NKX-AUD-007).
 
 **PKCS#11 HSM integration.** A full OASIS PKCS#11 v2.40 adapter validated in CI against SoftHSM2. The CLI also ships a `FileHSM` for development: Ed25519 keys encrypted at rest with Argon2id-derived XChaCha20-Poly1305, passphrase via `NOCTURNE_HSM_PASSPHRASE` env var.
 
