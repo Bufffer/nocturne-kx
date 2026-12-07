@@ -22,8 +22,8 @@ const features: Feature[] = [
     accent: 'cyan'
   },
   {
-    title: 'Bidirectional replay protection',
-    body: 'Prefix-based counter separation on a MAC-protected on-disk DB.',
+    title: 'Replay protection',
+    body: 'Opt-in per-signer counters in an encrypted on-disk DB. Needs a pinned signer; rollback detection needs the external counter file.',
     href: './guide/replay',
     iconPath:
       'M3 12a9 9 0 1 0 3.5-7.1M3 4v6h6',

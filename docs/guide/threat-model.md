@@ -36,12 +36,18 @@ no PQC signature. NIST Level 5 post-quantum security parameter
 Mallory captures a packet from a previous session and re-sends it
 hoping the receiver will accept and act on it.
 
-**Mitigation:** `ReplayDB` stores a monotonic counter per
-`(receiver, session)` tuple in a MAC-protected, atomically-written file.
-Any counter `≤ last seen` is rejected with `ErrorCode::ReplayDetected`
-*before* AEAD decryption is attempted. The prefix-based counter separation means independent sessions can run
-in parallel without sharing a single linear counter that an attacker
-could exhaust.
+**Mitigation (opt-in):** with `--replay-db`, `ReplayDB` stores the
+highest accepted counter per `(receiver, signer, session)` in a file
+encrypted under a key derived from the MAC key. Any counter `≤ last seen`
+is rejected with `ErrorCode::ReplayDetected` *before* AEAD decryption is
+attempted, and a new counter is committed only after the packet
+authenticates. It requires a pinned signer; unsigned traffic has no
+replay protection.
+
+**Limits:** restoring an older copy of the DB re-opens the replay window
+unless the `--tpm-counter` file (a plain file, not a TPM) is kept out of
+the attacker's reach; writes have no `fsync`; and two processes sharing
+a DB can both accept the same packet (NKX-AUD-005).
 
 ### Pinned-signer impersonation
 

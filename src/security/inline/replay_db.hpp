@@ -12,8 +12,9 @@
 /// key derived from the MAC key (`crypto_generichash(mac_key,
 /// "replaydb-enc")`). Each persist cycle increments the file's version
 /// counter; rollback by an attacker with file-system access is
-/// detected by an optional external monotonic counter (TPM-backed or
-/// file-bridged) the user supplies.
+/// detected only by the optional external counter, which is a plain
+/// file the user supplies (CLI: --tpm-counter). Nothing here talks to a
+/// TPM.
 ///
 /// **Counter binding.** A store written while an external counter is
 /// configured records that in its encrypted, authenticated content, as
@@ -32,9 +33,11 @@
 ///   Every public method takes an internal mutex. Safe to share across
 ///   threads.
 /// @par Exception safety
-///   Strong. The on-disk store is updated via temp-file rename so a
-///   crash leaves the previous file intact. In-memory state changes
-///   commit only after persist_unlocked succeeds.
+///   In-memory state changes commit only after persist_unlocked
+///   succeeds. The on-disk store is replaced via temp-file rename, but
+///   without fsync, and a failed rename falls back to remove + rename;
+///   a crash or power loss can therefore still leave a missing, empty
+///   or older file (NKX-AUD-005).
 ///
 /// @version 1.0.0
 
@@ -95,7 +98,7 @@ class ReplayDB {
     ///                         generated — useful for tests, never for
     ///                         production.
     /// @param tpm_counter_path Optional path to an external monotonic
-    ///                         counter (TPM or file-bridge). When set,
+    ///                         counter file (a plain file). When set,
     ///                         load() refuses to open a file whose
     ///                         version is less than the counter's
     ///                         value, and CreateNew refuses while the

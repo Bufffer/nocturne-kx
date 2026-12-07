@@ -60,8 +60,9 @@ The resulting binary lives at `build/nocturne-kx`. Sanity check:
 ```
 
 If `self-test` reports any failure, **stop** and open an issue.
-The binary's other subcommands assume libsodium and ML-KEM both initialise
-cleanly.
+It covers only the classical path (X25519, Ed25519, one packet round
+trip, the replay DB store); the hybrid steps below are the first
+exercise of ML-KEM and ML-DSA.
 
 ## Generate hybrid PQC keys
 
@@ -79,11 +80,23 @@ both. (The combiner is project-specific, not an SP 800-56C KDF; see
 ```
 
 ::: warning Key hygiene
-The secret keys end up as raw bytes on disk. For production, point
-`--sign-hsm-uri` at a `file://` (dev) or `hsm://token:label` URI
-(PKCS#11). The [HSM guide](./hsm) walks through SoftHSM2 and Thales
-Luna setups.
+The secret keys end up as raw bytes on disk, with your default file
+permissions: run `chmod 600 ./keys/*_sk.bin`. An HSM can hold only the
+classical Ed25519 signing key (`--sign-hsm-uri hsm://token:label`,
+PKCS#11); the KEM and PQC signing keys always stay in files. The
+[HSM guide](./hsm) walks through SoftHSM2.
 :::
+
+## Create the replay databases
+
+Replay protection is opt-in and needs a DB on each side, created once,
+and a 32-byte MAC key:
+
+```bash
+head -c 32 /dev/urandom > ./keys/replay.macsk
+./build/nocturne-kx replay-db-init --replay-db ./tx.db --mac-key ./keys/replay.macsk
+./build/nocturne-kx replay-db-init --replay-db ./rx.db --mac-key ./keys/replay.macsk
+```
 
 ## Encrypt
 
@@ -95,11 +108,12 @@ echo "meet at midnight" | ./build/nocturne-kx encrypt \
   --pqc-sign-pk ./keys/sender_hybrid_sig_pk.bin \
   --pqc-sig-type hybrid \
   --aad "session-7f3a" \
-  --replay-db ./replay.db \
+  --replay-db ./tx.db --mac-key ./keys/replay.macsk \
   --in /dev/stdin --out ./msg.pkt
+# Encrypted (Hybrid X25519+ML-KEM-1024 + Hybrid-Ed25519-ML-DSA-87) -> "./msg.pkt" (6457 bytes)
 
-# msg.pkt is ~4.9 KiB: 78-byte header + 1600 B KEM ct + 16 B aad + 32 B
-# AEAD payload + 4691 B hybrid signature.
+# 70 B fixed header + 32 B signer key id + 1606 B KEM block
+# + 8 B lengths + 12 B aad + 33 B AEAD ciphertext + 4696 B signature block
 ```
 
 What just happened, in plain English:
@@ -113,9 +127,13 @@ What just happened, in plain English:
    the plaintext; the header, the KEM ciphertext and `--aad` are
    authenticated as associated data.
 4. A hybrid Ed25519 ⊕ ML-DSA-87 signature was computed over the
-   serialised packet head (everything before the signature block).
-5. A monotonic counter was written to `./replay.db` for the
-   `(receiver, session)` tuple.
+   serialised packet with the signature fields cleared; the signer's key
+   id is bound into the packet.
+5. The sender's counter for this receiver was advanced in `./tx.db` and
+   written into the packet.
+
+The packet has no forward secrecy: anyone who later obtains
+`receiver_hybrid_sk.bin` can decrypt it.
 
 ## Decrypt
 
@@ -128,7 +146,7 @@ The receiver auto-detects the KEM mode from the flags byte, no
   --rx-sk ./keys/receiver_hybrid_sk.bin \
   --expect-pqc-signer ./keys/sender_hybrid_sig_pk.bin \
   --pqc-sig-type hybrid \
-  --replay-db ./replay.db \
+  --replay-db ./rx.db --mac-key ./keys/replay.macsk \
   --in ./msg.pkt --out ./plaintext
 
 cat ./plaintext
@@ -137,16 +155,20 @@ cat ./plaintext
 
 ## Prove replay protection
 
-The bidirectional replay defence rejects a second
-decrypt of the same packet:
+Running the same decrypt again is rejected. The pinned signer is
+required: with `--replay-db` and no `--expect-signer` /
+`--expect-pqc-signer`, `decrypt` refuses with
+`ReplaySenderUnauthenticated`.
 
 ```bash
 ./build/nocturne-kx decrypt \
   --rx-pk ./keys/receiver_hybrid_pk.bin \
   --rx-sk ./keys/receiver_hybrid_sk.bin \
-  --replay-db ./replay.db \
+  --expect-pqc-signer ./keys/sender_hybrid_sig_pk.bin \
+  --pqc-sig-type hybrid \
+  --replay-db ./rx.db --mac-key ./keys/replay.macsk \
   --in ./msg.pkt --out ./stolen.txt
-# ReplayDetected: counter 1 ≤ last seen 1
+# ERR: ReplayDetected: replay detected: counter too small
 # exit 2
 ```
 

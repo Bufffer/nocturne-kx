@@ -36,7 +36,7 @@ after the packet authenticates. It writes no audit-log entry.
 | `src/pqc/sig/`                       | `SignatureScheme` + `SignatureFactory` + `HybridSig` + ML-DSA-87 wrapper.          |
 | `src/hsm/hsm_interface.hpp`          | Enterprise `nocturne::hsm::HSMInterface`: rotation, audit, policy.                |
 | `src/hsm/pkcs11_hsm.hpp`             | Full OASIS PKCS#11 v2.40 `CK_FUNCTION_LIST` (P7.1).                                |
-| `src/security/inline/replay_db.hpp`  | Encrypted, MAC-authenticated, atomic on-disk counter store.                       |
+| `src/security/inline/replay_db.hpp`  | Encrypted, MAC-keyed on-disk counter store (temp file + rename, no fsync).        |
 | `src/security/audit_logger.hpp`      | Enterprise audit logger; chain head reproducible via `verify_chain()`.            |
 | `src/security/key_rotation.hpp`      | Dual-control rotation manager; calls `HSMInterface::generate_key`.                |
 | `src/security/siem_connector.hpp`    | Syslog/CEF/LEEF formatters + UDP/TCP/TLS sinks.                                   |
@@ -63,9 +63,12 @@ at the flags byte to pick the KEM mode, then `decapsulate` + `decrypt` +
 ## Replay database
 
 On-disk format: `[8B version|MSB=encryption-flag][24B nonce][4B ct_len][AEAD ct]`,
-with the plaintext version as AAD so an attacker can't downgrade an
-encrypted DB to a plain one. Writes go to a `.tmp` file and `rename(2)`
-to provide atomicity even across crashes.
+with the plaintext version as AAD. Writes go to a `.tmp` file that is
+renamed over the DB. There is no `fsync`, and a failed rename falls back
+to delete-then-rename, so a crash can still lose or roll back the DB
+(NKX-AUD-005). A missing DB is refused; an older copy is caught only
+with the `--tpm-counter` file. Nothing locks the DB between processes.
+See [replay protection](./guide/replay).
 
 ## HSM hierarchy
 
@@ -93,8 +96,10 @@ CI against SoftHSM2, see `.github/workflows/cmake.yml` step
 - `KEMInterface` and `SignatureScheme` are stateless and thread-safe.
 - `FileHSM` and `PKCS11HSM` both use a `mutable std::mutex` to serialise
   state mutations; concurrent `sign()` is safe.
-- `ReplayDB` is **not** thread-safe internally, single-writer is
-  enforced at the policy layer. Use one `ReplayDB` per process.
+- `ReplayDB` takes an internal mutex on every call, so threads of one
+  process can share an instance. Nothing coordinates processes: two
+  processes on one DB file lose each other's updates, so use one process
+  per DB.
 - `AuditLogger` is single-writer; multi-writer mode is not supported
   (the chain head is global state).
 

@@ -32,7 +32,9 @@ Nocturne-KX implements multiple layers of security:
   packet. `--ratchet` does not change this (NKX-AUD-007). The Double Ratchet
   in `src/double_ratchet.hpp` has forward secrecy, but it is a library and a
   demo (`dr-demo`); packets do not use it.
-- Replay attack protection with nonce tracking
+- Opt-in replay protection (`--replay-db`): per-signer monotonic counters in
+  an encrypted on-disk DB; needs a pinned signer. Restoring an older DB copy
+  is detected only with `--tpm-counter`, a plain counter file (not a TPM)
 - Authenticated encryption with XChaCha20-Poly1305
 - No built-in rate limiting: enforce DoS limits at the transport or service layer
 

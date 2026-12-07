@@ -43,7 +43,7 @@ decapsulation.
 | `--min-rotation`        | Reject packets with `rotation_id` below this floor. |
 | `--expect-pqc-signer`   | Pin a PQ signer PK. Pairs with `--pqc-sig-type`. |
 | `--pqc-sig-type`        | Required when `--expect-pqc-signer` is set. |
-| `--replay-db`           | Reject packets whose counter ≤ last seen for `(receiver, session)`. The DB must exist: create it once with `replay-db-init`. A missing DB is refused, so deleting it cannot reset the counters. |
+| `--replay-db`           | Reject packets whose counter ≤ last seen for `(receiver, signer)`. Needs a pinned signer (`--expect-signer` or `--expect-pqc-signer`), else `ReplaySenderUnauthenticated`. The DB must exist: create it once with `replay-db-init`. A missing DB is refused, so deleting it cannot reset the counters; restoring an older copy is caught only with `--tpm-counter`. See [replay protection](../guide/replay). |
 | `--mac-key`             | MAC key for `--replay-db`. Required whenever `--replay-db` is used. |
 
 ## Examples
@@ -62,6 +62,9 @@ nocturne-kx decrypt \
 ```
 
 ### Classical X25519, no signature pinning (development only)
+
+Without a pinned signer the sender is not authenticated: anyone with the
+receiver's public key can produce a packet that decrypts.
 
 ```bash
 nocturne-kx decrypt \
@@ -82,18 +85,20 @@ All failures exit with code 2 and a typed error name in stderr:
 | `KemSizeMismatch`             | `--rx-pk`/`--rx-sk` size doesn't match the packet's mode. |
 | `KemDecapsulateFailed`        | Wrong secret key or tampered KEM ct. |
 | `AeadAuthFailed`              | Tampered ciphertext, AAD, or wrong AEAD key (= wrong combined secret). |
-| `SignatureMissing`            | `--expect-signer` set but packet lacks the flag. |
-| `SignatureVerifyFailed`       | Pinned signer doesn't match packet. |
+| `SignatureMissing`            | A signer is pinned but the packet lacks that signature block (a hybrid PQC signature does not satisfy `--expect-signer`). |
+| `SignatureVerifyFailed`       | The signature does not verify under the pinned key (wrong signer, or tampered packet: signatures are checked before the AEAD). |
+| `SignerBindingMismatch`       | The packet is bound to a different signer than the one pinned. |
 | `RotationStale`               | `rotation_id` below `--min-rotation`. |
-| `ReplayDetected`              | Counter ≤ last seen, bidirectional replay defence. |
+| `ReplayDetected`              | Counter ≤ last seen for this signer. |
+| `ReplaySenderUnauthenticated` | `--replay-db` without a pinned signer. |
 
-The error string `"replay"` appears verbatim on `ReplayDetected`.
-CI suites grep for it.
+The CLI prints them as `ERR: <Name>: <message>`; the message for
+`ReplayDetected` contains the word "replay". The CLI end-to-end test
+greps for it.
 
 ## Exit codes
 
 | Code | Meaning |
 |------|---------|
 | 0    | Plaintext written successfully. |
-| 1    | Usage error (missing file, bad flag). |
-| 2    | Cryptographic / policy failure (see above). |
+| 2    | Any failure: the errors above, and also usage errors (unknown flag, missing argument, unreadable file). |

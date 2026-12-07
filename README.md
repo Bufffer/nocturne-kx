@@ -17,7 +17,7 @@ The library ships as a single static binary with no runtime dependencies beyond 
 
 **Hybrid PQC key exchange.** Three KEM modes: classical X25519, hybrid X25519 + ML-KEM-1024, and pure ML-KEM-1024. The receiver auto-detects the mode from the packet header; no out-of-band negotiation needed.
 
-**Bidirectional replay protection.** Per-session monotonic counters stored in an on-disk encrypted database. The counter file is AEAD-authenticated and written atomically via `rename(2)`, so a crash mid-write doesn't silently roll back replay state. A second decrypt of the same packet returns `ReplayDetected` and exits 2.
+**Replay protection (opt-in).** With `--replay-db`, monotonic counters per (receiver, signer) are kept in an on-disk database encrypted under a key derived from a 32-byte MAC key file. The DB must be created once with `replay-db-init`, and the receiver must pin a signer (`--expect-signer` / `--expect-pqc-signer`). A second decrypt of the same packet returns `ReplayDetected` and exits 2. Writes go to a temporary file that is renamed over the DB, without `fsync`. Restoring an older copy of the DB is detected only with `--tpm-counter`, which despite its name is a plain counter file, not a TPM.
 
 **Hash-chained audit log (limited).** With `--audit-log`, the CLI appends JSONL records whose BLAKE2b-256 hash is chained to the previous entry, optionally Ed25519-signed per record, and `audit-verify` checks the chain. Today it records only replay-DB rollback and counter-file failures plus an optional anchor record: encrypt and decrypt are not logged. Verification does not detect records cut from the end, and an unsigned log can be rewritten (NKX-AUD-020). See the [audit guide](https://bufffer.github.io/nocturne-kx/guide/audit).
 
@@ -82,6 +82,14 @@ The binary lands at `build/nocturne-kx`. Run `./build/nocturne-kx self-test` bef
 # -> sender_hybrid_sig_pk.bin (2624 B), sender_hybrid_sig_sk.bin (4960 B)
 ```
 
+**Replay DBs** (once; optional, but replay protection is off without them)
+
+```bash
+head -c 32 /dev/urandom > ./keys/replay.macsk      # 32-byte MAC key
+./build/nocturne-kx replay-db-init --replay-db ./tx.db --mac-key ./keys/replay.macsk
+./build/nocturne-kx replay-db-init --replay-db ./rx.db --mac-key ./keys/replay.macsk
+```
+
 **Encrypt**
 
 ```bash
@@ -92,12 +100,12 @@ echo "meet at midnight" | ./build/nocturne-kx encrypt \
   --pqc-sign-pk   ./keys/sender_hybrid_sig_pk.bin \
   --pqc-sig-type  hybrid \
   --aad     "session-7f3a" \
-  --replay-db ./replay.db \
+  --replay-db ./tx.db --mac-key ./keys/replay.macsk \
   --in /dev/stdin --out msg.pkt
-# ok: 4859 bytes written
+# Encrypted (Hybrid X25519+ML-KEM-1024 + Hybrid-Ed25519-ML-DSA-87) -> "msg.pkt" (6457 bytes)
 ```
 
-The packet carries a 78-byte header, 1600 B KEM ciphertext, the AEAD-encrypted payload, and a 4691 B hybrid signature. Every field is length-prefixed and little-endian.
+The packet carries a 70-byte fixed header, the 32-byte signer key id, the 1601 B KEM ciphertext (with a 5-byte type and length prefix), the AAD, the AEAD-encrypted payload with its 16 B tag, and the 4691 B hybrid signature. Variable-length fields are prefixed with a little-endian 32-bit length.
 
 **Decrypt**
 
@@ -107,22 +115,24 @@ The packet carries a 78-byte header, 1600 B KEM ciphertext, the AEAD-encrypted p
   --rx-sk ./keys/receiver_hybrid_sk.bin \
   --expect-pqc-signer ./keys/sender_hybrid_sig_pk.bin \
   --pqc-sig-type hybrid \
-  --replay-db ./replay.db \
+  --replay-db ./rx.db --mac-key ./keys/replay.macsk \
   --in msg.pkt --out plaintext
 
 cat plaintext
 # meet at midnight
 ```
 
-**Replay rejection**
+**Replay rejection** (the same decrypt again)
 
 ```bash
 ./build/nocturne-kx decrypt \
   --rx-pk ./keys/receiver_hybrid_pk.bin \
   --rx-sk ./keys/receiver_hybrid_sk.bin \
-  --replay-db ./replay.db \
+  --expect-pqc-signer ./keys/sender_hybrid_sig_pk.bin \
+  --pqc-sig-type hybrid \
+  --replay-db ./rx.db --mac-key ./keys/replay.macsk \
   --in msg.pkt --out /dev/null
-# ReplayDetected: counter 1 <= last seen 1
+# ERR: ReplayDetected: replay detected: counter too small
 # exit 2
 ```
 

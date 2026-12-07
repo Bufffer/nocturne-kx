@@ -44,7 +44,7 @@ in a prescan before subcommand dispatch.
 | `--audit-sign-key &lt;path&gt;`  | Raw 64-byte Ed25519 SK file used to sign each audit record. Any other size, or a missing file, is ignored and the log stays unsigned. |
 | `--audit-anchor &lt;path&gt;`    | Logs the file's bytes (e.g. a TSA token) once per run as an `ANCHOR` record. |
 | `--audit-worm-dir &lt;dir&gt;`   | Also writes each record to `&lt;dir&gt;/&lt;ts&gt;-&lt;hash prefix&gt;.json` and clears the owner-write bit. Not write-once: the owner can undo it. |
-| `--tpm-counter &lt;path&gt;`     | Bind the replay DB counter to a TPM-backed counter.     |
+| `--tpm-counter &lt;path&gt;`     | Plain file holding an 8-byte copy of the replay DB version, for rollback detection. Not a TPM: whoever can replace the DB can usually replace this file too. A DB written with it is bound to it. See [replay protection](../guide/replay). |
 | `--hsm-pass-file &lt;file&gt;`   | Passphrase for `NCHSM2`-encrypted FileHSM secret keys: the first line of the file; `-` reads stdin. |
 | `--hsm-pass &lt;string&gt;`      | Deprecated. The same passphrase from argv, which other local users can read; prints a warning. |
 

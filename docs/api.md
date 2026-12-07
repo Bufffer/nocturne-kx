@@ -34,7 +34,7 @@ The full API reference is generated from source headers by Doxygen on every push
 
 **`HSMInterface`** (both `src/hsm/hsm_interface.hpp` enterprise and `src/hsm/inline/hsm_interface.hpp` CLI) — abstract key store. The enterprise version adds rotation, audit trail, and policy; the CLI version is the subset the binary actually calls.
 
-**`ReplayDB`** (`src/security/inline/replay_db.hpp`) — AEAD-encrypted, MAC-authenticated, atomically-written on-disk counter store. `has_seen` + `record` are the two entry points.
+**`ReplayDB`** (`src/security/inline/replay_db.hpp`) — AEAD-encrypted on-disk counter store keyed from a MAC key file, written via a temp file and a rename (no fsync). `get_scoped` (read-only check) and `advance_scoped` (commit) are the entry points; `ReplayDbOpen::CreateNew` creates a store.
 
 <style scoped>
 .nx-api-link {

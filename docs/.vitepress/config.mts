@@ -10,7 +10,7 @@ export default defineConfig({
   lang: 'en-US',
   title: 'Nocturne-KX',
   description:
-    'Hybrid post-quantum key encapsulation and bidirectional replay protection for nation-state threat models. C++23, libsodium, ML-KEM-1024.',
+    'Hybrid post-quantum key encapsulation and opt-in replay protection. C++23, libsodium, ML-KEM-1024. Research prototype, not independently audited.',
 
   cleanUrls: true,
   lastUpdated: true,
