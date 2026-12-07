@@ -43,7 +43,7 @@ AEAD, signing, replay-DB write, and audit-log entry into a transaction.
 | `src/tcp_tls_transport.hpp`          | OpenSSL TLS 1.3 sibling to `MemoryTransport`; optional mTLS.                       |
 | `src/handshake.hpp`                  | SIGMA 3-message handshake; Ed25519 ID + X25519 ephemeral; `TrustStore`.            |
 | `src/double_ratchet.hpp`             | Signal DR (per-direction chains, MAX_SKIP=1000, transactional decrypt, NDR2 state). |
-| `src/core/side_channel.{hpp,cpp}`    | `secure_zero_memory`, branchless `ct_select`, 100-500µs random delay, `clflush`.   |
+| `src/core/side_channel.{hpp,cpp}`    | `secure_zero_memory`, branchless `ct_select`, `clflush`.                           |
 
 ## Packet flow, hybrid PQC mode
 

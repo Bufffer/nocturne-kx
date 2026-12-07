@@ -44,7 +44,6 @@ Every operation goes through libsodium or liboqs. No hand-rolled primitive exist
 
 **Process isolation**
 - [ ] `NoNewPrivileges=true`, `PrivateTmp=true`, `ProtectSystem=strict` in the systemd unit.
-- [ ] `NOCTURNE_DISABLE_RANDOM_DELAY` must be unset in production.
 
 **Network**
 - [ ] TLS 1.3 enforced for all `tls-send` / `tls-recv` sessions; `ENABLE_TLS_TRANSPORT=ON` at build time.

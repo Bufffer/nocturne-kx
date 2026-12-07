@@ -106,7 +106,6 @@ void ReplayDB::load() {
             throw std::runtime_error{"mac calc failed"};
         }
         if (!side_channel::constant_time_compare(mac.data(), mac_ptr, mac.size())) {
-            side_channel::random_delay();
             throw std::runtime_error{"replaydb MAC mismatch"};
         }
         json_s.assign(reinterpret_cast<const char*>(json_ptr), json_len);

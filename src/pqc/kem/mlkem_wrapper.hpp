@@ -126,11 +126,6 @@ public:
         kp.public_key.resize(PUBLIC_KEY_BYTES);
         kp.secret_key.resize(SECRET_KEY_BYTES);
 
-        // Side-channel protection: random delay
-        if (Config::instance().side_channel_protection) {
-            side_channel::random_delay();
-        }
-
         // Generate keypair via liboqs
         OQS_STATUS status = OQS_KEM_keypair(
             kem_.get(),
@@ -191,11 +186,6 @@ public:
 
         KEMSharedSecret ss;
         ss.type = KEMType::PURE_MLKEM1024;
-
-        // Side-channel protection: random delay
-        if (Config::instance().side_channel_protection) {
-            side_channel::random_delay();
-        }
 
         // Encapsulation via liboqs
         OQS_STATUS status = OQS_KEM_encaps(
@@ -267,11 +257,6 @@ public:
         KEMSharedSecret ss;
         ss.type = KEMType::PURE_MLKEM1024;
 
-        // Side-channel protection: random delay
-        if (Config::instance().side_channel_protection) {
-            side_channel::random_delay();
-        }
-
         // Decapsulation via liboqs
         OQS_STATUS status = OQS_KEM_decaps(
             kem_.get(),
@@ -284,11 +269,6 @@ public:
             // Secure cleanup
             side_channel::secure_zero_memory(
                 ss.secret.data(), ss.secret.size());
-
-            // Constant-time error handling (prevent timing oracle)
-            if (Config::instance().side_channel_protection) {
-                side_channel::random_delay();
-            }
 
             throw std::runtime_error(
                 "ML-KEM-1024 decapsulation failed (OQS_KEM_decaps). "

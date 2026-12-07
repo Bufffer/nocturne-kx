@@ -7,7 +7,6 @@
  * - Timing attack resistance
  * - Cache attack mitigations
  * - Memory safety
- * - Random delay functionality
  */
 
 #include <catch2/catch_test_macros.hpp>
@@ -207,47 +206,6 @@ TEST_CASE("Secure Memory Zeroing", "[side-channel][memory]") {
                 REQUIRE(buffer[i] == 0);
             }
         }
-    }
-}
-
-TEST_CASE("Random Delay Functionality", "[side-channel][delay]") {
-    SECTION("Random Delay Executes") {
-        // Should not crash or hang
-        for (int i = 0; i < 100; ++i) {
-            random_delay();
-        }
-        REQUIRE(true);
-    }
-
-    SECTION("Random Delay Timing Variance") {
-        const int iterations = 1000;
-        std::vector<double> delays;
-
-        for (int i = 0; i < iterations; ++i) {
-            auto start = std::chrono::high_resolution_clock::now();
-            random_delay();
-            auto end = std::chrono::high_resolution_clock::now();
-
-            delays.push_back(
-                std::chrono::duration<double, std::micro>(end - start).count());
-        }
-
-        // Calculate statistics
-        double mean = std::accumulate(delays.begin(), delays.end(), 0.0) / iterations;
-        double min_delay = *std::min_element(delays.begin(), delays.end());
-        double max_delay = *std::max_element(delays.begin(), delays.end());
-
-        INFO("Mean delay: " << mean << " μs");
-        INFO("Min delay: " << min_delay << " μs");
-        INFO("Max delay: " << max_delay << " μs");
-
-        // Implementation generates 100-500 µs delays. In a VM or CI
-        // environment the hypervisor/OS scheduler can add significant
-        // overhead, so we allow up to 5000 µs for the worst-case sample.
-        // The minimum check ensures we didn't measure a no-op.
-        REQUIRE(min_delay >= 80);     // 80 µs floor (20% tolerance below 100)
-        REQUIRE(max_delay <= 5000);   // 5 ms ceiling: catches infinite loops
-        REQUIRE(max_delay > min_delay); // must have variance (not a constant)
     }
 }
 
@@ -470,10 +428,6 @@ TEST_CASE("Side-Channel Protection Performance", "[side-channel][benchmark]") {
     BENCHMARK("Secure Zero Memory (1 KB)") {
         secure_zero_memory(large_buf.data(), large_buf.size());
         return large_buf;
-    };
-
-    BENCHMARK("Random Delay") {
-        random_delay();
     };
 
     BENCHMARK("Cache Flush") {

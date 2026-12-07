@@ -79,7 +79,6 @@ ed25519_sign(BytesView                                                       mes
     const int result = crypto_sign_verify_detached(
         sig.data(), message.data(), message.size(), pk.data());
 
-    side_channel::random_delay();
     side_channel::memory_barrier();
 
     return result == 0;

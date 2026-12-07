@@ -27,7 +27,7 @@ The library ships as a single static binary with no runtime dependencies beyond 
 
 **TLS 1.3 transport.** Optional OpenSSL transport layer with mTLS support and 4-byte big-endian length-prefixed framing. Mirrors the in-memory `MemoryTransport` used in tests.
 
-**Side-channel mitigations.** `sodium_memcmp` for all secret comparisons, `sodium_memzero` on key material, branchless `ct_select`, random 100–500 µs delay on authentication failure, and explicit cache-line flushes.
+**Side-channel mitigations.** `sodium_memcmp` for all secret comparisons, `sodium_memzero` on key material, branchless `ct_select`, and explicit cache-line flushes. Timing safety rests on the constant-time primitives in libsodium and liboqs; there are no random delays.
 
 
 ## Build

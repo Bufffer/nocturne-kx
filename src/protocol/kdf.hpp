@@ -116,7 +116,7 @@ using X25519SecretKey = std::array<std::uint8_t, crypto_kx_SECRETKEYBYTES>;
 ///   No-throw on the protocol path. Intermediate session keys are
 ///   zeroized on every exit path, success or failure.
 /// @par Side-channel
-///   flush_cache_line + random_delay + secure_zero on intermediates.
+///   flush_cache_line + secure_zero on intermediates.
 [[nodiscard]] inline Result<AeadKey> derive_tx_key_client(
     const X25519PublicKey& pk_eph,
     const X25519SecretKey& sk_eph,
@@ -130,7 +130,6 @@ using X25519SecretKey = std::array<std::uint8_t, crypto_kx_SECRETKEYBYTES>;
     }
 
     side_channel::flush_cache_line(sk_eph.data());
-    side_channel::random_delay();
 
     auto k = derive_aead_key_from_session(BytesView{tx.data(), tx.size()},
                                           std::string_view{"nocturne-tx-v3"});
@@ -162,7 +161,6 @@ using X25519SecretKey = std::array<std::uint8_t, crypto_kx_SECRETKEYBYTES>;
     }
 
     side_channel::flush_cache_line(sk_receiver.data());
-    side_channel::random_delay();
 
     auto k = derive_aead_key_from_session(BytesView{rx.data(), rx.size()},
                                           std::string_view{"nocturne-tx-v3"});

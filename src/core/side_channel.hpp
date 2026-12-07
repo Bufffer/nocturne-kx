@@ -57,12 +57,6 @@ inline uint32_t ct_select_u32(uint32_t a, uint32_t b, bool pick_b) {
 }
 
 /**
- * @brief Random delay to prevent timing attacks
- * @note Can be disabled by setting NOCTURNE_DISABLE_RANDOM_DELAY environment variable
- */
-void random_delay();
-
-/**
  * @brief Flush cache line to prevent cache attacks
  * @param ptr Pointer to cache line to flush
  * @note Architecture-specific implementation (x86-64, ARM64, portable fallback)

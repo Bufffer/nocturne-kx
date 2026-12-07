@@ -69,7 +69,6 @@ The "replay" string in `stderr` is grep-stable for CI assertions. The
 | `NOCTURNE_HSM_PIN`      | PIN for the PKCS#11 token.                              |
 | `NOCTURNE_HSM_FIPS`     | `1` → refuse non-FIPS slots.                            |
 | `NOCTURNE_HSM_PASSPHRASE` | Passphrase for `NCHSM2` FileHSM secret keys.          |
-| `NOCTURNE_DISABLE_RANDOM_DELAY` | `1` → skip the 100-500 µs constant-time delay (testing only). |
 
 ## Error code reference
 
