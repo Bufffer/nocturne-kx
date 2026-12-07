@@ -17,9 +17,15 @@
 //     output of transport::serialize_frame(). The Session's frame format
 //     already self-describes its own length, but length-prefixing makes the
 //     reader trivial and bounds the per-call allocation.
-//   - Synchronous API: send() and receive_blocking() are blocking calls. The
-//     caller decides threading. SSL_MODE_AUTO_RETRY is set so partial reads
-//     during renegotiation don't surface as WANT_READ to callers.
+//   - Synchronous API: send() and receive_blocking() block the calling
+//     thread; the caller decides threading. Every wait is bounded by
+//     TlsConfig::connect_timeout / handshake_timeout / io_timeout: sockets
+//     are non-blocking and each wait goes through poll() (select() on
+//     Windows), so a silent or slow peer cannot hold a thread forever, and
+//     a timeout means the same thing on every platform (NKX-AUD-011).
+//   - Failures confined to one connection throw TlsConnectionError (or its
+//     TlsTimeoutError subclass). A TlsAcceptor that throws one is unharmed:
+//     servers log the error and accept the next client.
 //
 // Out of scope (intentional): async I/O, ALPN, OCSP stapling, session
 // resumption, connection pooling, QUIC. The Session retry mechanism above
@@ -27,7 +33,9 @@
 
 #include "transport.hpp"
 
+#include <algorithm>
 #include <array>
+#include <chrono>
 #include <climits>
 #include <cstdint>
 #include <cstring>
@@ -36,6 +44,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <utility>
 
 #ifdef _WIN32
@@ -49,9 +58,12 @@
   #endif
 #else
   #include <arpa/inet.h>
+  #include <cerrno>
+  #include <fcntl.h>
   #include <netdb.h>
   #include <netinet/in.h>
   #include <netinet/tcp.h>
+  #include <poll.h>
   #include <sys/socket.h>
   #include <sys/types.h>
   #include <unistd.h>
@@ -87,6 +99,32 @@ struct TlsConfig {
     // Client-only: hostname for SNI + RFC 6125 hostname verification.
     // If empty, hostname verification is skipped (test-only path).
     std::string sni_hostname;
+
+    // Time limits; zero (or negative) disables one.
+    //   connect_timeout:   TCP connect, for each resolved address tried.
+    //   handshake_timeout: the whole TLS handshake, on either side.
+    //   io_timeout:        longest wait for progress while a frame is sent
+    //                      or received, and how long receive_blocking()
+    //                      waits for the next frame to start.
+    std::chrono::milliseconds connect_timeout{std::chrono::seconds(10)};
+    std::chrono::milliseconds handshake_timeout{std::chrono::seconds(10)};
+    std::chrono::milliseconds io_timeout{std::chrono::seconds(30)};
+};
+
+/**
+ * @brief A failure confined to one connection: refused or timed-out
+ *        connect, failed or timed-out handshake, reset, truncated frame,
+ *        I/O timeout. A TlsAcceptor that throws it stays usable.
+ */
+class TlsConnectionError : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
+
+/// A connect, handshake or I/O time limit from TlsConfig expired.
+class TlsTimeoutError : public TlsConnectionError {
+public:
+    using TlsConnectionError::TlsConnectionError;
 };
 
 namespace detail {
@@ -201,7 +239,171 @@ inline std::string openssl_last_error(const std::string& context) {
     return context + ": " + buf;
 }
 
-inline Socket tcp_connect(const std::string& host, uint16_t port) {
+using Clock = std::chrono::steady_clock;
+using Deadline = std::optional<Clock::time_point>;  // empty: no limit
+
+inline Deadline deadline_after(std::chrono::milliseconds limit) {
+    if (limit <= std::chrono::milliseconds::zero()) return std::nullopt;
+    const auto now = Clock::now();
+    // A limit too large to add (milliseconds::max(), say) means no limit.
+    if (limit >= std::chrono::duration_cast<std::chrono::milliseconds>(
+                     Clock::time_point::max() - now)) {
+        return std::nullopt;
+    }
+    return now + limit;
+}
+
+inline int last_socket_error() noexcept {
+#ifdef _WIN32
+    return ::WSAGetLastError();
+#else
+    return errno;
+#endif
+}
+
+inline std::string socket_error_text(int err) {
+    std::string msg = std::system_category().message(err);
+    // Windows messages end in, and can contain, line breaks.
+    std::replace_if(msg.begin(), msg.end(),
+                    [](char c) { return c == '\r' || c == '\n'; }, ' ');
+    while (!msg.empty() && msg.back() == ' ') msg.pop_back();
+    return msg + " (" + std::to_string(err) + ")";
+}
+
+inline void set_nonblocking(const Socket& s) {
+#ifdef _WIN32
+    u_long on = 1;
+    const bool ok = ::ioctlsocket(s.get(), FIONBIO, &on) == 0;
+#else
+    const int flags = ::fcntl(s.get(), F_GETFL, 0);
+    const bool ok = flags != -1 &&
+                    ::fcntl(s.get(), F_SETFL, flags | O_NONBLOCK) != -1;
+#endif
+    if (!ok) {
+        throw TlsConnectionError("TLS: cannot make the socket non-blocking: " +
+                                 socket_error_text(last_socket_error()));
+    }
+}
+
+enum class Wait : std::uint8_t { readable, writable, connected };
+
+/**
+ * @brief Waits until @p s is ready for @p what. Returns false once
+ *        @p deadline has passed; an empty deadline waits indefinitely.
+ */
+inline bool wait_ready(const Socket& s, Wait what, const Deadline& deadline) {
+    for (;;) {
+        long long left_ms = -1;
+        if (deadline) {
+            const auto now = Clock::now();
+            if (now >= *deadline) return false;
+            // Round up: waking just short of the deadline must not spin.
+            left_ms = std::chrono::ceil<std::chrono::milliseconds>(*deadline - now).count();
+        }
+#ifdef _WIN32
+        // select(), not WSAPoll(): WSAPoll did not report a failed connect
+        // before Windows 10 2004. A failed non-blocking connect shows up as
+        // "exceptional"; that set is watched only while connecting, so
+        // out-of-band data cannot turn a read wait into a busy loop.
+        fd_set rd, wr, ex;
+        FD_ZERO(&rd);
+        FD_ZERO(&wr);
+        FD_ZERO(&ex);
+        if (what == Wait::readable) FD_SET(s.get(), &rd);
+        else FD_SET(s.get(), &wr);
+        if (what == Wait::connected) FD_SET(s.get(), &ex);
+        timeval tv{};
+        if (deadline) {
+            const long long ms = std::min<long long>(left_ms, INT_MAX);
+            tv.tv_sec = static_cast<long>(ms / 1000);
+            tv.tv_usec = static_cast<long>((ms % 1000) * 1000);
+        }
+        const int rc = ::select(0, &rd, &wr, &ex, deadline ? &tv : nullptr);
+        if (rc > 0) return true;
+        if (rc == SOCKET_ERROR) {
+            throw TlsConnectionError("TLS: select() failed: " +
+                                     socket_error_text(last_socket_error()));
+        }
+#else
+        pollfd p{};
+        p.fd = s.get();
+        p.events = what == Wait::readable ? POLLIN : POLLOUT;
+        const int timeout =
+            deadline ? static_cast<int>(std::min<long long>(left_ms, INT_MAX)) : -1;
+        const int rc = ::poll(&p, 1, timeout);
+        if (rc > 0) return true;  // ready, or an error the next call reports
+        if (rc < 0 && errno != EINTR) {
+            throw TlsConnectionError("TLS: poll() failed: " + socket_error_text(errno));
+        }
+#endif
+        // Timed out or interrupted: loop and re-check the deadline.
+    }
+}
+
+/// "192.0.2.7:443" or "[2001:db8::7]:443", numeric (no DNS lookup).
+inline std::string endpoint_text(const sockaddr* sa, socklen_t len) {
+    char host[1025] = {};  // NI_MAXHOST
+    char serv[32] = {};    // NI_MAXSERV
+    if (::getnameinfo(sa, len, host, sizeof(host), serv, sizeof(serv),
+                      NI_NUMERICHOST | NI_NUMERICSERV) != 0) {
+        return "?";
+    }
+    return sa->sa_family == AF_INET6
+               ? "[" + std::string(host) + "]:" + serv
+               : std::string(host) + ":" + serv;
+}
+
+/**
+ * @brief Non-blocking connect to one resolved address, bounded by
+ *        @p timeout. Returns an invalid Socket and sets @p why (and
+ *        @p timed_out) when it fails; the socket stays non-blocking.
+ */
+inline Socket connect_one(const addrinfo& ai, std::chrono::milliseconds timeout,
+                          std::string& why, bool& timed_out) {
+    timed_out = false;
+    Socket sock(::socket(ai.ai_family, ai.ai_socktype, ai.ai_protocol));
+    if (!sock.valid()) {
+        why = "socket(): " + socket_error_text(last_socket_error());
+        return {};
+    }
+    set_nonblocking(sock);
+    if (::connect(sock.get(), ai.ai_addr, static_cast<socklen_t>(ai.ai_addrlen)) == 0) {
+        return sock;
+    }
+    const int err = last_socket_error();
+#ifdef _WIN32
+    const bool pending = err == WSAEWOULDBLOCK;
+#else
+    const bool pending = err == EINPROGRESS || err == EINTR;
+#endif
+    if (!pending) {
+        why = socket_error_text(err);
+        return {};
+    }
+    if (!wait_ready(sock, Wait::connected, deadline_after(timeout))) {
+        why = "timed out after " + std::to_string(timeout.count()) + " ms";
+        timed_out = true;
+        return {};
+    }
+    int so_error = 0;
+    socklen_t len = sizeof(so_error);
+    if (::getsockopt(sock.get(), SOL_SOCKET, SO_ERROR,
+                     reinterpret_cast<char*>(&so_error), &len) != 0) {
+        so_error = last_socket_error();
+    }
+    if (so_error != 0) {
+        why = socket_error_text(so_error);
+        return {};
+    }
+    return sock;
+}
+
+/**
+ * @brief Connects to @p host, trying every address it resolves to in turn;
+ *        each attempt gets @p timeout. Returns a non-blocking socket.
+ */
+inline Socket tcp_connect(const std::string& host, uint16_t port,
+                          std::chrono::milliseconds timeout) {
     ensure_winsock_initialized();
 
     struct addrinfo hints{};
@@ -214,26 +416,36 @@ inline Socket tcp_connect(const std::string& host, uint16_t port) {
     int rc = ::getaddrinfo(host.c_str(), port_str.c_str(), &hints, &raw_result);
     const AddrInfoPtr result(raw_result);
     if (rc != 0 || result == nullptr) {
-        throw std::runtime_error("TLS resolve " + host + ":" + port_str +
-                                 " failed: " +
-                                 std::string(gai_strerror(rc)));
+        throw TlsConnectionError("TLS resolve " + host + ":" + port_str +
+                                 " failed: " + std::string(gai_strerror(rc)));
     }
 
+    std::string failures;
+    bool all_timed_out = true;
     for (const struct addrinfo* it = result.get(); it != nullptr; it = it->ai_next) {
-        Socket sock(::socket(it->ai_family, it->ai_socktype, it->ai_protocol));
-        if (!sock.valid()) continue;
-        if (::connect(sock.get(), it->ai_addr,
-#ifdef _WIN32
-                      static_cast<int>(it->ai_addrlen)
-#else
-                      it->ai_addrlen
-#endif
-                      ) == 0) {
-            return sock;
-        }
+        std::string why;
+        bool timed_out = false;
+        Socket sock = connect_one(*it, timeout, why, timed_out);
+        if (sock.valid()) return sock;
+        all_timed_out = all_timed_out && timed_out;
+        if (!failures.empty()) failures += "; ";
+        failures += endpoint_text(it->ai_addr, static_cast<socklen_t>(it->ai_addrlen)) +
+                    ": " + why;
     }
-    throw std::runtime_error("TLS TCP connect to " + host + ":" + port_str +
-                             " failed");
+    const std::string msg =
+        "TLS TCP connect to " + host + ":" + port_str + " failed: " + failures;
+    if (all_timed_out) throw TlsTimeoutError(msg);
+    throw TlsConnectionError(msg);
+}
+
+/// accept() errors that concern only the connection being accepted; the
+/// listening socket is fine, so accepting again is right.
+inline bool accept_error_is_transient(int err) noexcept {
+#ifdef _WIN32
+    return err == WSAECONNRESET || err == WSAEINTR;
+#else
+    return err == EINTR || err == ECONNABORTED || err == EPROTO;
+#endif
 }
 
 inline Socket tcp_listen(const std::string& bind_host, uint16_t port) {
@@ -323,6 +535,66 @@ inline SslPtr new_ssl(SSL_CTX* ctx, const Socket& sock) {
         throw std::runtime_error(openssl_last_error("SSL_set_fd"));
     }
     return ssl;
+}
+
+/**
+ * @brief Why an SSL I/O call failed. @p ssl_error is SSL_get_error()'s
+ *        verdict and @p sys_error the socket error captured right after
+ *        the call; this also drains the thread's OpenSSL error queue.
+ */
+inline std::string ssl_failure_text(const SSL* ssl, int ssl_error, int sys_error) {
+    std::string text;
+    if (const unsigned long e = ERR_peek_last_error(); e != 0) {
+        char buf[256];
+        ERR_error_string_n(e, buf, sizeof(buf));
+        text = buf;
+    }
+    ERR_clear_error();
+    switch (ssl_error) {
+    case SSL_ERROR_ZERO_RETURN:
+        return "the peer closed the connection";
+    case SSL_ERROR_SYSCALL:
+        if (!text.empty()) return text;
+        return sys_error != 0 ? socket_error_text(sys_error)
+                              : "the peer closed the connection";
+    case SSL_ERROR_SSL:
+        if (const long v = SSL_get_verify_result(ssl); v != X509_V_OK) {
+            const std::string reason = X509_verify_cert_error_string(v);
+            text = text.empty() ? reason : text + " (" + reason + ")";
+        }
+        return text.empty() ? "TLS protocol error" : text;
+    default:
+        return "SSL error " + std::to_string(ssl_error);
+    }
+}
+
+/**
+ * @brief Drives SSL_accept (@p server) or SSL_connect on the non-blocking
+ *        socket @p sock until the handshake completes; the whole handshake
+ *        must fit in @p limit. Throws TlsTimeoutError / TlsConnectionError.
+ */
+inline void run_handshake(SSL* ssl, const Socket& sock, bool server,
+                          std::chrono::milliseconds limit, const std::string& peer) {
+    const Deadline deadline = deadline_after(limit);
+    for (;;) {
+        ERR_clear_error();  // SSL_get_error() reads the queue: start empty
+        const int rc = server ? SSL_accept(ssl) : SSL_connect(ssl);
+        if (rc == 1) return;
+        const int sys_error = last_socket_error();
+        const int err = SSL_get_error(ssl, rc);
+        if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) {
+            if (!wait_ready(sock, err == SSL_ERROR_WANT_READ ? Wait::readable
+                                                             : Wait::writable,
+                            deadline)) {
+                ERR_clear_error();
+                throw TlsTimeoutError("TLS handshake with " + peer + " timed out after " +
+                                      std::to_string(limit.count()) + " ms");
+            }
+            continue;
+        }
+        throw TlsConnectionError("TLS handshake with " + peer + " failed: " +
+                                 ssl_failure_text(ssl, err, sys_error));
+    }
 }
 
 inline CtxPtr make_server_ctx(const TlsConfig& cfg) {
@@ -423,7 +695,9 @@ public:
                 const TlsConfig& cfg)
         : ctx_(detail::make_server_ctx(cfg)),
           listen_sock_(detail::tcp_listen(bind_host, port)),
-          local_port_(detail::bound_port(listen_sock_)) {}
+          local_port_(detail::bound_port(listen_sock_)),
+          handshake_timeout_(cfg.handshake_timeout),
+          io_timeout_(cfg.io_timeout) {}
 
     TlsAcceptor(const TlsAcceptor&) = delete;
     TlsAcceptor& operator=(const TlsAcceptor&) = delete;
@@ -431,8 +705,15 @@ public:
     uint16_t local_port() const { return local_port_; }
 
     /**
-     * @brief Blocking accept + TLS handshake. Returns a transport bound to
-     *        @p sess. Throws on accept or handshake failure.
+     * @brief Waits for the next client, then runs the TLS handshake with it
+     *        within TlsConfig::handshake_timeout. Returns a transport bound
+     *        to @p sess.
+     *
+     * @throws TlsConnectionError (TlsTimeoutError for a client that stalls)
+     *         when this one client fails. The acceptor is unaffected and
+     *         the client's socket is already closed: log it and call
+     *         accept() again. Any other exception means the listening
+     *         socket itself failed.
      */
     TcpTlsTransport accept(Session& sess);
 
@@ -442,6 +723,8 @@ private:
     detail::CtxPtr ctx_;
     detail::Socket listen_sock_;
     uint16_t local_port_ = 0;
+    std::chrono::milliseconds handshake_timeout_;
+    std::chrono::milliseconds io_timeout_;
 };
 
 class TcpTlsTransport {
@@ -452,14 +735,18 @@ public:
      * Every resource is a member that owns itself, so if the handshake (or
      * anything else in the body) throws, the socket is closed as well
      * (NKX-AUD-013: the raw descriptor used to leak).
+     *
+     * @throws TlsConnectionError (TlsTimeoutError when connect_timeout or
+     *         handshake_timeout expires) if the connection cannot be made.
      */
     TcpTlsTransport(Session& sess,
                     const std::string& host, uint16_t port,
                     const TlsConfig& cfg)
         : sess_(&sess),
           ctx_(detail::make_client_ctx(cfg)),
-          sock_(detail::tcp_connect(host, port)),
-          ssl_(detail::new_ssl(ctx_.get(), sock_)) {
+          sock_(detail::tcp_connect(host, port, cfg.connect_timeout)),
+          ssl_(detail::new_ssl(ctx_.get(), sock_)),
+          io_timeout_(cfg.io_timeout) {
         if (!cfg.sni_hostname.empty()) {
             // SNI
             SSL_set_tlsext_host_name(ssl_.get(), cfg.sni_hostname.c_str());
@@ -469,9 +756,9 @@ public:
             }
         }
 
-        if (SSL_connect(ssl_.get()) != 1) {
-            throw std::runtime_error(detail::openssl_last_error("TLS connect"));
-        }
+        detail::run_handshake(ssl_.get(), sock_, /*server=*/false,
+                              cfg.handshake_timeout,
+                              host + ":" + std::to_string(port));
     }
 
     ~TcpTlsTransport() { close(); }
@@ -486,6 +773,7 @@ public:
             ctx_ = std::move(other.ctx_);
             sock_ = std::move(other.sock_);
             ssl_ = std::move(other.ssl_);
+            io_timeout_ = other.io_timeout_;
         }
         return *this;
     }
@@ -518,13 +806,21 @@ public:
 
     /**
      * @brief Block until one full frame is received and parsed. Returns
-     *        std::nullopt on clean peer close.
+     *        std::nullopt on clean peer close (or on a closed transport).
+     *
+     * @throws TlsTimeoutError when no frame starts within io_timeout; the
+     *         transport stays open, so the call can be repeated. Every
+     *         other failure (a frame that stalls part-way or does not
+     *         parse, a reset, a TLS error) closes the transport and throws
+     *         TlsConnectionError.
      */
     std::optional<Frame> receive_blocking() {
         if (!is_open()) return std::nullopt;
 
         std::array<uint8_t, 4> hdr{};
-        if (!read_all(hdr.data(), hdr.size())) return std::nullopt;
+        if (!read_exact(hdr.data(), hdr.size(), /*frame_start=*/true)) {
+            return std::nullopt;
+        }
 
         uint32_t len = (static_cast<uint32_t>(hdr[0]) << 24) |
                        (static_cast<uint32_t>(hdr[1]) << 16) |
@@ -533,14 +829,19 @@ public:
         // Cap frame size to prevent a malicious peer from forcing a huge
         // allocation. 16 MiB is well above any expected Nocturne frame.
         if (len > (16u * 1024u * 1024u)) {
-            throw std::runtime_error("TLS frame length exceeds 16 MiB cap");
+            fail<TlsConnectionError>("TLS frame length exceeds 16 MiB cap");
         }
 
         Bytes raw(len);
-        if (len > 0 && !read_all(raw.data(), raw.size())) {
-            throw std::runtime_error("TLS truncated read mid-frame");
+        if (len > 0) read_exact(raw.data(), raw.size(), /*frame_start=*/false);
+        try {
+            return parse_frame(raw);
+        } catch (const std::runtime_error& e) {
+            // A peer that sends malformed frames is dropped like any other
+            // misbehaving one, so a server can tell it from its own faults.
+            fail<TlsConnectionError>(std::string("TLS peer sent a malformed frame: ") +
+                                     e.what());
         }
-        return parse_frame(raw);
     }
 
     void close() noexcept {
@@ -557,43 +858,90 @@ public:
 private:
     // Server-side ctor used by TlsAcceptor::accept. The SSL keeps its own
     // reference to the acceptor's SSL_CTX, so ctx_ stays empty here.
-    TcpTlsTransport(Session& sess, detail::Socket sock,
-                    detail::SslPtr ssl) noexcept
+    TcpTlsTransport(Session& sess, detail::Socket sock, detail::SslPtr ssl,
+                    std::chrono::milliseconds io_timeout) noexcept
         : sess_(&sess),
           sock_(std::move(sock)),
-          ssl_(std::move(ssl)) {}
+          ssl_(std::move(ssl)),
+          io_timeout_(io_timeout) {}
 
     friend class TlsAcceptor;
 
+    // Drops the connection without close_notify, then throws. OpenSSL
+    // forbids SSL_shutdown after a fatal error, and after a stall in the
+    // middle of a frame the stream position is lost anyway.
+    template <class Error>
+    [[noreturn]] void fail(const std::string& what) {
+        ssl_.reset();
+        sock_.reset();
+        ctx_.reset();
+        throw Error(what);
+    }
+
+    // Waits (up to io_timeout) for what SSL_get_error() asked for.
+    bool wait_for_io(int ssl_error) const {
+        return detail::wait_ready(sock_,
+                                  ssl_error == SSL_ERROR_WANT_READ
+                                      ? detail::Wait::readable
+                                      : detail::Wait::writable,
+                                  detail::deadline_after(io_timeout_));
+    }
+
+    std::string timeout_text() const {
+        return std::to_string(io_timeout_.count()) + " ms";
+    }
+
     void write_all(const uint8_t* buf, size_t len) {
-        size_t off = 0;
-        while (off < len) {
-            int n = SSL_write(ssl_.get(), buf + off,
-                              static_cast<int>(len - off));
-            if (n <= 0) {
-                throw std::runtime_error(
-                    detail::openssl_last_error("TLS SSL_write"));
+        for (;;) {
+            size_t written = 0;
+            ERR_clear_error();
+            // Without SSL_MODE_ENABLE_PARTIAL_WRITE this succeeds only once
+            // all of buf is written. After WANT_READ / WANT_WRITE it must be
+            // repeated with the same arguments, which is what the loop does.
+            if (SSL_write_ex(ssl_.get(), buf, len, &written) == 1) return;
+            const int sys_error = detail::last_socket_error();
+            const int err = SSL_get_error(ssl_.get(), 0);
+            if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) {
+                if (wait_for_io(err)) continue;
+                fail<TlsTimeoutError>("TLS send timed out after " + timeout_text());
             }
-            off += static_cast<size_t>(n);
+            fail<TlsConnectionError>("TLS send failed: " +
+                                     detail::ssl_failure_text(ssl_.get(), err, sys_error));
         }
     }
 
-    bool read_all(uint8_t* buf, size_t len) {
+    // Reads exactly len bytes. Returns false only for a clean close before
+    // the first byte of a frame (frame_start).
+    bool read_exact(uint8_t* buf, size_t len, bool frame_start) {
         size_t off = 0;
         while (off < len) {
-            int n = SSL_read(ssl_.get(), buf + off,
-                             static_cast<int>(len - off));
-            if (n == 0) {
-                // Clean close (close_notify). At off=0 this is a graceful EOF
-                // between frames; mid-frame it means the peer truncated us.
-                if (off == 0) return false;
-                throw std::runtime_error("TLS truncated mid-frame");
+            size_t n = 0;
+            ERR_clear_error();
+            if (SSL_read_ex(ssl_.get(), buf + off, len - off, &n) == 1) {
+                off += n;
+                continue;
             }
-            if (n < 0) {
-                throw std::runtime_error(
-                    detail::openssl_last_error("TLS SSL_read"));
+            const int sys_error = detail::last_socket_error();
+            const int err = SSL_get_error(ssl_.get(), 0);
+            const bool between_frames = frame_start && off == 0;
+            if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) {
+                if (wait_for_io(err)) continue;
+                if (between_frames) {
+                    // Nothing of the next frame has arrived: the connection
+                    // is intact and the caller may simply wait again.
+                    ERR_clear_error();
+                    throw TlsTimeoutError("TLS receive: no frame within " + timeout_text());
+                }
+                fail<TlsTimeoutError>("TLS receive stalled mid-frame for " + timeout_text());
             }
-            off += static_cast<size_t>(n);
+            if (err == SSL_ERROR_ZERO_RETURN) {
+                // close_notify: a graceful EOF between frames; mid-frame it
+                // means the peer truncated us.
+                if (between_frames) return false;
+                fail<TlsConnectionError>("TLS peer closed the connection mid-frame");
+            }
+            fail<TlsConnectionError>("TLS receive failed: " +
+                                     detail::ssl_failure_text(ssl_.get(), err, sys_error));
         }
         return true;
     }
@@ -604,22 +952,36 @@ private:
     detail::CtxPtr ctx_;       // client owns its ctx; server side is null
     detail::Socket sock_;
     detail::SslPtr ssl_;       // non-null exactly while the transport is open
+    std::chrono::milliseconds io_timeout_{};
 };
 
 inline TcpTlsTransport TlsAcceptor::accept(Session& sess) {
-    struct sockaddr_storage peer{};
-    socklen_t plen = sizeof(peer);
-    detail::Socket client(::accept(
-        listen_sock_.get(), reinterpret_cast<struct sockaddr*>(&peer), &plen));
-    if (!client.valid()) {
-        throw std::runtime_error("TLS accept() failed");
+    if (!listen_sock_.valid()) {
+        throw std::runtime_error("TLS accept on a closed acceptor");
     }
+    struct sockaddr_storage addr{};
+    socklen_t addr_len = 0;
+    detail::Socket client;
+    for (;;) {
+        addr_len = sizeof(addr);
+        client.reset(::accept(listen_sock_.get(),
+                              reinterpret_cast<struct sockaddr*>(&addr), &addr_len));
+        if (client.valid()) break;
+        const int err = detail::last_socket_error();
+        if (!detail::accept_error_is_transient(err)) {
+            throw std::runtime_error("TLS accept() failed: " +
+                                     detail::socket_error_text(err));
+        }
+    }
+    const std::string peer =
+        detail::endpoint_text(reinterpret_cast<const struct sockaddr*>(&addr), addr_len);
 
+    // From here on every failure belongs to this client. The locals own the
+    // socket and the SSL, so throwing closes them; the acceptor is untouched.
+    detail::set_nonblocking(client);
     detail::SslPtr ssl = detail::new_ssl(ctx_.get(), client);
-    if (SSL_accept(ssl.get()) != 1) {
-        throw std::runtime_error(detail::openssl_last_error("TLS handshake"));
-    }
-    return TcpTlsTransport(sess, std::move(client), std::move(ssl));
+    detail::run_handshake(ssl.get(), client, /*server=*/true, handshake_timeout_, peer);
+    return TcpTlsTransport(sess, std::move(client), std::move(ssl), io_timeout_);
 }
 
 } // namespace tls

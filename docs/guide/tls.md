@@ -78,6 +78,9 @@ mTLS client cert:
 | Max frame size    | 16 MiB            | No              |
 | Auto retry        | `SSL_MODE_AUTO_RETRY` | No          |
 | Compression       | Disabled          | No              |
+| TCP connect limit | 10 s per address  | `TlsConfig::connect_timeout` (library) |
+| Handshake limit   | 10 s in total     | `TlsConfig::handshake_timeout` (library) |
+| I/O limit         | 30 s without progress | `TlsConfig::io_timeout` (library) |
 
 The "no override" defaults are intentional, TLS-the-protocol has
 been weakened often enough by knobs that we picked the conservative
@@ -109,6 +112,10 @@ that ciphertext is independent of transport.
   uses `DATA(seq=1) + CLOSE(seq=2)` for a clean one-shot.
 - Certificates are loaded from disk per invocation; no global state
   is shared across runs.
+- Every network wait is bounded (see Defaults). `TlsAcceptor::accept`
+  throws `TlsConnectionError` (`TlsTimeoutError` for a stall) when one
+  client fails and stays usable; `tls-recv` logs the error and accepts
+  the next client.
 - The TLS code is exercised in CI on every push: `tests/protocol/test_tcp_tls_transport.cpp`
   covers TLS 1.3 loopback, mTLS, missing-cert rejection, and graceful
   peer close.

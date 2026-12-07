@@ -272,8 +272,10 @@ Subcommands:
 
   tls-recv --port <n> --cert <pem> --key <pem> --out <pkt>
            [--bind <host>] [--ca <pem> --require-client-cert]
-      Accepts one TLS 1.3 connection, receives one Nocturne packet, and
-      writes it to --out (then use `decrypt`). --require-client-cert
+      Accepts TLS 1.3 connections until one delivers a Nocturne packet,
+      and writes it to --out (then use `decrypt`). A client that fails the
+      handshake, stalls (10 s handshake / 30 s I/O limits) or sends no
+      packet is reported on stderr and skipped. --require-client-cert
       enforces mTLS against the --ca bundle.
 
   self-test
@@ -821,22 +823,37 @@ int main(int argc, char** argv) {
                       << ":" << acc.local_port() << " (TLS 1.3"
                       << (require_client_cert ? ", mTLS required" : "") << ")...\n";
 
-            Session sess(1, FeatureSet{});
-            TcpTlsTransport t = acc.accept(sess);
+            // Serve clients until one delivers a packet. A client that fails
+            // the handshake, times out, drops the connection or sends no DATA
+            // frame is reported and skipped: one bad client must not end the
+            // receiver (NKX-AUD-011). Other errors (the listening socket
+            // itself) still end it.
             std::optional<nocturne::Bytes> received;
-            for (;;) {
-                auto fr = t.receive_blocking();
-                if (!fr) break; // peer closed
-                if (auto fb = sess.on_receive(*fr)) t.send(*fb);
-                if (static_cast<FrameType>(fr->header.type) == FrameType::DATA) {
-                    received = std::move(fr->data->ciphertext);  // fr is not used again
-                } else if (static_cast<FrameType>(fr->header.type) == FrameType::CLOSE) {
-                    break;
+            while (!received) {
+                try {
+                    Session sess(1, FeatureSet{});
+                    TcpTlsTransport t = acc.accept(sess);
+                    for (;;) {
+                        auto fr = t.receive_blocking();
+                        if (!fr) break; // peer closed
+                        if (auto fb = sess.on_receive(*fr)) t.send(*fb);
+                        if (static_cast<FrameType>(fr->header.type) == FrameType::DATA) {
+                            received = std::move(fr->data->ciphertext);  // fr is not used again
+                        } else if (static_cast<FrameType>(fr->header.type) == FrameType::CLOSE) {
+                            break;
+                        }
+                    }
+                    t.close();
+                    if (!received) {
+                        std::cerr << "WARN: connection ended without a DATA frame; still listening\n";
+                    }
+                } catch (const nocturne::transport::tls::TlsConnectionError& e) {
+                    // A packet that arrived before the connection broke is kept.
+                    std::cerr << "WARN: dropped a connection: " << e.what()
+                              << (received ? "\n" : "; still listening\n");
                 }
             }
-            t.close();
             acc.close();
-            if (!received) throw std::runtime_error("connection ended without a DATA frame");
             write_all(out, *received);
             std::cout << "Received " << received->size() << " byte packet -> " << out
                       << " (decrypt it with `nocturne-kx decrypt`)\n";

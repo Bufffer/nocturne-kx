@@ -49,6 +49,12 @@ nocturne-kx tls-recv \
 | `--ca`                 | no       | CA bundle to verify client certs against. |
 | `--require-client-cert`| no       | Demand a client cert. Pairs with `--ca`. |
 
+`tls-recv` keeps listening until a client delivers a packet. A client
+that fails the handshake, stalls past a time limit, or disconnects
+without sending a packet is reported on stderr
+(`WARN: dropped a connection: ...`) and the receiver waits for the next
+one, so a port scanner or a silent connection cannot end it.
+
 ## Examples
 
 ### Plain TLS 1.3 (server auth only)
@@ -92,6 +98,9 @@ nocturne-kx tls-send \
 - Length framing (4-byte BE prefix, 16 MiB cap).
 - `SSL_MODE_AUTO_RETRY` (always on).
 - Compression (always off).
+- Time limits: 10 s per TCP connect attempt, 10 s for the whole TLS
+  handshake, 30 s without progress while a frame is sent or received.
+  Library callers set them in `TlsConfig`.
 
 These are intentional. TLS-the-protocol has too many knobs that
 weaken it; we picked the conservative end of every one.
@@ -113,4 +122,4 @@ exit 2
 |------|---------|
 | 0    | One packet sent / received cleanly.                    |
 | 1    | Usage error (missing flag, file).                       |
-| 2    | TLS handshake or socket error; build-without-OpenSSL.  |
+| 2    | `tls-send`: connect, handshake or I/O error (including a time limit). `tls-recv`: the listening socket failed. Build without OpenSSL. |

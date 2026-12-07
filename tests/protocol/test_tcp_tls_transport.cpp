@@ -24,6 +24,8 @@
 #include <filesystem>
 #include <fstream>
 #include <future>
+#include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -35,8 +37,11 @@
 #include <openssl/pem.h>
 #include <openssl/x509.h>
 
+#include <openssl/ssl.h>
+
 #ifndef _WIN32
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <sys/socket.h>
@@ -52,6 +57,9 @@ using nocturne::transport::Session;
 using nocturne::transport::tls::TcpTlsTransport;
 using nocturne::transport::tls::TlsAcceptor;
 using nocturne::transport::tls::TlsConfig;
+using nocturne::transport::tls::TlsConnectionError;
+using nocturne::transport::tls::TlsTimeoutError;
+using namespace std::chrono_literals;
 
 namespace {
 
@@ -276,6 +284,137 @@ private:
     uint16_t port_ = 0;
 };
 
+// Starts a non-blocking connect to 127.0.0.1:@p port and waits up to
+// @p wait for it. Returns the socket if it connected, an invalid one if it
+// is still pending after @p wait (the socket is then closed).
+RawSocket connect_loopback_within(uint16_t port, std::chrono::milliseconds wait) {
+    RawSocket s(::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
+    REQUIRE(s.valid());
+#ifdef _WIN32
+    u_long on = 1;
+    REQUIRE(::ioctlsocket(s.get(), FIONBIO, &on) == 0);
+#else
+    REQUIRE(::fcntl(s.get(), F_SETFL, ::fcntl(s.get(), F_GETFL, 0) | O_NONBLOCK) != -1);
+#endif
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    a.sin_port = htons(port);
+    (void)::connect(s.get(), reinterpret_cast<const sockaddr*>(&a), sizeof(a));
+#ifdef _WIN32
+    fd_set wr, ex;
+    FD_ZERO(&wr);
+    FD_ZERO(&ex);
+    FD_SET(s.get(), &wr);
+    FD_SET(s.get(), &ex);
+    timeval tv{};
+    tv.tv_sec = static_cast<long>(wait.count() / 1000);
+    tv.tv_usec = static_cast<long>((wait.count() % 1000) * 1000);
+    const bool done = ::select(0, nullptr, &wr, &ex, &tv) > 0;
+#else
+    pollfd p{};
+    p.fd = s.get();
+    p.events = POLLOUT;
+    const bool done = ::poll(&p, 1, static_cast<int>(wait.count())) > 0;
+#endif
+    if (!done) return RawSocket{};
+    int err = 0;
+    socklen_t len = sizeof(err);
+    REQUIRE(::getsockopt(s.get(), SOL_SOCKET, SO_ERROR,
+                         reinterpret_cast<char*>(&err), &len) == 0);
+    REQUIRE(err == 0);
+    return s;
+}
+
+// Connects to @p port and hangs up at once when destroyed, unless
+// dismissed. Declared after a test's futures (so destroyed before them), it
+// releases a server thread still blocked in accept() when a check fails
+// early: the test then fails instead of hanging. Never throws.
+class AcceptUnblocker {
+public:
+    explicit AcceptUnblocker(uint16_t port) : port_(port) {}
+    AcceptUnblocker(const AcceptUnblocker&) = delete;
+    AcceptUnblocker& operator=(const AcceptUnblocker&) = delete;
+    void dismiss() noexcept { port_ = 0; }
+    ~AcceptUnblocker() {
+        if (port_ == 0) return;
+        const raw_handle h = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (h == kRawInvalid) return;
+        sockaddr_in a{};
+        a.sin_family = AF_INET;
+        a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        a.sin_port = htons(port_);
+        (void)::connect(h, reinterpret_cast<const sockaddr*>(&a), sizeof(a));
+        raw_close(h);
+    }
+
+private:
+    uint16_t port_;
+};
+
+// A TLS client driven by OpenSSL directly, for byte streams TcpTlsTransport
+// never produces (a frame cut off half-way). It does not verify the server.
+class RawTlsClient {
+public:
+    explicit RawTlsClient(uint16_t port)
+        : ctx_(SSL_CTX_new(TLS_client_method())),
+          sock_(RawSocket::connect_loopback(port)) {
+        REQUIRE(ctx_ != nullptr);
+        SSL_CTX_set_verify(ctx_.get(), SSL_VERIFY_NONE, nullptr);
+        ssl_.reset(SSL_new(ctx_.get()));
+        REQUIRE(ssl_ != nullptr);
+        REQUIRE(SSL_set_fd(ssl_.get(), static_cast<int>(sock_.get())) == 1);
+        REQUIRE(SSL_connect(ssl_.get()) == 1);
+    }
+
+    void write(const Bytes& b) {
+        size_t written = 0;
+        REQUIRE(SSL_write_ex(ssl_.get(), b.data(), b.size(), &written) == 1);
+    }
+
+private:
+    struct CtxFree { void operator()(SSL_CTX* p) const { SSL_CTX_free(p); } };
+    struct SslFree { void operator()(SSL* p) const { SSL_free(p); } };
+    std::unique_ptr<SSL_CTX, CtxFree> ctx_;
+    RawSocket sock_;
+    std::unique_ptr<SSL, SslFree> ssl_;  // destroyed before the socket
+};
+
+TlsConfig server_config(const EphemeralCert& ec) {
+    TlsConfig cfg;
+    cfg.cert_pem_path = ec.cert;
+    cfg.key_pem_path = ec.key;
+    return cfg;
+}
+
+// The client side of the loopback tests.
+TlsConfig client_config(const EphemeralCert&) {
+    return TlsConfig{};  // no CA: the client skips server verification
+}
+
+// Sends one DATA frame from a fresh client and returns once @p acceptor
+// delivered it: proof that the acceptor still serves clients.
+void expect_acceptor_serves(TlsAcceptor& acceptor, const EphemeralCert& ec) {
+    const uint16_t port = acceptor.local_port();
+    std::future<Bytes> server;
+    AcceptUnblocker unblock(port);
+    // Worker threads report through the future; Catch2 assertions stay on
+    // the test's own thread.
+    server = std::async(std::launch::async, [&acceptor] {
+        Session sess(11, FeatureSet{});
+        TcpTlsTransport srv = acceptor.accept(sess);
+        auto f = srv.receive_blocking();
+        if (!f || !f->data) throw std::runtime_error("no DATA frame arrived");
+        return std::move(f->data->ciphertext);
+    });
+    Session client_sess(12, FeatureSet{});
+    TcpTlsTransport client(client_sess, "127.0.0.1", port, client_config(ec));
+    client.send(client_sess.make_data({}, Bytes{7, 7, 7}));
+    REQUIRE(server.wait_for(10s) == std::future_status::ready);
+    unblock.dismiss();
+    CHECK(server.get() == Bytes{7, 7, 7});
+}
+
 } // namespace
 
 TEST_CASE("TcpTlsTransport plain TLS 1.3 loopback delivers a frame",
@@ -457,4 +596,255 @@ TEST_CASE("TcpTlsTransport closes its socket when the client handshake fails",
     // The failed constructor must have closed its socket, so this end sees
     // EOF or a reset. A leaked descriptor keeps the connection open.
     CHECK(conn.wait_peer_closed(std::chrono::seconds(3)));
+}
+
+TEST_CASE("TlsAcceptor gives up on a client that never sends a ClientHello",
+          "[transport][tls][timeout]") {
+    EphemeralCert ec;
+    TlsConfig server_cfg = server_config(ec);
+    server_cfg.handshake_timeout = 300ms;
+    TlsAcceptor acceptor("127.0.0.1", 0, server_cfg);
+    const uint16_t port = acceptor.local_port();
+
+    std::future<void> server;
+    RawSocket silent;  // destroyed before `server`
+    Session server_sess(1, FeatureSet{});
+    server = std::async(std::launch::async,
+                        [&] { (void)acceptor.accept(server_sess); });
+    silent = RawSocket::connect_loopback(port);  // connects, then says nothing
+    const auto start = std::chrono::steady_clock::now();
+    const bool finished = server.wait_for(5s) == std::future_status::ready;
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    if (!finished) silent.close();  // without a timeout only this ends the handshake
+    REQUIRE(finished);
+    CHECK_THROWS_AS(server.get(), TlsTimeoutError);
+    CHECK(elapsed >= 250ms);
+
+    // The silent client did not take the acceptor down.
+    expect_acceptor_serves(acceptor, ec);
+}
+
+TEST_CASE("TlsAcceptor rejects a client that does not speak TLS and keeps serving",
+          "[transport][tls]") {
+    EphemeralCert ec;
+    TlsAcceptor acceptor("127.0.0.1", 0, server_config(ec));
+    const uint16_t port = acceptor.local_port();
+
+    std::future<void> server;
+    RawSocket http;  // destroyed before `server`
+    Session server_sess(1, FeatureSet{});
+    server = std::async(std::launch::async,
+                        [&] { (void)acceptor.accept(server_sess); });
+    http = RawSocket::connect_loopback(port);
+    http.send_all("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    const bool finished = server.wait_for(5s) == std::future_status::ready;
+    if (!finished) http.close();
+    REQUIRE(finished);
+    try {
+        server.get();
+        FAIL("accept() returned a transport for a client that does not speak TLS");
+    } catch (const TlsTimeoutError& e) {
+        FAIL("expected a handshake failure, not a timeout: " << e.what());
+    } catch (const TlsConnectionError& e) {
+        INFO(e.what());
+        CHECK(std::string(e.what()).find("127.0.0.1") != std::string::npos);  // names the client
+    }
+    // The acceptor has already closed its end of the rejected connection.
+    CHECK(http.wait_peer_closed(3s));
+
+    expect_acceptor_serves(acceptor, ec);
+}
+
+TEST_CASE("receive_blocking times out on an idle peer and stays usable",
+          "[transport][tls][timeout]") {
+    EphemeralCert ec;
+    TlsConfig server_cfg = server_config(ec);
+    server_cfg.io_timeout = 300ms;
+    TlsAcceptor acceptor("127.0.0.1", 0, server_cfg);
+    const uint16_t port = acceptor.local_port();
+
+    struct Outcome {
+        bool timed_out = false;
+        bool open_after = false;
+        std::chrono::steady_clock::duration waited{};
+        Bytes later;
+    };
+    std::promise<void> gave_up;  // the server's first receive has returned
+    std::future<void> gave_up_seen = gave_up.get_future();
+    std::future<Outcome> server;
+    AcceptUnblocker unblock(port);
+    server = std::async(std::launch::async, [&] {
+        Outcome r;
+        Session sess(1, FeatureSet{});
+        TcpTlsTransport srv = acceptor.accept(sess);
+        const auto start = std::chrono::steady_clock::now();
+        try {
+            (void)srv.receive_blocking();
+        } catch (const TlsTimeoutError&) {
+            r.timed_out = true;
+        }
+        r.waited = std::chrono::steady_clock::now() - start;
+        r.open_after = srv.is_open();
+        gave_up.set_value();
+        if (r.timed_out && r.open_after) {
+            auto f = srv.receive_blocking();  // the frame sent after the timeout
+            if (f && f->data) r.later = std::move(f->data->ciphertext);
+        }
+        return r;
+    });
+
+    Session client_sess(2, FeatureSet{});
+    TcpTlsTransport client(client_sess, "127.0.0.1", port, client_config(ec));
+    if (gave_up_seen.wait_for(5s) == std::future_status::ready) {
+        client.send(client_sess.make_data({}, Bytes{4, 2}));
+    } else {
+        client.close();  // without a timeout only this ends the receive
+    }
+    REQUIRE(server.wait_for(5s) == std::future_status::ready);
+    unblock.dismiss();
+    const Outcome r = server.get();
+    CHECK(r.timed_out);
+    CHECK(r.waited >= 250ms);
+    CHECK(r.open_after);
+    CHECK(r.later == Bytes{4, 2});
+}
+
+TEST_CASE("a frame that stalls part-way times out and closes the transport",
+          "[transport][tls][timeout]") {
+    EphemeralCert ec;
+    TlsConfig server_cfg = server_config(ec);
+    server_cfg.io_timeout = 300ms;
+    TlsAcceptor acceptor("127.0.0.1", 0, server_cfg);
+    const uint16_t port = acceptor.local_port();
+
+    struct Outcome {
+        bool timed_out = false;
+        bool open_after = true;
+        std::string error;
+    };
+    std::future<Outcome> server;
+    std::optional<RawTlsClient> client;  // destroyed before `server`
+    AcceptUnblocker unblock(port);
+    server = std::async(std::launch::async, [&acceptor] {
+        Outcome r;
+        Session sess(1, FeatureSet{});
+        TcpTlsTransport srv = acceptor.accept(sess);
+        try {
+            (void)srv.receive_blocking();
+        } catch (const TlsTimeoutError& e) {
+            r.timed_out = true;
+            r.error = e.what();
+        } catch (const std::exception& e) {
+            r.error = e.what();
+        }
+        r.open_after = srv.is_open();
+        return r;
+    });
+    client.emplace(port);
+    client->write(Bytes{0, 0, 0, 100, 0x02, 0x00});  // "100 bytes follow", then 2
+    const bool finished = server.wait_for(5s) == std::future_status::ready;
+    if (!finished) client.reset();  // without a timeout only this ends the receive
+    REQUIRE(finished);
+    unblock.dismiss();
+    const Outcome r = server.get();
+    INFO(r.error);
+    CHECK(r.timed_out);
+    CHECK_FALSE(r.open_after);
+}
+
+TEST_CASE("a malformed frame closes the transport with TlsConnectionError",
+          "[transport][tls]") {
+    EphemeralCert ec;
+    TlsAcceptor acceptor("127.0.0.1", 0, server_config(ec));
+    const uint16_t port = acceptor.local_port();
+
+    struct Outcome {
+        bool connection_error = false;
+        bool open_after = true;
+        std::string error;
+    };
+    std::future<Outcome> server;
+    std::optional<RawTlsClient> client;  // destroyed before `server`
+    AcceptUnblocker unblock(port);
+    server = std::async(std::launch::async, [&acceptor] {
+        Outcome r;
+        Session sess(1, FeatureSet{});
+        TcpTlsTransport srv = acceptor.accept(sess);
+        try {
+            (void)srv.receive_blocking();
+        } catch (const TlsConnectionError& e) {
+            r.connection_error = true;
+            r.error = e.what();
+        } catch (const std::exception& e) {
+            r.error = e.what();
+        }
+        r.open_after = srv.is_open();
+        return r;
+    });
+    client.emplace(port);
+    client->write(Bytes{0, 0, 0, 3, 0xFF, 0xFF, 0xFF});  // complete, but too short to parse
+    REQUIRE(server.wait_for(5s) == std::future_status::ready);
+    unblock.dismiss();
+    const Outcome r = server.get();
+    INFO(r.error);
+    CHECK(r.connection_error);
+    CHECK_FALSE(r.open_after);
+}
+
+TEST_CASE("TcpTlsTransport gives up a connect after connect_timeout",
+          "[transport][tls][timeout]") {
+    // A listener that never accepts, with a full accept queue: later
+    // connects get no answer (Linux drops the SYN; Windows refuses only
+    // after about 2 s of retries).
+    RawListener listener(/*backlog=*/1);
+    std::vector<RawSocket> queued;
+    while (queued.size() < 64) {
+        RawSocket s = connect_loopback_within(listener.port(), 500ms);
+        if (!s.valid()) break;  // still pending: the queue is full
+        queued.push_back(std::move(s));
+    }
+    if (queued.size() == 64) SKIP("the accept queue did not fill up");
+
+    TlsConfig cfg;
+    cfg.connect_timeout = 300ms;
+    Session sess(2, FeatureSet{});
+    const auto start = std::chrono::steady_clock::now();
+    CHECK_THROWS_AS(TcpTlsTransport(sess, "127.0.0.1", listener.port(), cfg),
+                    TlsTimeoutError);
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    CHECK(elapsed >= 250ms);
+    CHECK(elapsed < 1800ms);
+}
+
+TEST_CASE("TcpTlsTransport carries multi-megabyte frames both ways",
+          "[transport][tls]") {
+    EphemeralCert ec;
+    TlsAcceptor acceptor("127.0.0.1", 0, server_config(ec));
+    const uint16_t port = acceptor.local_port();
+    // Larger than the socket buffers, so both ends go through WANT_WRITE /
+    // WANT_READ waits on their non-blocking sockets.
+    const Bytes up(3 * 1024 * 1024 + 17, 0xA5);
+    const Bytes down(2 * 1024 * 1024 + 3, 0x5A);
+
+    std::future<Bytes> server;
+    AcceptUnblocker unblock(port);
+    server = std::async(std::launch::async, [&] {
+        Session sess(1, FeatureSet{});
+        TcpTlsTransport srv = acceptor.accept(sess);
+        auto f = srv.receive_blocking();
+        if (!f || !f->data) throw std::runtime_error("no DATA frame arrived");
+        srv.send(sess.make_data({}, down));
+        return std::move(f->data->ciphertext);
+    });
+
+    Session client_sess(2, FeatureSet{});
+    TcpTlsTransport client(client_sess, "127.0.0.1", port, client_config(ec));
+    client.send(client_sess.make_data({}, up));
+    auto back = client.receive_blocking();
+    REQUIRE(server.wait_for(10s) == std::future_status::ready);
+    unblock.dismiss();
+    CHECK(server.get() == up);
+    REQUIRE(back.has_value());
+    REQUIRE(back->data.has_value());
+    CHECK(back->data->ciphertext == down);
 }

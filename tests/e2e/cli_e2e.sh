@@ -119,6 +119,51 @@ cmp -s msg.txt g1.txt || fail "round trip with a leading global option: plaintex
     && [ -s tpm.db ] && [ -s tpm.ctr ] || fail "--tpm-counter before replay-db-init"
 pass "global options are accepted before the subcommand"
 
+# ---------------------------------------------------------------- TLS transport
+# A client that does not speak TLS must not end tls-recv (NKX-AUD-011): it is
+# reported on stderr, and the next sender still gets its packet through.
+tls_probe="$("$BIN" tls-send 2>&1 || true)"
+if grep -q "built without the TLS transport" <<<"$tls_probe"; then
+    echo "  skip - TLS transport not built"
+elif ! command -v openssl >/dev/null 2>&1; then
+    echo "  skip - openssl CLI not found"
+else
+    # The MSYS variables stop Windows shells from rewriting "/CN=..." as a path.
+    MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' \
+        openssl req -x509 -newkey ed25519 -keyout tls_key.pem -out tls_cert.pem -days 1 \
+        -nodes -subj "/CN=localhost" -addext "subjectAltName=DNS:localhost,IP:127.0.0.1" \
+        >/dev/null 2>&1 || fail "openssl could not create a test certificate"
+    rx_pid="" bad_sent=""
+    for _ in 1 2 3 4 5; do  # a random port can be taken: try another
+        port=$((20000 + RANDOM % 40000))
+        "$BIN" tls-recv --bind 127.0.0.1 --port "$port" --cert tls_cert.pem \
+            --key tls_key.pem --out tls_rx.bin >tls_rx.out 2>tls_rx.err &
+        rx_pid=$!
+        # The first connection to get through sends HTTP instead of a ClientHello.
+        for _ in $(seq 100); do
+            if ( exec 3<>"/dev/tcp/127.0.0.1/$port" && printf 'GET / HTTP/1.0\r\n\r\n' >&3 ) 2>/dev/null; then
+                bad_sent=1; break
+            fi
+            kill -0 "$rx_pid" 2>/dev/null || break
+            sleep 0.1
+        done
+        [ -n "$bad_sent" ] && break
+        kill "$rx_pid" 2>/dev/null || true
+        wait "$rx_pid" 2>/dev/null || true
+    done
+    [ -n "$bad_sent" ] || fail "could not start tls-recv"
+    if ! "$BIN" tls-send --host 127.0.0.1 --port "$port" --ca tls_cert.pem --sni localhost \
+            --in c1.bin >/dev/null 2>&1; then
+        kill "$rx_pid" 2>/dev/null || true
+        cat tls_rx.err >&2
+        fail "tls-send after a client that does not speak TLS"
+    fi
+    wait "$rx_pid" || { cat tls_rx.err >&2; fail "tls-recv exit code"; }
+    cmp -s c1.bin tls_rx.bin || fail "tls-recv wrote a different packet"
+    grep -q "dropped a connection" tls_rx.err || fail "tls-recv did not report the bad client"
+    pass "tls-recv survives a client that does not speak TLS"
+fi
+
 # ---------------------------------------------------------------- header authentication
 # Header layout: 0 version | 1 flags | 2..5 rotation_id | 6..37 eph_pk |
 #                38..61 nonce | 62..69 counter
