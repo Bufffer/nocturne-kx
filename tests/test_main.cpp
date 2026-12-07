@@ -777,7 +777,10 @@ TEST_CASE("PKCS11HSM: destroying the instance that initialised Cryptoki keeps ot
     std::string pin2 = pin_value;
     REQUIRE(second.authenticate(pin2));
 
-    first.reset();  // Must not finalise the module under `second`.
+    // Login is shared per token (PKCS#11 §5.6): neither an explicit logout
+    // nor the destructor of `first` may log `second` out.
+    first->logout();
+    first.reset();  // Must not finalise the module or log out under `second`.
 
     REQUIRE(second.is_healthy());
     REQUIRE(second.generate_random(16).size() == 16);

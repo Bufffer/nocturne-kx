@@ -372,6 +372,39 @@ private:
         }
     }
 
+    // Login state is per application and token, not per session or per
+    // instance (PKCS#11 v2.40 §5.6). A C_Logout on any session logs out all
+    // of them, so one instance logging out, or calling C_Logout on each of its
+    // sessions in the destructor as before, logged out every other instance on
+    // the same token. Logins are counted per (module, slot) instead, and
+    // C_Logout runs only for the last authenticated instance.
+    struct TokenKeyHash {
+        std::size_t operator()(const std::pair<const CK_FUNCTION_LIST*, CK_SLOT_ID>& k) const noexcept {
+            return std::hash<const void*>{}(k.first) ^ (std::hash<CK_SLOT_ID>{}(k.second) * 31u);
+        }
+    };
+    static std::unordered_map<std::pair<const CK_FUNCTION_LIST*, CK_SLOT_ID>, std::size_t, TokenKeyHash>&
+    token_logins() {
+        static auto* logins =
+            new std::unordered_map<std::pair<const CK_FUNCTION_LIST*, CK_SLOT_ID>, std::size_t, TokenKeyHash>;
+        return *logins;
+    }
+
+    void count_login() {
+        std::lock_guard<std::mutex> lock(cryptoki_mutex());
+        ++token_logins()[{functions_, slot_id_}];
+    }
+
+    /// @return true when this was the last authenticated instance on the token.
+    bool release_login() noexcept {
+        std::lock_guard<std::mutex> lock(cryptoki_mutex());
+        const auto it = token_logins().find({functions_, slot_id_});
+        if (it == token_logins().end()) return true;
+        if (--it->second > 0) return false;
+        token_logins().erase(it);
+        return true;
+    }
+
     // Session pool for high throughput
     struct SessionPool {
         std::deque<CK_SESSION_HANDLE> available_;
@@ -755,15 +788,23 @@ public:
      * @brief Destructor
      */
     ~PKCS11HSM() override {
-        // Close all sessions
-        std::lock_guard<std::mutex> lock(session_pool_.mutex_);
+        // Log out only if no other instance is still logged in to this token.
+        // Closing our own sessions never logs the token out under another
+        // instance that still has sessions open.
+        const bool last_login = authenticated_.exchange(false) && release_login();
 
+        std::lock_guard<std::mutex> lock(session_pool_.mutex_);
+        if (last_login) {
+            if (!session_pool_.available_.empty()) {
+                functions_->C_Logout(session_pool_.available_.front());
+            } else if (!session_pool_.in_use_.empty()) {
+                functions_->C_Logout(session_pool_.in_use_.front());
+            }
+        }
         for (auto session : session_pool_.available_) {
-            functions_->C_Logout(session);
             functions_->C_CloseSession(session);
         }
         for (auto session : session_pool_.in_use_) {
-            functions_->C_Logout(session);
             functions_->C_CloseSession(session);
         }
 
@@ -1090,7 +1131,8 @@ public:
             pin.clear();
 
             if (rv == CKR_OK || rv == CKR_USER_ALREADY_LOGGED_IN) {
-                authenticated_ = true;
+                // Count each instance once, however often it authenticates.
+                if (!authenticated_.exchange(true)) count_login();
                 log_audit("AUTHENTICATE", "SUCCESS");
                 release_session(session);
                 return true;
@@ -1110,12 +1152,14 @@ public:
 
     void logout() override {
         if (!initialized_) return;
+        if (!authenticated_.exchange(false)) return;  // Not logged in through this instance.
 
-        CK_SESSION_HANDLE session = acquire_session();
-        functions_->C_Logout(session);
-        release_session(session);
-
-        authenticated_ = false;
+        // Another instance may still rely on the shared token login.
+        if (release_login()) {
+            CK_SESSION_HANDLE session = acquire_session();
+            functions_->C_Logout(session);
+            release_session(session);
+        }
         log_audit("LOGOUT", "SUCCESS");
     }
 };
