@@ -39,7 +39,7 @@ The library ships as a single static binary with no runtime dependencies beyond 
 | CMake | >= 3.20 | |
 | GCC or Clang | C++23 | `std::expected`, `std::span` |
 | libsodium | >= 1.0.18 | |
-| liboqs | 0.12.0 | Auto-fetched via FetchContent if not installed |
+| liboqs | >= 0.12.0 (0.16.0 recommended) | If not installed (or with `-DBUILD_LIBOQS=ON`), 0.16.0 is fetched, SHA-256 pinned, with ML-KEM-1024 and ML-DSA-87 only |
 | OpenSSL | >= 3.0 | Optional, required for `ENABLE_TLS_TRANSPORT=ON` |
 | Catch2 | v3 | Optional, required for `BUILD_TESTS=ON` |
 

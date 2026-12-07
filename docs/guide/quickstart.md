@@ -22,7 +22,7 @@ Five minutes if libsodium is already installed; ten if you need
 | CMake       | ≥ 3.20  | Single canonical `CMakeLists.txt` (v4.0.0)             |
 | GCC or Clang| C++23   | `std::expected`, `std::span`, designated initialisers  |
 | libsodium   | ≥ 1.0.18| Every classical primitive                              |
-| liboqs      | 0.12.0  | Auto-fetched if not system-installed (ML-KEM, ML-DSA)  |
+| liboqs      | ≥ 0.12.0| 0.16.0 auto-fetched (SHA-256 pinned) if not installed  |
 | OpenSSL     | ≥ 3.0   | Optional, only if `ENABLE_TLS_TRANSPORT=ON`           |
 
 ```bash

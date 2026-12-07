@@ -79,7 +79,7 @@ Include:
 
 1. **Keep Dependencies Updated**
    - Use latest libsodium (≥1.0.18)
-   - Use latest liboqs (≥0.12.0)
+   - Use latest liboqs (≥0.16.0; the build refuses anything older than 0.12.0)
 
 2. **HSM Configuration**
    - Use hardware-backed HSMs in production
