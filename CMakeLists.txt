@@ -588,8 +588,10 @@ if(BUILD_FUZZER)
     # If a future need for libc++ arises, both libFuzzer AND our code must be
     # rebuilt against it together.
     if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
-        target_compile_options(nocturne-fuzzer PRIVATE -fsanitize=fuzzer)
-        target_link_options(nocturne-fuzzer PRIVATE -fsanitize=fuzzer)
+        # ASan + UBSan alongside libFuzzer: without them the fuzzer only
+        # notices outright crashes, not silent out-of-bounds reads or UB.
+        target_compile_options(nocturne-fuzzer PRIVATE -fsanitize=fuzzer,address,undefined)
+        target_link_options(nocturne-fuzzer PRIVATE -fsanitize=fuzzer,address,undefined)
     else()
         # GCC doesn't ship libFuzzer; fall back to AddressSanitizer.
         target_compile_options(nocturne-fuzzer PRIVATE -fsanitize=address,undefined)

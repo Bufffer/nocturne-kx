@@ -12,10 +12,6 @@ env:
 
 jobs:
   build:
-    # The CMake configure and build steps are platform agnostic and should work equally
-    # well on Windows or Mac.  You can convert this to a matrix build if you need
-    # cross-platform coverage.
-    # You can specify `runs-on: ubuntu-latest` or `runs-on: macos-latest` or specify a range of OS versions like `runs-on: ${{ matrix.os }}`
     runs-on: ubuntu-latest
 
     steps:
@@ -27,12 +23,9 @@ jobs:
         sudo apt-get install -y libsodium-dev libssl-dev pkg-config cmake build-essential catch2 softhsm2 git ninja-build
 
     - name: Configure CMake
-      # Configure CMake in a 'build' subdirectory. `CMAKE_BUILD_TYPE` is only required if you are using a single-configuration generator such as Make.
-      # See https://cmake.org/cmake/help/latest/variable/CMAKE_BUILD_TYPE.html?highlight=cmake_build_type#variable:CMAKE_BUILD_TYPE for more detail.
       run: cmake -B ${{github.workspace}}/build -DCMAKE_BUILD_TYPE=${{env.BUILD_TYPE}} -DBUILD_TESTS=ON
 
     - name: Build
-      # Build your program with the given configuration
       run: cmake --build ${{github.workspace}}/build --config ${{env.BUILD_TYPE}}
 
     - name: SoftHSM init (for PKCS#11 tests)
@@ -41,7 +34,7 @@ jobs:
         mkdir -p .softhsm/tokens
         export SOFTHSM2_CONF=$(pwd)/.softhsm/softhsm2.conf
         echo "directories.tokendir = $(pwd)/.softhsm/tokens" > $SOFTHSM2_CONF
-        softhsm2-util --init-token --slot 0 --label "nocturne-test" --so-pin 0000 --pin 1234 || true
+        softhsm2-util --init-token --slot 0 --label "nocturne-test" --so-pin 0000 --pin 1234
         # Discover PKCS11 library
         PKCS11_LIB=""
         if [ -f "/usr/lib/$(dpkg-architecture -qDEB_HOST_MULTIARCH)/softhsm/libsofthsm2.so" ]; then
@@ -52,34 +45,38 @@ jobs:
           PKCS11_LIB=$(find /usr -name libsofthsm2.so 2>/dev/null | head -n1 || true)
         fi
         echo "PKCS11_LIB=$PKCS11_LIB" >> $GITHUB_ENV
+        # Every later step needs the token directory too. Without it the
+        # SoftHSM test inside the plain ctest run failed C_Initialize, and
+        # that failure used to be hidden by `ctest || true` (NKX-AUD-026).
+        echo "SOFTHSM2_CONF=$SOFTHSM2_CONF" >> $GITHUB_ENV
 
+    # Every registered test must pass. There is no `|| true`: the named
+    # steps below re-run the security-critical suites so a failure is
+    # attributed to a clear step name, but they are not the only gate.
     - name: Test
       working-directory: ${{github.workspace}}/build
       run: |
-        ctest --output-on-failure || true
+        ctest --output-on-failure
 
     # P5.0 foundation: error.hpp + result.hpp + byte_span.hpp. Catches
     # any libstdc++/libc++ regression that breaks std::expected /
     # std::span on the runner image before downstream phases depend on
-    # them. Hard-failing.
+    # them.
     - name: Foundation (error/result/byte_span) (must pass)
       working-directory: ${{github.workspace}}/build
       run: |
         ./core-foundation-test "[foundation]"
 
-    # Dedicated regression net for the PQC encrypt/decrypt path. Unlike the
-    # ctest invocation above (which swallows failures with `|| true` because
-    # a few suites flake on softhsm/network setup), this step intentionally
-    # propagates failures: a divergence in pqc::PROTOCOL_VERSION binding
-    # between sender and receiver (see commit 9b5c00b) would surface here.
+    # PQC encrypt/decrypt path: a divergence in pqc::PROTOCOL_VERSION
+    # binding between sender and receiver (see commit 9b5c00b) would
+    # surface here.
     - name: PQC encrypt/decrypt roundtrip (must pass)
       working-directory: ${{github.workspace}}/build
       run: |
         ./nocturne-tests "[pqc]"
 
-    # Audit log integrity is exercised the same way: a regression in the
-    # canonical-bytes encoding or the JSON parser would only surface end-
-    # to-end, so the chain-verify suite runs as a non-swallowed step.
+    # Audit log integrity: a regression in the canonical-bytes encoding or
+    # the JSON parser would only surface end-to-end.
     - name: Audit log verify_chain (must pass)
       working-directory: ${{github.workspace}}/build
       run: |
@@ -96,9 +93,8 @@ jobs:
 
     # P4: post-quantum signature path. ML-DSA-87 + hybrid Ed25519+ML-DSA-87
     # roundtrip on both the classical X25519 encrypt path and the PQC KEM
-    # path. Same "must pass" posture as [pqc] / [audit] / [hsm] — a wire-
-    # format or canonical-bytes regression in FLAG_HAS_PQC_SIG would only
-    # surface end-to-end.
+    # path. A wire-format or canonical-bytes regression in FLAG_HAS_PQC_SIG
+    # would only surface end-to-end.
     - name: PQ signature roundtrip (must pass)
       working-directory: ${{github.workspace}}/build
       run: |
@@ -107,7 +103,7 @@ jobs:
     # Double Ratchet (adversarial + randomized-network), packet v4 header
     # authentication / replay-DB semantics, and the CLI end-to-end script.
     # These guard the session-layer and replay fixes; a regression here is a
-    # security bug, so they are must-pass (not covered by `ctest || true`).
+    # security bug.
     - name: Double Ratchet + packet security + CLI E2E (must pass)
       working-directory: ${{github.workspace}}/build
       run: |
@@ -118,26 +114,22 @@ jobs:
     # libsofthsm2.so token initialised above. Proves the PKCS#11 path —
     # CKM_EC_EDWARDS_KEY_PAIR_GEN keygen, CKM_EDDSA sign, slot-by-label
     # lookup, PIN auth flow, session pool — actually works end-to-end,
-    # not just compiles. Without this step the [hsm] suite only exercises
-    # FileHSM, so a regression in the PKCS#11 wiring would land silently.
-    #
-    # Re-enabled as must-pass after P7.1 (CK_FUNCTION_LIST layout fix in
-    # src/hsm/pkcs11_hsm.hpp expanded the hand-rolled struct to the full
-    # OASIS PKCS#11 v2.40 layout: 1 CK_VERSION prefix + 68 function
-    # pointer slots in spec order). Any future drift between our struct
-    # and the provider's real function list will surface here.
+    # not just compiles.
     - name: SoftHSM PKCS#11 integration (must pass)
       working-directory: ${{github.workspace}}/build
       env:
-        SOFTHSM2_CONF: ${{github.workspace}}/.softhsm/softhsm2.conf
         NOCTURNE_HSM_TOKEN: nocturne-test
         NOCTURNE_HSM_PIN: "1234"
       run: |
         ./nocturne-tests "[softhsm]"
 
+  # The whole test suite under AddressSanitizer (+ LeakSanitizer) and
+  # UndefinedBehaviorSanitizer. These jobs used to build with
+  # BUILD_TESTS=OFF and only echo "Tests disabled" (NKX-AUD-026).
   build-debug:
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
         sanitizer: [address, undefined]
 
@@ -149,20 +141,19 @@ jobs:
       # P5.0's src/core/result.hpp. The default `clang` package on
       # Ubuntu 24.04 noble pins clang-18, which doesn't see libstdc++
       # 14's <expected> even with update-alternatives — proven against
-      # commit 4fafc1e. clang-19 finds it consistently (security-audit.yml's
-      # Fuzz Testing job, which already uses clang-19, went green on 2b8a7da).
+      # commit 4fafc1e.
       run: |
         sudo apt-get update
         sudo apt-get install -y libsodium-dev libssl-dev pkg-config cmake \
-            build-essential gcc-14 g++-14 libstdc++-14-dev clang-19 git ninja-build
+            build-essential gcc-14 g++-14 libstdc++-14-dev clang-19 catch2 git ninja-build
 
     - name: Configure CMake with sanitizer
       run: |
         cmake -B ${{github.workspace}}/build-${{matrix.sanitizer}} \
           -DCMAKE_BUILD_TYPE=Debug \
           -DCMAKE_CXX_COMPILER=clang++-19 \
-          -DBUILD_TESTS=OFF \
-          -DCMAKE_CXX_FLAGS="-fsanitize=${{matrix.sanitizer}} -fno-omit-frame-pointer" \
+          -DBUILD_TESTS=ON \
+          -DCMAKE_CXX_FLAGS="-fsanitize=${{matrix.sanitizer}} -fno-sanitize-recover=all -fno-omit-frame-pointer" \
           -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=${{matrix.sanitizer}}"
 
     - name: Build with sanitizer
@@ -170,39 +161,48 @@ jobs:
 
     - name: Run tests with sanitizer
       working-directory: ${{github.workspace}}/build-${{matrix.sanitizer}}
+      env:
+        ASAN_OPTIONS: detect_leaks=1:abort_on_error=1:strict_string_checks=1
+        UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
       run: |
-        echo "Tests disabled (Catch2 not available)"
+        ctest --output-on-failure --timeout 600
 
-  build-debug-memory:
-    runs-on: ubuntu-latest
+  # Native Windows build with MSYS2 UCRT64 (GCC). Catches MinGW-only
+  # breakage that the Linux jobs cannot see, such as the configure/link
+  # errors of NKX-AUD-001 and the guard-page segfaults of NKX-AUD-002.
+  build-windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
 
     steps:
     - uses: actions/checkout@v4
 
-    - name: Install dependencies
-      # See cmake.yml `build-debug` for the clang-19 + libstdc++-14 rationale.
-      run: |
-        sudo apt-get update
-        sudo apt-get install -y libsodium-dev libssl-dev pkg-config cmake \
-            build-essential gcc-14 g++-14 libstdc++-14-dev clang-19 git ninja-build
+    - uses: msys2/setup-msys2@v2
+      with:
+        msystem: UCRT64
+        update: true
+        install: >-
+          mingw-w64-ucrt-x86_64-gcc
+          mingw-w64-ucrt-x86_64-cmake
+          mingw-w64-ucrt-x86_64-ninja
+          mingw-w64-ucrt-x86_64-pkgconf
+          mingw-w64-ucrt-x86_64-libsodium
+          mingw-w64-ucrt-x86_64-openssl
+          mingw-w64-ucrt-x86_64-liboqs
+          mingw-w64-ucrt-x86_64-catch
 
-    - name: Configure CMake with memory sanitizer
+    - name: Configure CMake
       run: |
-        cmake -B ${{github.workspace}}/build-memory \
-          -DCMAKE_BUILD_TYPE=Debug \
-          -DCMAKE_C_COMPILER=clang-19 \
-          -DCMAKE_CXX_COMPILER=clang++-19 \
-          -DBUILD_TESTS=OFF \
-          -DCMAKE_CXX_FLAGS="-fsanitize=memory -fno-omit-frame-pointer" \
-          -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=memory"
+        cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTS=ON \
+          -DCMAKE_PREFIX_PATH="$(cygpath -m "$MINGW_PREFIX")"
 
-    - name: Build with memory sanitizer
-      run: cmake --build ${{github.workspace}}/build-memory --config Debug
+    - name: Build
+      run: cmake --build build -j 4
 
-    - name: Run tests with memory sanitizer
-      working-directory: ${{github.workspace}}/build-memory
-      run: |
-        echo "Tests disabled (Catch2 not available)"
+    - name: Test
+      run: ctest --test-dir build --output-on-failure --timeout 300
 
   fuzzing:
     runs-on: ubuntu-latest
@@ -212,7 +212,7 @@ jobs:
     - uses: actions/checkout@v4
 
     - name: Install dependencies
-      # See cmake.yml `build-debug` for the clang-19 + libstdc++-14 rationale.
+      # See `build-debug` for the clang-19 + libstdc++-14 rationale.
       run: |
         sudo apt-get update
         sudo apt-get install -y \
@@ -223,8 +223,7 @@ jobs:
       run: |
         # ENABLE_PQC=OFF: the fuzzer doesn't exercise PQC code, and skipping
         # liboqs cuts a multi-thousand-file build out of the CI loop.
-        # Sanitizer flags are applied at the target level by CMakeLists.txt
-        # via target_compile_options, so we don't pass them globally here.
+        # Sanitizer flags are applied at the target level by CMakeLists.txt.
         cmake -B ${{github.workspace}}/build-fuzz \
           -DCMAKE_BUILD_TYPE=Debug \
           -DCMAKE_C_COMPILER=clang-19 \
@@ -236,11 +235,13 @@ jobs:
     - name: Build fuzzer
       run: cmake --build ${{github.workspace}}/build-fuzz --config Debug
 
+    # Two minutes of libFuzzer + ASan/UBSan on the packet parser and
+    # decrypt path. Any crash, sanitizer report or timeout fails the job.
     - name: Run fuzzer (short run)
       working-directory: ${{github.workspace}}/build-fuzz
       run: |
-        echo "Fuzzer disabled for now"
-        # timeout 60s ./nocturne-fuzzer -max_len=1000 -runs=1000 || true
+        mkdir -p corpus
+        ./nocturne-fuzzer -max_total_time=120 -max_len=4096 -timeout=10 corpus
 
   security-scan:
     runs-on: ubuntu-latest
@@ -252,26 +253,13 @@ jobs:
     - name: Install dependencies
       run: |
         sudo apt-get update
-        sudo apt-get install -y libsodium-dev libssl-dev pkg-config cmake build-essential cppcheck git ninja-build
+        sudo apt-get install -y cppcheck
 
+    # Warning- and portability-class findings fail the job. Verified clean
+    # locally with cppcheck 2.19 on the tree this was added in.
     - name: Static analysis with cppcheck
       run: |
-        echo "Skipping cppcheck due to Unicode issues"
-        # cppcheck --enable=all --error-exitcode=1 \
-        #   --suppress=missingIncludeSystem \
-        #   --suppress=unusedFunction \
-        #   --suppress=syntaxError \
-        #   --suppress=unmatchedSuppression \
-        #   nocturne-kx.cpp || true
-
-    - name: Configure CMake
-      run: cmake -B ${{github.workspace}}/build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTS=OFF
-
-    - name: Build
-      run: cmake --build ${{github.workspace}}/build --config Release
-
-    - name: Run security tests
-      working-directory: ${{github.workspace}}/build
-      run: |
-        # Run specific security-focused tests
-        echo "Security tests disabled (Catch2 not available)"
+        cppcheck --enable=warning,portability --inline-suppr \
+          --suppress=missingIncludeSystem --std=c++20 -I src \
+          --error-exitcode=1 --quiet \
+          src nocturne-kx.cpp

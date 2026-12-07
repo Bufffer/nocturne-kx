@@ -49,7 +49,7 @@ jobs:
 
         echo "✅ Configuration successful"
 
-    - name: Build project (rate-limited)
+    - name: Build project (2 parallel jobs)
       run: |
         echo "========================================="
         echo "Building Nocturne-KX..."
