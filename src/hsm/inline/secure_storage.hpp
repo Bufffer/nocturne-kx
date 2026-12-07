@@ -10,15 +10,16 @@
 ///   [N bytes ciphertext]     // = sk(64) + Poly1305 tag(16) = 80 B
 /// @endcode
 ///
-/// The key for AEAD decryption is derived from `NOCTURNE_HSM_PASSPHRASE`
-/// via Argon2id (libsodium's `crypto_pwhash` with INTERACTIVE limits) +
-/// the on-disk salt. The 80-byte ciphertext envelopes a 64-byte Ed25519
-/// secret key, the canonical libsodium form (seed+pk concatenated).
+/// The key for AEAD decryption is derived from the passphrase via Argon2id
+/// (libsodium's `crypto_pwhash` with INTERACTIVE limits) + the on-disk
+/// salt. The 80-byte ciphertext envelopes a 64-byte Ed25519 secret key,
+/// the canonical libsodium form (seed+pk concatenated).
 ///
 /// **When to use.** When the operator stores a long-lived signer SK on
-/// a filesystem that's not encrypted at rest. The passphrase is read
-/// from an environment variable so it stays out of the process's
-/// argv / audit log.
+/// a filesystem that's not encrypted at rest. The caller passes the
+/// passphrase in-process (the CLI reads it from `--hsm-pass-file`); when it
+/// passes none, the `NOCTURNE_HSM_PASSPHRASE` environment variable is used.
+/// Nothing here writes the passphrase to the environment.
 ///
 /// @par Thread safety
 ///   Pure function, no shared state. Concurrent calls with disjoint
@@ -37,6 +38,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <sodium.h>
@@ -55,13 +57,17 @@ inline constexpr std::size_t SALT_LEN  = 16;
 
 /// @brief Decrypt a passphrase-protected Ed25519 SK blob.
 ///
-/// @param blob Raw bytes (output of @c read_all on the key file).
+/// @param blob       Raw bytes (output of @c read_all on the key file).
+/// @param passphrase The passphrase, read only during the call. When it is
+///                   absent, the `NOCTURNE_HSM_PASSPHRASE` environment
+///                   variable is used instead.
 /// @return     std::nullopt if @p blob is unrecognized (not passphrase-
 ///             encrypted); a populated 64-byte SK on success.
-/// @par Pre  If passphrase encryption is in use, the env var
-///           `NOCTURNE_HSM_PASSPHRASE` is set and non-empty.
+/// @par Pre  If passphrase encryption is in use, a non-empty passphrase
+///           comes from @p passphrase or from the environment variable.
 [[nodiscard]] inline std::optional<std::array<std::uint8_t, crypto_sign_SECRETKEYBYTES>>
-decrypt_sk_with_passphrase(const std::vector<std::uint8_t>& blob)
+decrypt_sk_with_passphrase(const std::vector<std::uint8_t>& blob,
+                           std::optional<std::string_view>  passphrase = std::nullopt)
 {
     if (!looks_encrypted(blob)) return std::nullopt;
 
@@ -83,15 +89,23 @@ decrypt_sk_with_passphrase(const std::vector<std::uint8_t>& blob)
 
     std::vector<std::uint8_t> ct(p, p + rem);
 
-    const char* pass = std::getenv("NOCTURNE_HSM_PASSPHRASE");
-    if (!pass || std::strlen(pass) == 0) {
+    // An explicit passphrase wins; the environment variable is only the
+    // fallback for operators who set it themselves.
+    std::string_view pass;
+    if (passphrase) {
+        pass = *passphrase;
+    } else if (const char* env = std::getenv("NOCTURNE_HSM_PASSPHRASE")) {
+        pass = env;
+    }
+    if (pass.empty()) {
         throw std::runtime_error{
-            "FileHSM: NOCTURNE_HSM_PASSPHRASE not set for encrypted key"};
+            "FileHSM: no passphrase for the encrypted key "
+            "(use --hsm-pass-file or set NOCTURNE_HSM_PASSPHRASE)"};
     }
 
     std::array<std::uint8_t, crypto_aead_xchacha20poly1305_ietf_KEYBYTES> k{};
     if (crypto_pwhash(k.data(), k.size(),
-                      pass, std::strlen(pass),
+                      pass.data(), pass.size(),
                       salt.data(),
                       crypto_pwhash_OPSLIMIT_INTERACTIVE,
                       crypto_pwhash_MEMLIMIT_INTERACTIVE,

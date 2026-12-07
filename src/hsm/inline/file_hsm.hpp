@@ -6,8 +6,8 @@
 ///   - **Raw 64 bytes** — libsodium-canonical Ed25519 SK. Suitable for
 ///     dev/test only; the file is plaintext on disk.
 ///   - **Passphrase-encrypted** — `NCHSM2` envelope decoded by
-///     @ref secure_storage.hpp. The passphrase comes from
-///     `NOCTURNE_HSM_PASSPHRASE`.
+///     @ref secure_storage.hpp. The caller passes the passphrase in-process;
+///     without one, `NOCTURNE_HSM_PASSPHRASE` is used.
 ///
 /// In both cases the SK lives in process memory inside a
 /// @ref memory_protection::SecureMemory<uint8_t> for the lifetime of
@@ -42,13 +42,19 @@
 #include <filesystem>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <sodium.h>
 
 class FileHSM : public HSMInterface {
   public:
-    explicit FileHSM(const std::filesystem::path& path)
+    /// @param path       Raw 64-byte SK file or `NCHSM2` envelope.
+    /// @param passphrase Passphrase for an `NCHSM2` envelope, read only
+    ///                   during construction. When it is absent,
+    ///                   `NOCTURNE_HSM_PASSPHRASE` is used.
+    explicit FileHSM(const std::filesystem::path&    path,
+                     std::optional<std::string_view> passphrase = std::nullopt)
         : secure_sk_{crypto_sign_SECRETKEYBYTES},
           secure_pk_{crypto_sign_PUBLICKEYBYTES}
     {
@@ -61,7 +67,7 @@ class FileHSM : public HSMInterface {
         }
 
         try {
-            if (auto dec = filehsm_secure_storage::decrypt_sk_with_passphrase(blob)) {
+            if (auto dec = filehsm_secure_storage::decrypt_sk_with_passphrase(blob, passphrase)) {
                 std::memcpy(secure_sk_.get(), dec->data(), crypto_sign_SECRETKEYBYTES);
             } else {
                 if (blob.size() != crypto_sign_SECRETKEYBYTES) {

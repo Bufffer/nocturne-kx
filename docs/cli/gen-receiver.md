@@ -58,7 +58,8 @@ nocturne-kx gen-receiver ./keys --kem mlkem
   and never transfer the secret key, or generate inside an HSM and
   export only the public key.
 - The `NCHSM2` format wraps a secret key under an Argon2id-derived
-  AEAD; pass the passphrase via `NOCTURNE_HSM_PASSPHRASE` to use it.
+  AEAD; pass its passphrase with `--hsm-pass-file` (or set
+  `NOCTURNE_HSM_PASSPHRASE`) to use it.
 
 ## Exit codes
 

@@ -45,16 +45,22 @@ in a prescan before subcommand dispatch.
 | `--audit-anchor &lt;path&gt;`    | External anchor blob (e.g. TSA token) per record.       |
 | `--audit-worm-dir &lt;dir&gt;`   | Mirror each record to `&lt;dir&gt;/&lt;seq&gt;.json` (WORM).        |
 | `--tpm-counter &lt;path&gt;`     | Bind the replay DB counter to a TPM-backed counter.     |
-| `--hsm-pass &lt;string&gt;`      | Passphrase for `NCHSM2`-encrypted FileHSM secret keys.  |
+| `--hsm-pass-file &lt;file&gt;`   | Passphrase for `NCHSM2`-encrypted FileHSM secret keys: the first line of the file; `-` reads stdin. |
+| `--hsm-pass &lt;string&gt;`      | Deprecated. The same passphrase from argv, which other local users can read; prints a warning. |
 
 The prescan also routes `--audit-worm-dir` into its own option slot
 (P6.6 bug fix); prior versions silently aliased it onto `--audit-anchor`.
+
+The FileHSM passphrase is handed to FileHSM in-process and never placed
+in the environment. Without `--hsm-pass-file` or `--hsm-pass`, FileHSM
+reads `NOCTURNE_HSM_PASSPHRASE`.
 
 ## Input limits
 
 A file larger than its use allows is refused before it is read into
 memory: plaintext up to 1 048 560 bytes (1 MiB minus the 16-byte tag, the
-most a packet can carry), packet files up to 2 MiB, key files up to 8 KiB.
+most a packet can carry), packet files up to 2 MiB, key files up to 8 KiB,
+passphrase files up to 4 KiB.
 
 ## Exit codes
 

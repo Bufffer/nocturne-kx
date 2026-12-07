@@ -1,0 +1,228 @@
+/// @file test_cli_options.cpp
+/// @brief The FileHSM passphrase reaches FileHSM in-process, never through
+///        the environment (NKX-AUD-017).
+
+#include <catch2/catch_test_macros.hpp>
+#include <catch2/matchers/catch_matchers_string.hpp>
+
+#include "cli/passphrase.hpp"
+#include "hsm/inline/file_hsm.hpp"
+
+#include <array>
+#include <cstdint>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <initializer_list>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <system_error>
+#include <vector>
+
+#include <sodium.h>
+
+namespace fs = std::filesystem;
+using Catch::Matchers::ContainsSubstring;
+using nocturne::cli::SecretPassphrase;
+
+namespace {
+
+constexpr const char* kPassEnv = "NOCTURNE_HSM_PASSPHRASE";
+
+/// A fresh directory under the system temp directory, removed with its
+/// contents at the end of the test.
+class ScratchDir {
+  public:
+    ScratchDir() {
+        nocturne::check_sodium();
+        std::array<std::uint8_t, 8> rnd{};
+        randombytes_buf(rnd.data(), rnd.size());
+        static constexpr std::string_view kHex = "0123456789abcdef";
+        std::string name = "nkx-cli-opts-";
+        for (const std::uint8_t b : rnd) {
+            name += kHex[b >> 4];
+            name += kHex[b & 0x0F];
+        }
+        path_ = fs::temp_directory_path() / name;
+        fs::create_directories(path_);
+    }
+    ~ScratchDir() {
+        std::error_code ec;
+        fs::remove_all(path_, ec);
+    }
+    ScratchDir(const ScratchDir&)            = delete;
+    ScratchDir& operator=(const ScratchDir&) = delete;
+
+    [[nodiscard]] const fs::path& path() const noexcept { return path_; }
+
+  private:
+    fs::path path_;
+};
+
+void write_text(const fs::path& p, std::string_view text) {
+    std::ofstream f{p, std::ios::binary | std::ios::trunc};
+    f.write(text.data(), static_cast<std::streamsize>(text.size()));
+    REQUIRE(f.good());
+}
+
+/// Sets (or, with nullptr, removes) an environment variable for a scope.
+class ScopedEnv {
+  public:
+    ScopedEnv(const char* name, const char* value) : name_{name} {
+        if (const char* old = std::getenv(name)) old_ = old;
+        set(value);
+    }
+    ~ScopedEnv() { set(old_ ? old_->c_str() : nullptr); }
+    ScopedEnv(const ScopedEnv&)            = delete;
+    ScopedEnv& operator=(const ScopedEnv&) = delete;
+
+  private:
+    void set(const char* value) const {
+#ifdef _WIN32
+        ::_putenv_s(name_, value != nullptr ? value : "");  // "" removes it.
+#else
+        if (value != nullptr) ::setenv(name_, value, 1);
+        else                  ::unsetenv(name_);
+#endif
+    }
+
+    const char*                name_;
+    std::optional<std::string> old_;
+};
+
+/// argv the way main() gets it: writable, NUL-terminated strings.
+class Argv {
+  public:
+    Argv(std::initializer_list<std::string_view> args) {
+        for (const std::string_view a : args) {
+            storage_.emplace_back(a.begin(), a.end());
+            storage_.back().push_back('\0');
+        }
+        for (auto& s : storage_) pointers_.push_back(s.data());
+    }
+    // A copy's pointers would still point into the original's strings.
+    Argv(const Argv&)            = delete;
+    Argv& operator=(const Argv&) = delete;
+    Argv(Argv&&)                 = default;
+    Argv& operator=(Argv&&)      = default;
+    ~Argv()                      = default;
+
+    [[nodiscard]] int    argc() const noexcept { return static_cast<int>(pointers_.size()); }
+    [[nodiscard]] char** argv() noexcept { return pointers_.data(); }
+    /// Every byte the argument held, NUL terminator excluded.
+    [[nodiscard]] std::string_view bytes(std::size_t i) const noexcept {
+        return {storage_[i].data(), storage_[i].size() - 1};
+    }
+
+  private:
+    std::vector<std::vector<char>> storage_;
+    std::vector<char*>             pointers_;
+};
+
+/// An `NCHSM2` envelope, the format filehsm_secure_storage decodes.
+std::vector<std::uint8_t> make_nchsm2(const std::array<std::uint8_t, crypto_sign_SECRETKEYBYTES>& sk,
+                                      std::string_view pass) {
+    namespace ss = filehsm_secure_storage;
+    std::array<std::uint8_t, ss::SALT_LEN>                                  salt{};
+    std::array<std::uint8_t, crypto_aead_xchacha20poly1305_ietf_NPUBBYTES>  npub{};
+    std::array<std::uint8_t, crypto_aead_xchacha20poly1305_ietf_KEYBYTES>   key{};
+    randombytes_buf(salt.data(), salt.size());
+    randombytes_buf(npub.data(), npub.size());
+    REQUIRE(crypto_pwhash(key.data(), key.size(), pass.data(), pass.size(), salt.data(),
+                          crypto_pwhash_OPSLIMIT_INTERACTIVE, crypto_pwhash_MEMLIMIT_INTERACTIVE,
+                          crypto_pwhash_ALG_DEFAULT) == 0);
+
+    std::vector<std::uint8_t> out(ss::MAGIC, ss::MAGIC + ss::MAGIC_LEN);
+    out.insert(out.end(), salt.begin(), salt.end());
+    out.insert(out.end(), npub.begin(), npub.end());
+    const std::size_t ct_at = out.size();
+    out.resize(ct_at + sk.size() + crypto_aead_xchacha20poly1305_ietf_ABYTES);
+    unsigned long long ct_len = 0;
+    REQUIRE(crypto_aead_xchacha20poly1305_ietf_encrypt(out.data() + ct_at, &ct_len, sk.data(), sk.size(),
+                                                       nullptr, 0, nullptr, npub.data(), key.data()) == 0);
+    sodium_memzero(key.data(), key.size());
+    return out;
+}
+
+}  // namespace
+
+TEST_CASE("FileHSM opens an NCHSM2 key with a passphrase passed in-process",
+          "[cli][passphrase]") {
+    nocturne::check_sodium();
+    const ScopedEnv no_env{kPassEnv, nullptr};
+
+    std::array<std::uint8_t, crypto_sign_PUBLICKEYBYTES> pk{};
+    std::array<std::uint8_t, crypto_sign_SECRETKEYBYTES> sk{};
+    REQUIRE(crypto_sign_keypair(pk.data(), sk.data()) == 0);
+    ScratchDir     dir;
+    const fs::path key_file = dir.path() / "signer.nchsm2";
+    const auto     blob     = make_nchsm2(sk, "correct horse battery");
+    sodium_memzero(sk.data(), sk.size());
+    write_text(key_file, std::string_view{reinterpret_cast<const char*>(blob.data()), blob.size()});
+
+    // No SECTIONs: each would rerun the Argon2id derivation above.
+    {
+        INFO("the right passphrase opens it, and the environment stays untouched");
+        FileHSM hsm{key_file, std::string_view{"correct horse battery"}};
+        CHECK(hsm.get_public_key() == pk);
+        CHECK(std::getenv(kPassEnv) == nullptr);
+    }
+    {
+        INFO("a wrong passphrase is refused");
+        CHECK_THROWS_AS(FileHSM(key_file, std::string_view{"wrong"}), nocturne::HSMError);
+    }
+    {
+        INFO("with no passphrase at all, the error names the safe sources");
+        CHECK_THROWS_WITH(FileHSM(key_file), ContainsSubstring("--hsm-pass-file"));
+    }
+    {
+        INFO("NOCTURNE_HSM_PASSPHRASE set by the operator still works");
+        const ScopedEnv env{kPassEnv, "correct horse battery"};
+        FileHSM         hsm{key_file};
+        CHECK(hsm.get_public_key() == pk);
+    }
+    {
+        INFO("an explicit passphrase wins over the environment");
+        const ScopedEnv env{kPassEnv, "wrong"};
+        FileHSM         hsm{key_file, std::string_view{"correct horse battery"}};
+        CHECK(hsm.get_public_key() == pk);
+    }
+}
+
+TEST_CASE("--hsm-pass-file reads the first line of a file or of standard input",
+          "[cli][passphrase]") {
+    ScratchDir     dir;
+    const fs::path f = dir.path() / "hsm.pass";
+    const auto     read = [&](std::string_view content) {
+        write_text(f, content);
+        return std::string{SecretPassphrase::read_from_file(f).view()};
+    };
+
+    CHECK(read("s3cret") == "s3cret");
+    CHECK(read("s3cret\n") == "s3cret");
+    CHECK(read("s3cret\r\n") == "s3cret");
+    CHECK(read("first line\nsecond line\n") == "first line");
+
+    const std::string longest(SecretPassphrase::kMaxBytes, 'p');
+    CHECK(read(longest + "\n") == longest);
+    CHECK_THROWS_WITH(read(longest + "p"), ContainsSubstring("exceeds the 4096-byte limit"));
+
+    CHECK_THROWS_WITH(read(""), ContainsSubstring("empty passphrase"));
+    CHECK_THROWS_WITH(read("\n"), ContainsSubstring("empty passphrase"));
+    CHECK_THROWS_WITH(SecretPassphrase::read_from_file(dir.path() / "absent.pass"),
+                      ContainsSubstring("cannot open"));
+}
+
+TEST_CASE("a passphrase taken from argv is wiped there", "[cli][passphrase]") {
+    Argv args{"nocturne-kx", "hunter2"};
+
+    const auto pass = SecretPassphrase::take_from_arg(args.argv()[1]);
+
+    CHECK(pass.view() == "hunter2");
+    CHECK(args.bytes(1) == std::string(7, '\0'));
+
+    Argv empty{"nocturne-kx", ""};
+    CHECK_THROWS_WITH(SecretPassphrase::take_from_arg(empty.argv()[1]),
+                      ContainsSubstring("empty"));
+}

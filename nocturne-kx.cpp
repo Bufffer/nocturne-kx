@@ -65,6 +65,7 @@
 #include "src/security/inline/memory_protection.hpp"
 #include "src/security/inline/replay_db.hpp"
 #include "src/core/file_io.hpp"
+#include "src/cli/passphrase.hpp"
 #include "src/hsm/inline/secure_storage.hpp"
 #include "src/hsm/inline/hsm_interface.hpp"
 #include "src/hsm/inline/file_hsm.hpp"
@@ -197,6 +198,7 @@ static bool is_global_opt(std::string_view a) {
     static constexpr std::string_view kGlobalOpts[] = {
         "--audit-log", "--audit-sign-key",
         "--audit-anchor", "--audit-worm-dir", "--tpm-counter", "--hsm-pass",
+        "--hsm-pass-file",
     };
     for (const auto& opt : kGlobalOpts) if (a == opt) return true;
     return false;
@@ -316,6 +318,16 @@ Subcommands:
   hs-demo
       -> Demonstrates authenticated handshake (initiator/responder) and derives session keys.
 
+Global options:
+  --audit-log <path>  --audit-sign-key <file>  --audit-anchor <file>
+  --audit-worm-dir <dir>  --tpm-counter <file>
+  --hsm-pass-file <file|->
+      Passphrase for an NCHSM2-encrypted FileHSM key: the first line of the
+      file ('-' reads standard input). Without it, NOCTURNE_HSM_PASSPHRASE
+      is used.
+  --hsm-pass <passphrase>
+      Deprecated: other local users can read it in the process list.
+
 Limits: plaintext input up to 1048560 bytes (1 MiB minus the 16-byte tag),
 packet files up to 2 MiB, key files up to 8 KiB. Larger files are refused
 before they are read.
@@ -341,7 +353,9 @@ int main(int argc, char** argv) {
         std::optional<std::filesystem::path> opt_audit_sign_key = std::nullopt; // Ed25519 sk for audit signing
         std::optional<std::filesystem::path> opt_audit_anchor = std::nullopt;   // External anchor blob (e.g., TSA token)
         std::optional<std::filesystem::path> opt_tpm_counter = std::nullopt;    // External monotonic counter path
-        std::string opt_hsm_pass;
+        // FileHSM passphrase: kept in guarded memory and handed to FileHSM
+        // in-process, never placed in the environment (NKX-AUD-017).
+        std::optional<nocturne::cli::SecretPassphrase> opt_hsm_pass;
 
         // Pre-scan args for global options and filter remaining into a vector.
         std::optional<std::filesystem::path> opt_audit_worm_dir = std::nullopt;
@@ -353,16 +367,26 @@ int main(int argc, char** argv) {
             else if (a == "--audit-anchor")     opt_audit_anchor   = cli_next_arg(i, argc, argv, a);
             else if (a == "--audit-worm-dir")   opt_audit_worm_dir = cli_next_arg(i, argc, argv, a);
             else if (a == "--tpm-counter")      opt_tpm_counter    = cli_next_arg(i, argc, argv, a);
-            else if (a == "--hsm-pass")         opt_hsm_pass       = cli_next_arg(i, argc, argv, a);
+            else if (a == "--hsm-pass" || a == "--hsm-pass-file") {
+                if (opt_hsm_pass) {
+                    throw std::runtime_error("give the HSM passphrase once: "
+                                             "--hsm-pass-file or --hsm-pass, not both or twice");
+                }
+                if (i + 1 >= argc) throw std::runtime_error("missing value for " + a);
+                if (a == "--hsm-pass-file") {
+                    opt_hsm_pass = nocturne::cli::SecretPassphrase::read_from_file(argv[++i]);
+                } else {
+                    std::cerr << "WARNING: --hsm-pass is deprecated: other local users can read the "
+                                 "passphrase in the process list, and it stays in shell history. "
+                                 "Use --hsm-pass-file <file|-> or NOCTURNE_HSM_PASSPHRASE instead.\n";
+                    // Taken without a std::string copy; the argv bytes are wiped.
+                    opt_hsm_pass = nocturne::cli::SecretPassphrase::take_from_arg(argv[++i]);
+                }
+            }
             else                                args.push_back(a);
         }
 
         if (opt_audit_log) audit_log::initialize(opt_audit_log, opt_audit_sign_key, opt_audit_anchor, opt_audit_worm_dir);
-        if (!opt_hsm_pass.empty()) {
-            // Set env for current process (portable)
-            std::string kv = std::string("NOCTURNE_HSM_PASSPHRASE=") + opt_hsm_pass;
-            ::putenv(strdup(kv.c_str()));
-        }
 
         if (args.empty()) { usage(); return 1; }
         std::string cmd = args[0];
@@ -539,7 +563,10 @@ int main(int argc, char** argv) {
                         }
 #endif
                         
-                        signer = std::make_unique<FileHSM>(hsm_path);
+                        const std::optional<std::string_view> passphrase =
+                            opt_hsm_pass ? std::optional<std::string_view>{opt_hsm_pass->view()}
+                                         : std::nullopt;
+                        signer = std::make_unique<FileHSM>(hsm_path, passphrase);
                     } else if (signer_uri.rfind("hsm://",0)==0) {
                         // HSM INTEGRATION: PKCS#11 implementation
                         std::string hsm_spec = signer_uri.substr(strlen("hsm://"));
@@ -575,6 +602,7 @@ int main(int argc, char** argv) {
                     return 1;
                 }
             }
+            opt_hsm_pass.reset();  // Only FileHSM needed it: wipe it now.
 
             auto pt = read_all(in, MAX_PLAINTEXT_FILE_SIZE);
             nocturne::Bytes aad(aad_str.begin(), aad_str.end());

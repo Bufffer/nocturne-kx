@@ -29,7 +29,7 @@ Every operation goes through libsodium or liboqs. No hand-rolled primitive exist
 **Key material**
 - [ ] Secret keys stored at mode 0600, owned by the nocturne service account.
 - [ ] Production keys provisioned inside an HSM; never exported to disk. See [HSM guide](./guide/hsm).
-- [ ] `NOCTURNE_HSM_PASSPHRASE` set via `EnvironmentFile`, not on the command line (it would appear in `ps` output).
+- [ ] FileHSM passphrase given with `--hsm-pass-file` or `NOCTURNE_HSM_PASSPHRASE` (set via `EnvironmentFile`), never with `--hsm-pass` on the command line (it would appear in `ps` output).
 - [ ] Audit signing key kept offline or in a separate HSM slot; only the verifier's public key lives on the server.
 
 **Replay database**

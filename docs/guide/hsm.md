@@ -14,8 +14,11 @@ HSM mode. The CLI selects an HSM via a URI scheme:
 | `hsm://&lt;token_id&gt;:&lt;key_label&gt;` | `PKCS11HSM` adapter   | Production HSM       |
 
 `FileHSM` accepts both raw 64 B Ed25519 secret keys and the encrypted
-`NCHSM2` format (Argon2id-derived AEAD + passphrase via
-`NOCTURNE_HSM_PASSPHRASE`).
+`NCHSM2` format (Argon2id-derived AEAD). The CLI takes its passphrase
+from `--hsm-pass-file <file>` (`-` reads stdin) and hands it to
+`FileHSM` in-process; without that option, `NOCTURNE_HSM_PASSPHRASE` is
+used. `--hsm-pass` still works but is deprecated: argv is visible to
+other local users.
 
 ## SoftHSM2, local dev and CI
 

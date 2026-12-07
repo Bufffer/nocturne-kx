@@ -38,7 +38,7 @@ nocturne-kx encrypt \
 | Flag                  | Default | Description |
 |-----------------------|---------|-------------|
 | `--kem`               | `x25519`| KEM algorithm. See [KEM modes](../pqc/kem). |
-| `--sign-hsm-uri`      | unset   | URI selecting an Ed25519 signer. `file://` reads a raw or `NCHSM2` SK file; `hsm://` drives `PKCS11HSM`. |
+| `--sign-hsm-uri`      | unset   | URI selecting an Ed25519 signer. `file://` reads a raw or `NCHSM2` SK file (an `NCHSM2` file takes its passphrase from `--hsm-pass-file` or `NOCTURNE_HSM_PASSPHRASE`); `hsm://` drives `PKCS11HSM`. |
 | `--aad`               | empty   | Associated authenticated data, covered by the AEAD tag. |
 | `--rotation-id`       | `0`     | Key-rotation counter. Receiver enforces `--min-rotation` floor. |
 | `--ratchet`           | off     | Mix an ephemeral DH share into the AEAD key for forward secrecy. |

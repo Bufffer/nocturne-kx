@@ -393,10 +393,14 @@ if(BUILD_TESTS)
         add_test(NAME core-foundation-test COMMAND core-foundation-test)
 
         # CLI secret hygiene and input limits: owner-only, atomically
-        # written key files (NKX-AUD-017), capped reads (NKX-AUD-031).
+        # written key files (NKX-AUD-017), capped reads (NKX-AUD-031), the
+        # in-process FileHSM passphrase.
         add_executable(cli-secrets-test
             tests/core/test_file_io.cpp
+            tests/cli/test_cli_options.cpp
             src/core/file_io.cpp
+            src/core/side_channel.cpp
+            src/security/inline/memory_protection.cpp
         )
         target_link_libraries(cli-secrets-test PRIVATE
             Catch2::Catch2WithMain

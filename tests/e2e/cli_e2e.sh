@@ -144,6 +144,32 @@ expect_fail "packet from a different signer is rejected" "signature" \
     "$BIN" decrypt --rx-pk keys/receiver_x25519_pk.bin --rx-sk keys/receiver_x25519_sk.bin \
     --expect-signer mallory/sender_ed25519_pk.bin --in s1.bin --out t.txt
 
+# ---------------------------------------------------------------- FileHSM passphrase
+# The passphrase reaches FileHSM in-process, never through the environment
+# (NKX-AUD-017). --hsm-pass-file reads the first line of a file, or of
+# standard input for '-'; --hsm-pass still works but warns.
+printf 'correct horse battery staple\n' >hsm.pass
+sign_with_pass() {   # sign_with_pass <out> <passphrase options...>
+    local out="$1"; shift
+    "$BIN" encrypt --rx-pk keys/receiver_x25519_pk.bin \
+        --sign-hsm-uri "file://$WORK/keys/sender_ed25519_sk.bin" --in msg.txt --out "$out" "$@"
+}
+sign_with_pass hp1.bin --hsm-pass-file hsm.pass >/dev/null || fail "--hsm-pass-file <file>"
+sign_with_pass hp2.bin --hsm-pass-file - <hsm.pass >/dev/null || fail "--hsm-pass-file - (standard input)"
+out="$(sign_with_pass hp3.bin --hsm-pass hunter2 2>&1)" || fail "--hsm-pass must keep working"
+grep -qi "deprecated" <<<"$out" || fail "--hsm-pass printed no deprecation warning"
+for f in hp1.bin hp2.bin hp3.bin; do
+    "$BIN" decrypt --rx-pk keys/receiver_x25519_pk.bin --rx-sk keys/receiver_x25519_sk.bin \
+        --expect-signer keys/sender_ed25519_pk.bin --in "$f" --out "$f.txt" >/dev/null \
+        || fail "$f does not verify"
+done
+pass "--hsm-pass-file works; --hsm-pass still works and warns"
+head -c 5000 /dev/zero | tr '\0' x >big.pass
+expect_fail "an oversized passphrase file is refused" "4096-byte limit" \
+    sign_with_pass t.bin --hsm-pass-file big.pass
+expect_fail "two passphrase sources are refused" "passphrase once" \
+    sign_with_pass t.bin --hsm-pass-file hsm.pass --hsm-pass x
+
 # ---------------------------------------------------------------- replay protection
 # A replay DB must be created explicitly (NKX-AUD-004): a missing one is refused.
 expect_fail "decrypt refuses a replay DB that was never initialised" "not found.*replay-db-init" \
