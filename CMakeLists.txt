@@ -208,7 +208,6 @@ set(NOCTURNE_CORE_SOURCES
     src/core/file_io.cpp
     src/protocol/packet.cpp
     src/protocol/messaging.cpp
-    src/security/inline/rate_limiter.cpp
     src/security/inline/audit_logger.cpp
     src/security/inline/memory_protection.cpp
     src/security/inline/replay_db.cpp
@@ -291,7 +290,6 @@ if(BUILD_TESTS)
             src/core/side_channel.cpp
             src/protocol/packet.cpp
             src/protocol/messaging.cpp
-            src/security/inline/rate_limiter.cpp
             src/security/inline/audit_logger.cpp
             src/security/inline/memory_protection.cpp
             src/security/inline/replay_db.cpp
@@ -432,7 +430,6 @@ if(BUILD_TESTS)
             src/core/file_io.cpp
             src/protocol/packet.cpp
             src/protocol/messaging.cpp
-            src/security/inline/rate_limiter.cpp
             src/security/inline/audit_logger.cpp
             src/security/inline/memory_protection.cpp
             src/security/inline/replay_db.cpp
@@ -569,7 +566,6 @@ if(BUILD_FUZZER)
         src/core/file_io.cpp
         src/protocol/packet.cpp
         src/protocol/messaging.cpp
-        src/security/inline/rate_limiter.cpp
         src/security/inline/audit_logger.cpp
         src/security/inline/memory_protection.cpp
         src/security/inline/replay_db.cpp

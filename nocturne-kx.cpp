@@ -61,7 +61,6 @@
 #include "src/protocol/kdf.hpp"
 #include "src/protocol/aead.hpp"
 #include "src/protocol/signing.hpp"
-#include "src/security/inline/rate_limiter.hpp"
 #include "src/security/inline/audit_logger.hpp"
 #include "src/security/inline/memory_protection.hpp"
 #include "src/security/inline/replay_db.hpp"
@@ -120,10 +119,6 @@ constexpr size_t MAX_ALLOCATION_SIZE = 100 * 1024 * 1024; // 100MB maximum alloc
 
  The code compiles with C++23 and libsodium. See README and CI for build/test instructions.
 */
-
-// Rate limiting subsystem moved to src/security/inline/rate_limiter.{hpp,cpp}
-// in P5.4. The namespace name (rate_limiting) is preserved so existing
-// call sites that say `rate_limiting::allow_request(...)` keep working.
 
 // Structured audit logging subsystem moved to src/security/inline/audit_logger.{hpp,cpp}
 // in P5.4. The audit_log namespace name is preserved; existing call sites
@@ -187,7 +182,7 @@ static std::string cli_next_arg(int& i, int argc, char** argv, std::string_view 
 // parsers can skip them without listing them again.
 static bool is_global_opt(std::string_view a) {
     static constexpr std::string_view kGlobalOpts[] = {
-        "--rate-limit-store", "--audit-log", "--audit-sign-key",
+        "--audit-log", "--audit-sign-key",
         "--audit-anchor", "--audit-worm-dir", "--tpm-counter", "--hsm-pass",
     };
     for (const auto& opt : kGlobalOpts) if (a == opt) return true;
@@ -273,12 +268,6 @@ Subcommands:
          per-record Ed25519 signatures. Exits 0 on full integrity,
          non-zero with line numbers + reasons on the first failure.
 
-  rate-limit-status <identifier>
-      -> Shows rate limiting status for a specific identifier.
-
-  rate-limit-reset <identifier>
-      -> Resets rate limiting for a specific identifier.
-
   memory-stats
       -> Shows secure memory allocation statistics.
 
@@ -287,9 +276,6 @@ Subcommands:
 
   hs-demo
       -> Demonstrates authenticated handshake (initiator/responder) and derives session keys.
-
-  rate-limit-status <identifier>
-      -> Shows rate limiting status for a specific identifier.
 
 Notes:
  - Replay DB: if provided, the DB path will be used and protected with a MAC key (preferably stored in HSM).
@@ -306,7 +292,6 @@ int main(int argc, char** argv) {
         if (argc < 2) { usage(); return 1; }
 
         // Global options
-        std::optional<std::filesystem::path> opt_rate_store = std::nullopt;
         std::optional<std::filesystem::path> opt_audit_log = std::nullopt;
         std::optional<std::filesystem::path> opt_audit_sign_key = std::nullopt; // Ed25519 sk for audit signing
         std::optional<std::filesystem::path> opt_audit_anchor = std::nullopt;   // External anchor blob (e.g., TSA token)
@@ -318,8 +303,7 @@ int main(int argc, char** argv) {
         std::vector<std::string> args; args.reserve(argc-1);
         for (int i=1; i<argc; ++i) {
             const std::string a = argv[i];
-            if      (a == "--rate-limit-store") opt_rate_store     = cli_next_arg(i, argc, argv, a);
-            else if (a == "--audit-log")        opt_audit_log      = cli_next_arg(i, argc, argv, a);
+            if      (a == "--audit-log")        opt_audit_log      = cli_next_arg(i, argc, argv, a);
             else if (a == "--audit-sign-key")   opt_audit_sign_key = cli_next_arg(i, argc, argv, a);
             else if (a == "--audit-anchor")     opt_audit_anchor   = cli_next_arg(i, argc, argv, a);
             else if (a == "--audit-worm-dir")   opt_audit_worm_dir = cli_next_arg(i, argc, argv, a);
@@ -329,7 +313,6 @@ int main(int argc, char** argv) {
         }
 
         if (opt_audit_log) audit_log::initialize(opt_audit_log, opt_audit_sign_key, opt_audit_anchor, opt_audit_worm_dir);
-        rate_limiting::initialize(rate_limiting::RateLimitConfig{}, opt_rate_store);
         if (!opt_hsm_pass.empty()) {
             // Set env for current process (portable)
             std::string kv = std::string("NOCTURNE_HSM_PASSPHRASE=") + opt_hsm_pass;
@@ -1082,7 +1065,6 @@ int main(int argc, char** argv) {
             std::cout << "  ✓ Key rotation enforcement\n";
             std::cout << "  ✓ HSM integration support\n";
             std::cout << "  ✓ Double Ratchet scaffolding\n";
-            std::cout << "  ✓ Rate limiting protection\n";
             std::cout << "  ✓ Memory protection with secure allocator\n\n";
             
             // Log warnings
@@ -1142,22 +1124,6 @@ int main(int argc, char** argv) {
                 for (const auto& e : res.errors) std::cout << "    " << e << "\n";
                 return 3;
             }
-            return 0;
-        }
-
-        if (cmd == "rate-limit-status") {
-            if (argc != 3) { usage(); return 1; }
-            std::string identifier = argv[2];
-            std::cout << "Rate limiting status for '" << identifier << "':\n";
-            std::cout << "  " << rate_limiting::get_status(identifier) << "\n";
-            return 0;
-        }
-
-        if (cmd == "rate-limit-reset") {
-            if (argc != 3) { usage(); return 1; }
-            std::string identifier = argv[2];
-            rate_limiting::reset(identifier);
-            std::cout << "Rate limiting reset for '" << identifier << "'\n";
             return 0;
         }
 

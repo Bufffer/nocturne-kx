@@ -135,8 +135,10 @@ on this, Nocturne does not.
 
 A flooded `ReplayDB` write path, a malformed packet sized to exhaust
 memory, or a continuous stream of valid packets all degrade
-availability. `RateLimiter` and `MAX_PACKET_SIZE` cap the worst cases
-but the protocol assumes a fundamentally cooperative network.
+availability. `MAX_PACKET_SIZE` bounds the work done for one packet. The
+library does not rate-limit; callers must enforce limits at the transport
+or service layer (per connection or per authenticated peer). The protocol
+assumes a fundamentally cooperative network.
 
 ### Insider with the right CLA-signed commit
 

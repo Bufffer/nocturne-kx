@@ -328,38 +328,6 @@ jobs:
           exit 1
         fi
 
-    - name: Test 10 - Rate Limiting
-      run: |
-        cd build
-        BINARY=$(find . -name nocturne-kx -type f | head -1)
-        echo "========================================="
-        echo "TEST 10: Rate Limiting"
-        echo "========================================="
-
-        mkdir -p rate-limit-test
-        echo "Rate limit test" > rate-message.txt
-
-        # Multiple encryptions with rate limiting
-        for i in {1..5}; do
-          echo "Encryption attempt $i..."
-          "$BINARY" encrypt \
-            --rx-pk test-keys/receiver_x25519_pk.bin \
-            --rate-limit-store rate-limit-test/rate-limits.jsonl \
-            --in rate-message.txt \
-            --out rate-encrypted-$i.bin 2>&1 || echo "Rate limit may have triggered"
-          sleep 0.1
-        done
-
-        # Check if rate limit store was created
-        if [ -f rate-limit-test/rate-limits.jsonl ]; then
-          echo "Rate limit store created"
-          echo "Rate limit entries:"
-          cat rate-limit-test/rate-limits.jsonl | head -5
-          echo "✅ Rate limiting enabled"
-        fi
-
-        echo "✅ Rate limiting test completed"
-
     - name: Test 11 - Audit Logging
       run: |
         cd build
@@ -521,7 +489,6 @@ jobs:
         echo "  7. Basic Encryption/Decryption: ✅"
         echo "  8. Signed Encryption: ✅"
         echo "  9. Replay Protection: ✅"
-        echo " 10. Rate Limiting: ✅"
         echo " 11. Audit Logging: ✅"
         echo " 12. Signed Audit Logging: ✅"
         echo " 13. FileHSM: ✅"

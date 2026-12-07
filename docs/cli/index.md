@@ -31,8 +31,6 @@ in a prescan before subcommand dispatch.
 | `self-test`         | Run libsodium + KEM + signer sanity checks.                          |
 | `security-check`    | Inspect file permissions, env vars, entropy.                          |
 | `audit-log`         | Print the audit log header + last N records.                         |
-| `rate-limit-status` | Inspect a rate-limit bucket.                                          |
-| `rate-limit-reset`  | Reset a rate-limit bucket (auditable).                               |
 | `memory-stats`      | Print secure-memory allocator statistics.                            |
 | `hs-demo`           | SIGMA handshake demo over `MemoryTransport`.                          |
 | `dr-demo`           | Double-ratchet encrypt/decrypt over `MemoryTransport`.               |
@@ -41,7 +39,6 @@ in a prescan before subcommand dispatch.
 
 | Flag                       | Effect                                                  |
 |----------------------------|---------------------------------------------------------|
-| `--rate-limit-store &lt;path&gt;`| Override the rate-limit DB path (default: `~/.nocturne/rl.db`). |
 | `--audit-log &lt;path&gt;`       | Append every CLI action to this JSONL audit log.        |
 | `--audit-sign-key &lt;path&gt;`  | Ed25519 SK file used to sign each audit record.         |
 | `--audit-anchor &lt;path&gt;`    | External anchor blob (e.g. TSA token) per record.       |

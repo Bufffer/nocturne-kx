@@ -86,7 +86,6 @@ All failures exit with code 2 and a typed error name in stderr:
 | `SignatureVerifyFailed`       | Pinned signer doesn't match packet. |
 | `RotationStale`               | `rotation_id` below `--min-rotation`. |
 | `ReplayDetected`              | Counter ≤ last seen, bidirectional replay defence. |
-| `RateLimited`                 | Receiver bucket exhausted. |
 
 The error string `"replay"` appears verbatim on `ReplayDetected`.
 CI suites grep for it.

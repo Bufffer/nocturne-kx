@@ -3,7 +3,7 @@
 C++23 cryptographic communication toolkit. libsodium + optional liboqs (ML-KEM-1024). Author: Halil İbrahim Serdaroğlu. Patent-pending hybrid PQC KEM. Trademark Nocturne-KX™.
 
 ## Module map
-- `nocturne-kx.cpp` — CLI + inline `rate_limiting`, `audit_log`, `memory_protection::SecureAllocator`, `ReplayDB`, `FileHSM`, `PKCS11HSM`, `encrypt_packet`/`decrypt_packet`
+- `nocturne-kx.cpp` — CLI + inline `audit_log`, `memory_protection::SecureAllocator`, `ReplayDB`, `FileHSM`, `PKCS11HSM`, `encrypt_packet`/`decrypt_packet`
 - `src/handshake.hpp` — SIGMA 3-msg, Ed25519 ID + X25519 ephemeral, BLAKE2b transcript, `TrustStore`
 - `src/double_ratchet.hpp` — header-only Signal DR "NocturneDR-v2" (`initiator()`/`responder()`, per-direction chains, random XChaCha nonce, skipped keys by (dh,n) MAX_SKIP=1000 / store 1000, transactional decrypt, `NDR2` state, `DRS2` session files)
 - `src/transport.hpp` — Frame protocol (NEGOTIATE/DATA/ACK/NAK/CLOSE) + `MemoryTransport` loopback

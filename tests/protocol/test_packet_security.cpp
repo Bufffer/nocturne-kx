@@ -16,7 +16,6 @@
 #include "protocol/messaging.hpp"
 #include "protocol/packet.hpp"
 #include "protocol/packet_io.hpp"
-#include "security/inline/rate_limiter.hpp"
 #include "security/inline/replay_db.hpp"
 #ifdef NOCTURNE_ENABLE_PQC
 #include "pqc/kem/kem_factory.hpp"
@@ -41,18 +40,7 @@ using namespace nocturne;
 namespace {
 
 void init_once() {
-    static const bool ok = [] {
-        if (sodium_init() < 0) return false;
-        // The production limiter allows 10 requests/second per key; these
-        // tests deliberately hammer a single receiver key.
-        rate_limiting::RateLimitConfig cfg;
-        cfg.max_requests_per_minute = 1u << 30;
-        cfg.max_requests_per_hour   = 1u << 30;
-        cfg.max_requests_per_day    = 1u << 30;
-        cfg.burst_limit             = 1u << 30;
-        rate_limiting::initialize(cfg);
-        return true;
-    }();
+    static const bool ok = sodium_init() >= 0;
     REQUIRE(ok);
 }
 
@@ -761,6 +749,22 @@ TEST_CASE("ReplayDB: a legacy length field that wraps 32-bit arithmetic is rejec
         }
         INFO("json_len " << json_len);
         REQUIRE_THROWS_WITH(ReplayDB(t.path, t.key), Catch::Matchers::ContainsSubstring("truncated"));
+    }
+}
+
+TEST_CASE("encrypt/decrypt: no per-process operation budget", "[packet][regression]") {
+    // NKX-AUD-016: a process-wide limiter inside encrypt/decrypt refused every
+    // operation after the 10th per receiver key for the rest of the process,
+    // and anyone who knew the receiver's public key could use up that budget.
+    init_once();
+    auto rx = gen_x25519();
+    for (int i = 0; i < 200; ++i) {
+        CAPTURE(i);
+        auto wire = encrypt_packet(rx.pk, kPlain, EncryptOptions{});
+        REQUIRE(wire.has_value());
+        auto ok = decrypt_packet(rx.pk, rx.sk, *wire);
+        REQUIRE(ok.has_value());
+        REQUIRE(*ok == kPlain);
     }
 }
 
