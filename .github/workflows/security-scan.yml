@@ -46,6 +46,9 @@ jobs:
     # ------------------------------------------------------------------------
     # cppcheck (C/C++ static analyzer)
     # ------------------------------------------------------------------------
+    # Report only, by design (--error-exitcode=0): --enable=all includes
+    # style and performance checks. The gating cppcheck run is the
+    # security-scan job in cmake.yml.
     - name: Run cppcheck
       run: |
         cppcheck \
@@ -74,6 +77,11 @@ jobs:
           -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
           -DCMAKE_CXX_COMPILER=clang++
 
+    # Report only, not a gate. Warnings alone never fail clang-tidy; what
+    # fails it here is compile errors: the runner's default clang (18) cannot
+    # build this code's std::expected usage (cmake.yml needs clang-19 +
+    # libstdc++-14 for that). A non-zero exit is therefore surfaced as a
+    # warning annotation instead of being discarded by `|| true`.
     - name: Run clang-tidy
       run: |
         clang-tidy \
@@ -81,7 +89,7 @@ jobs:
           --checks='*,-fuchsia-*,-google-*,-llvm-*,-modernize-use-trailing-return-type' \
           src/**/*.cpp \
           nocturne-kx.cpp \
-          || true  # Don't fail build on warnings (for now)
+          || echo "::warning title=clang-tidy (report only)::clang-tidy exited with $?"
 
     # ------------------------------------------------------------------------
     # CodeQL Analysis (GitHub Security)
@@ -92,10 +100,13 @@ jobs:
         languages: cpp
         queries: security-extended
 
+    # Own build directory: `build` is configured with clang++ (18) above and
+    # would keep that compiler, which cannot compile src/core/result.hpp.
+    # The default GCC builds the project (cmake.yml's main job).
     - name: Build for CodeQL
       run: |
-        cmake -B build -DCMAKE_BUILD_TYPE=Release
-        cmake --build build
+        cmake -B build-codeql -DCMAKE_BUILD_TYPE=Release
+        cmake --build build-codeql
 
     - name: Perform CodeQL Analysis
       uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
@@ -144,11 +155,13 @@ jobs:
       run: |
         curl -sSfL https://raw.githubusercontent.com/anchore/grype/8f3ddeddc4a4ed6314248aaf0a7c510f98db8882/install.sh | sh -s -- -b /usr/local/bin v0.122.1
 
+    # --fail-on high is the gate; `|| true` used to cancel it.
     - name: Scan for vulnerabilities
       run: |
-        grype dir:. --fail-on high --output json > grype-report.json || true
+        grype dir:. --fail-on high --output json > grype-report.json
 
     - name: Upload vulnerability report
+      if: always()  # the report matters most when the scan failed
       uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
       with:
         name: vulnerability-report
@@ -222,8 +235,12 @@ jobs:
       with:
         image: ${{ env.IMAGE_NAME }}:${{ env.IMAGE_TAG }}
         dockle-version: '0.4.15'  # the action downloads "latest" otherwise
-        exit-code: '0'  # Don't fail on warnings
-        exit-level: fatal
+        # Fail on FATAL findings only; WARN/INFO are reported. The old
+        # `exit-level: fatal` is not an input of this action (GitHub ignores
+        # unknown inputs with a warning), so `exit-code: '0'` was all that
+        # applied and it hid FATAL findings as well.
+        failure-threshold: FATAL
+        exit-code: '1'
 
   # ===========================================================================
   # Secret Scanning
@@ -266,6 +283,11 @@ jobs:
   license-check:
     name: License Compliance Check
     runs-on: ubuntu-latest
+    # FOSSA needs an API key. Without the secret the FOSSA steps show as
+    # skipped; with it, a failed analysis fails the job. (It used to run
+    # `fossa analyze || true`, which hid both cases.)
+    env:
+      FOSSA_API_KEY: ${{ secrets.FOSSA_API_KEY }}
 
     steps:
     - name: Checkout code
@@ -273,14 +295,14 @@ jobs:
 
     # Installer at a fixed commit (tag v3.24.0), installing that release.
     - name: Install FOSSA CLI
+      if: env.FOSSA_API_KEY != ''
       run: |
         curl -sSfL https://raw.githubusercontent.com/fossas/fossa-cli/04b76a3d2f94c71443f45f1c255d714b51f20ec4/install-latest.sh | bash -s -- -b /usr/local/bin v3.24.0
 
     - name: Run FOSSA analysis
+      if: env.FOSSA_API_KEY != ''
       run: |
-        fossa analyze || true  # May require FOSSA_API_KEY
-      env:
-        FOSSA_API_KEY: ${{ secrets.FOSSA_API_KEY }}
+        fossa analyze
 
   # ===========================================================================
   # Supply Chain Security
@@ -329,11 +351,13 @@ jobs:
       run: |
         echo "# Security Scan Summary" >> $GITHUB_STEP_SUMMARY
         echo "" >> $GITHUB_STEP_SUMMARY
-        echo "## Scans Completed" >> $GITHUB_STEP_SUMMARY
-        echo "- ✅ Static Analysis (cppcheck, clang-tidy, CodeQL)" >> $GITHUB_STEP_SUMMARY
-        echo "- ✅ Dependency Scan (SBOM, Grype)" >> $GITHUB_STEP_SUMMARY
-        echo "- ✅ Container Scan (Trivy, Dockle)" >> $GITHUB_STEP_SUMMARY
-        echo "- ✅ Secret Detection (Gitleaks, TruffleHog)" >> $GITHUB_STEP_SUMMARY
+        # Real job results; this list used to print ✅ for every scan, even
+        # for jobs that had failed.
+        echo "## Scan Results" >> $GITHUB_STEP_SUMMARY
+        echo "- Static Analysis (cppcheck, clang-tidy, CodeQL): ${{ needs.static-analysis.result }}" >> $GITHUB_STEP_SUMMARY
+        echo "- Dependency Scan (SBOM, Grype): ${{ needs.dependency-scan.result }}" >> $GITHUB_STEP_SUMMARY
+        echo "- Container Scan (Trivy, Dockle): ${{ needs.container-scan.result }}" >> $GITHUB_STEP_SUMMARY
+        echo "- Secret Detection (Gitleaks, TruffleHog): ${{ needs.secret-scan.result }}" >> $GITHUB_STEP_SUMMARY
         echo "" >> $GITHUB_STEP_SUMMARY
         echo "## Artifacts" >> $GITHUB_STEP_SUMMARY
         echo "- SBOM (SPDX, CycloneDX)" >> $GITHUB_STEP_SUMMARY

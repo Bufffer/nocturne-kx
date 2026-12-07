@@ -61,7 +61,7 @@ jobs:
         ninja -j2
 
         echo "✅ Build successful"
-        ls -lh nocturne-kx || ls -lh */nocturne-kx || echo "Binary location check"
+        ls -lh nocturne-kx
 
     - name: Verify binary
       run: |
@@ -74,7 +74,7 @@ jobs:
         echo "Found binary at: $BINARY"
         chmod +x "$BINARY"
         file "$BINARY"
-        ldd "$BINARY" || true
+        ldd "$BINARY"
         echo "✅ Binary verified"
 
     - name: Test 1 - Help Command
@@ -84,7 +84,14 @@ jobs:
         echo "========================================="
         echo "TEST 1: Help Command"
         echo "========================================="
-        "$BINARY" --help || true
+        # There is no dedicated --help yet: like any unknown command it prints
+        # the usage text and exits 1. Accept 0 or 1, fail on anything else
+        # (a crash) or on missing usage text.
+        rc=0
+        "$BINARY" --help > help.txt || rc=$?
+        cat help.txt
+        test "$rc" -le 1
+        grep -q '^Subcommands:' help.txt
         echo "✅ Help command works"
 
     - name: Test 2 - Self Test
@@ -94,7 +101,7 @@ jobs:
         echo "========================================="
         echo "TEST 2: Self Test"
         echo "========================================="
-        "$BINARY" self-test || echo "Self-test exit code: $?"
+        "$BINARY" self-test
         echo "✅ Self-test completed"
 
     - name: Test 3 - Key Generation (Receiver)
@@ -388,7 +395,7 @@ jobs:
           --audit-log audit-signed-test/audit-signed.jsonl \
           --audit-sign-key audit-signed-test/sender_ed25519_sk.bin \
           --in audit-signed-message.txt \
-          --out audit-signed-encrypted.bin || echo "Signed audit may not be fully implemented"
+          --out audit-signed-encrypted.bin
 
         if [ -f audit-signed-test/audit-signed.jsonl ]; then
           echo "Signed audit log created"
@@ -410,12 +417,18 @@ jobs:
         # Set passphrase
         export NOCTURNE_HSM_PASSPHRASE="test-passphrase-123"
 
-        # Generate signer key with passphrase
-        "$BINARY" gen-signer hsm-test --hsm-pass "test-passphrase-123" || echo "HSM passphrase feature status unknown"
-
-        ls -lh hsm-test/
-
-        echo "✅ FileHSM test completed"
+        # Not a gate yet, on purpose: gen-signer parses the raw argv, so it
+        # rejects the global --hsm-pass option ("unknown gen-signer arg"), and
+        # no subcommand can write a passphrase-protected (NCHSM2) key. Both are
+        # open audit findings (NKX-AUD-019, NKX-AUD-017). The failure is
+        # reported as a warning annotation instead of being swallowed; make this
+        # a hard check when those findings are fixed.
+        if "$BINARY" gen-signer hsm-test --hsm-pass "test-passphrase-123"; then
+          ls -lh hsm-test/
+          echo "✅ FileHSM test completed"
+        else
+          echo "::warning title=Test 13 (known failure)::gen-signer --hsm-pass failed; see NKX-AUD-019 / NKX-AUD-017"
+        fi
 
     - name: Test 14 - Security Check Command
       run: |
@@ -424,7 +437,7 @@ jobs:
         echo "========================================="
         echo "TEST 14: Security Check"
         echo "========================================="
-        "$BINARY" security-check || echo "Security check completed with code: $?"
+        "$BINARY" security-check
         echo "✅ Security check completed"
 
     - name: Test 15 - Memory Stats
@@ -434,7 +447,7 @@ jobs:
         echo "========================================="
         echo "TEST 15: Memory Statistics"
         echo "========================================="
-        "$BINARY" memory-stats || echo "Memory stats completed with code: $?"
+        "$BINARY" memory-stats
         echo "✅ Memory stats completed"
 
     - name: Test 16 - TLS Transport (tls-send / tls-recv)
@@ -474,8 +487,9 @@ jobs:
         cmp plain.txt roundtrip.txt
         echo "✅ TLS transport carried a hybrid PQC packet end-to-end"
 
+    # Runs only when every step above passed; with `if: always()` it printed
+    # "All tests completed" and a column of ✅ after a failure too.
     - name: Test Summary
-      if: always()
       run: |
         echo "========================================="
         echo "COMPREHENSIVE TEST SUMMARY"
