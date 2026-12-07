@@ -2,7 +2,8 @@
 //   * every header field is authenticated by the AEAD (even unsigned packets),
 //   * replay counters advance only after authentication,
 //   * replay tracking fails closed without an authenticated sender,
-//   * counters are scoped per pinned sender.
+//   * counters are scoped per pinned sender,
+//   * sender counters taken from a replay DB never repeat.
 //
 // These call the production entry points in src/protocol/messaging.cpp.
 
@@ -21,6 +22,7 @@
 #include "pqc/kem/kem_factory.hpp"
 #endif
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstdint>
@@ -28,7 +30,10 @@
 #include <fstream>
 #include <functional>
 #include <iterator>
+#include <latch>
+#include <numeric>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -100,6 +105,63 @@ struct TempReplayDB {
     }
     ReplayDB* get() { return &*db; }
 };
+
+/// True when every element is greater than the one before it.
+bool strictly_increasing(const std::vector<std::uint64_t>& v) {
+    return std::ranges::adjacent_find(v, std::greater_equal<>{}) == v.end();
+}
+
+/// Runs @p rounds rounds of @p senders threads that start together, each
+/// encrypting @p per_sender packets with @p encrypt. Requires that nothing
+/// fails, that every sender's own counters increase and that no counter is
+/// sent twice; returns all counters, sorted. Many short rounds, because a
+/// sender race fires mostly while the threads still run in step.
+template <typename Encrypt>
+std::vector<std::uint64_t> counters_from_concurrent_senders(int rounds, int senders, int per_sender,
+                                                            const Encrypt& encrypt) {
+    std::vector<std::uint64_t> all;
+    for (int round = 0; round < rounds; ++round) {
+        CAPTURE(round);
+        std::vector<std::vector<std::uint64_t>> sent(static_cast<std::size_t>(senders));
+        std::atomic<int> failures{0};  // Counted, not asserted: Catch2 assertions are not thread-safe.
+        std::latch       start{senders};
+        {
+            std::vector<std::jthread> threads;
+            threads.reserve(sent.size());
+            for (auto& mine : sent) {
+                threads.emplace_back([&] {
+                    start.arrive_and_wait();
+                    for (int i = 0; i < per_sender; ++i) {
+                        try {
+                            const auto wire = encrypt();
+                            if (!wire) { ++failures; continue; }
+                            const auto packet = deserialize(*wire);
+                            if (!packet) { ++failures; continue; }
+                            mine.push_back(packet->counter);
+                        } catch (...) {
+                            ++failures;
+                        }
+                    }
+                });
+            }
+        }  // The jthreads join here.
+        REQUIRE(failures.load() == 0);
+        for (const auto& mine : sent) {
+            REQUIRE(strictly_increasing(mine));
+            all.insert(all.end(), mine.begin(), mine.end());
+        }
+    }
+    std::ranges::sort(all);
+    REQUIRE(std::ranges::adjacent_find(all) == all.end());
+    return all;
+}
+
+/// 1, 2, ..., n.
+std::vector<std::uint64_t> one_to(std::size_t n) {
+    std::vector<std::uint64_t> v(n);
+    std::iota(v.begin(), v.end(), std::uint64_t{1});
+    return v;
+}
 
 Packet parse(const Bytes& wire) {
     auto p = deserialize(wire);
@@ -647,6 +709,29 @@ TEST_CASE("packet v4: concurrent decrypts of one packet accept it exactly once",
     }
 }
 
+TEST_CASE("packet v4: concurrent senders never reuse a counter",
+          "[packet][replay][security][regression]") {
+    // With a replay DB the sender read the counter and wrote counter + 1
+    // under two separate locks, so two threads could both read n and both
+    // send n + 1 (or even write back a lower value than another thread had
+    // already sent): the receiver then drops genuine packets as replays.
+    init_once();
+    auto rx = gen_x25519();
+    // The old race showed up in about half of such rounds (8 senders x 8
+    // packets): 12 rounds catch it all but certainly.
+    constexpr int kRounds    = 12;
+    constexpr int kSenders   = 8;
+    constexpr int kPerSender = 8;
+
+    SECTION("sharing a replay DB: every counter from 1 to N exactly once") {
+        TempReplayDB tx_db;
+        const auto all = counters_from_concurrent_senders(kRounds, kSenders, kPerSender, [&] {
+            return encrypt_packet(rx.pk, kPlain, EncryptOptions{.replay_db = tx_db.get()});
+        });
+        REQUIRE(all == one_to(kRounds * kSenders * kPerSender));
+    }
+}
+
 TEST_CASE("ReplayDB: a failed persist rolls the counter back", "[replay]") {
     init_once();
     TempReplayDB t;
@@ -807,6 +892,38 @@ TEST_CASE("ReplayDB: a failed external-counter write fails the operation",
                         Catch::Matchers::ContainsSubstring("counter"));
 }
 
+TEST_CASE("ReplayDB: next_scoped hands out each value once and rolls back on failure",
+          "[replay]") {
+    init_once();
+    TempReplayDB t;
+    ReplayDB& db = *t.get();
+    REQUIRE(db.next_scoped("tx", std::nullopt, std::nullopt) == 1);
+    REQUIRE(db.next_scoped("tx", std::nullopt, std::nullopt) == 2);
+    REQUIRE(db.next_scoped("tx", std::string("snd"), std::nullopt) == 1);  // Independent scope.
+    // The receiver-only scope is the key get()/set() use, so sender DBs
+    // written by the old get-then-set code continue their sequence.
+    REQUIRE(db.get("tx") == 2);
+
+    // Make persist_unlocked() fail: its temp file path is now a directory.
+    const std::filesystem::path tmp = t.path.string() + ".tmp";
+    std::filesystem::create_directory(tmp);
+    REQUIRE_THROWS(db.next_scoped("tx", std::nullopt, std::nullopt));
+    REQUIRE_THROWS(db.next_scoped("new", std::nullopt, std::nullopt));
+    std::filesystem::remove(tmp);
+    REQUIRE(db.get("tx") == 2);
+    REQUIRE(db.get("new") == 0);
+    REQUIRE(db.next_scoped("tx", std::nullopt, std::nullopt) == 3);
+
+    // An exhausted scope is refused instead of wrapping to 0.
+    db.set("max", UINT64_MAX);
+    REQUIRE_THROWS_AS(db.next_scoped("max", std::nullopt, std::nullopt), std::overflow_error);
+    REQUIRE(db.get("max") == UINT64_MAX);
+
+    t.db.reset();
+    t.db.emplace(t.path, t.key);
+    REQUIRE(t.get()->next_scoped("tx", std::nullopt, std::nullopt) == 4);
+}
+
 TEST_CASE("encrypt refuses what decrypt would reject: payload and AAD caps",
           "[packet][regression]") {
     // A plaintext just over 1 MiB used to encrypt "successfully" into a
@@ -909,6 +1026,27 @@ TEST_CASE("packet v4: KEM path replay requires sender authentication and commits
     auto replay = decrypt_packet_kem(kp.public_key, kp.secret_key, *wire, dec);
     REQUIRE_FALSE(replay.has_value());
     REQUIRE(replay.error().code == ErrorCode::ReplayDetected);
+}
+
+TEST_CASE("packet v4: KEM path sender counters never repeat and strictly increase",
+          "[packet][replay][pqc][regression]") {
+    // Same sender-counter fix as the X25519 path: an atomic take-next with
+    // a replay DB.
+    init_once();
+    auto kem = pqc::KEMFactory{}.create(pqc::KEMType::HYBRID_X25519_MLKEM1024);
+    auto kp  = kem->generate_keypair();
+    constexpr int kRounds    = 12;
+    constexpr int kSenders   = 8;
+    constexpr int kPerSender = 4;
+
+    SECTION("sharing a replay DB: every counter from 1 to N exactly once") {
+        TempReplayDB tx_db;
+        const auto all = counters_from_concurrent_senders(kRounds, kSenders, kPerSender, [&] {
+            return encrypt_packet_kem(pqc::KEMType::HYBRID_X25519_MLKEM1024, kp.public_key, kPlain,
+                                      EncryptOptions{.replay_db = tx_db.get()});
+        });
+        REQUIRE(all == one_to(kRounds * kSenders * kPerSender));
+    }
 }
 
 namespace {

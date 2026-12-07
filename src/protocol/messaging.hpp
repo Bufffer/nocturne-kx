@@ -75,9 +75,13 @@ struct EncryptOptions {
     /// @c SignerBindingMismatch.
     HSMInterface* signer{nullptr};
 
-    /// Optional on-disk counter tracker. When set, the sender consumes
-    /// a monotonic counter per (receiver, session) tuple and writes it
-    /// into the packet.
+    /// Source of the packet counter, which receivers with a replay DB
+    /// require to strictly increase per (signer, session).
+    ///
+    /// When set, the sender takes the next value of one sequence per
+    /// receiver key (1, 2, 3, ...; shared by all sessions and signers).
+    /// The read, the increment and the write happen under the DB's lock,
+    /// so threads sharing the DB never send the same counter.
     ReplayDB* replay_db{nullptr};
 
     /// Discriminator bound into signature transcripts and replay-counter

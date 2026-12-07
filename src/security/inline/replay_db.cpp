@@ -9,6 +9,7 @@
 #include "../../protocol/packet.hpp"  // write_u64_le / write_u32_le / read_u64_le / read_u32_le
 
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 #include <system_error>
 
@@ -343,6 +344,31 @@ bool ReplayDB::advance_scoped(const std::string&                rx_hex,
         throw;
     }
     return true;
+}
+
+std::uint64_t ReplayDB::next_scoped(const std::string&                rx_hex,
+                                    const std::optional<std::string>& sender_pk_hex,
+                                    const std::optional<std::string>& session_id)
+{
+    std::lock_guard<std::mutex> lk{mu_};
+    const auto [it, inserted] = m_.try_emplace(make_scope_key(rx_hex, sender_pk_hex, session_id), 0);
+    const std::uint64_t previous = it->second;
+    if (previous == std::numeric_limits<std::uint64_t>::max()) {
+        // Wrapping to 0 would emit a counter every receiver rejects.
+        throw std::overflow_error{"replay db counter exhausted for this scope"};
+    }
+    it->second = previous + 1;
+    try {
+        persist_unlocked();  // Reads m_ only, so `it` stays valid.
+    } catch (...) {
+        if (inserted) {
+            m_.erase(it);
+        } else {
+            it->second = previous;
+        }
+        throw;
+    }
+    return previous + 1;
 }
 
 }  // namespace nocturne

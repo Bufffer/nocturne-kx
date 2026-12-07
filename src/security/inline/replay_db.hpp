@@ -128,6 +128,18 @@ class ReplayDB {
                                       const std::optional<std::string>& session_id,
                                       std::uint64_t                      v);
 
+    /// @brief Atomically take the next counter of a scope (sender side).
+    ///
+    /// Returns the stored value + 1 (1 for a new scope) and persists it
+    /// before returning. The read, the increment and the write happen under
+    /// one lock, so two threads sharing the store never get the same
+    /// value. If persisting fails the in-memory value is rolled back and
+    /// the exception propagates. Throws std::overflow_error instead of
+    /// wrapping once the scope holds UINT64_MAX.
+    [[nodiscard]] std::uint64_t next_scoped(const std::string&                rx_hex,
+                                            const std::optional<std::string>& sender_pk_hex,
+                                            const std::optional<std::string>& session_id);
+
     /// @brief Force a flush to disk. Normally automatic on every set*.
     void persist();
 

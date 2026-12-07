@@ -298,10 +298,12 @@ Result<Bytes> encrypt_packet(
     p.eph_pk = eph.pk;
 
     if (opts.replay_db != nullptr) {
-        const std::string rid = "tx:" + hexify(receiver_x25519_pk);
-        const std::uint64_t prev = opts.replay_db->get(rid);
-        p.counter = prev + 1;
-        opts.replay_db->set(rid, p.counter);
+        // next_scoped reads, increments and persists under one lock: a get()
+        // then set() pair let two threads sharing the DB send the same counter.
+        // The receiver-only scope is the key the old get()/set() used, so
+        // existing sender DBs continue their sequence.
+        p.counter = opts.replay_db->next_scoped("tx:" + hexify(receiver_x25519_pk),
+                                                std::nullopt, std::nullopt);
     } else {
         std::uint64_t c{0};
         randombytes_buf(&c, sizeof(c));
@@ -492,10 +494,9 @@ Result<Bytes> encrypt_packet_kem(
     p.pqc_kem_ct = std::move(kem_ct.ciphertext);
 
     if (opts.replay_db != nullptr) {
-        const std::string rid = "tx-kem:" + hexify(pk_prefix);
-        const std::uint64_t prev = opts.replay_db->get(rid);
-        p.counter = prev + 1;
-        opts.replay_db->set(rid, p.counter);
+        // Atomic take-next, as in encrypt_packet.
+        p.counter = opts.replay_db->next_scoped("tx-kem:" + hexify(pk_prefix),
+                                                std::nullopt, std::nullopt);
     } else {
         std::uint64_t c{0};
         randombytes_buf(&c, sizeof(c));
