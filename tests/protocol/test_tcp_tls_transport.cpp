@@ -26,12 +26,22 @@
 #include <future>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include <openssl/evp.h>
 #include <openssl/pem.h>
 #include <openssl/x509.h>
+
+#ifndef _WIN32
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
 
 using nocturne::transport::Bytes;
 using nocturne::transport::DataPayload;
@@ -118,6 +128,152 @@ struct EphemeralCert {
         std::error_code ec;
         std::filesystem::remove_all(dir, ec);
     }
+};
+
+// Plain TCP endpoints for the tests that need a peer which misbehaves or
+// watches what the transport does to its connection. They use the OS API
+// directly, not the transport's own socket helpers.
+#ifdef _WIN32
+using raw_handle = SOCKET;
+constexpr raw_handle kRawInvalid = INVALID_SOCKET;
+void raw_close(raw_handle h) { ::closesocket(h); }
+#else
+using raw_handle = int;
+constexpr raw_handle kRawInvalid = -1;
+void raw_close(raw_handle h) { ::close(h); }
+#endif
+#ifdef MSG_NOSIGNAL
+constexpr int kRawSendFlags = MSG_NOSIGNAL;
+#else
+constexpr int kRawSendFlags = 0;
+#endif
+
+// True once @p h is readable (data, EOF or a pending error); false on timeout.
+bool raw_wait_readable(raw_handle h, std::chrono::milliseconds timeout) {
+#ifdef _WIN32
+    fd_set rd;
+    FD_ZERO(&rd);
+    FD_SET(h, &rd);
+    timeval tv{};
+    tv.tv_sec = static_cast<long>(timeout.count() / 1000);
+    tv.tv_usec = static_cast<long>((timeout.count() % 1000) * 1000);
+    return ::select(0, &rd, nullptr, nullptr, &tv) > 0;
+#else
+    pollfd p{};
+    p.fd = h;
+    p.events = POLLIN;
+    return ::poll(&p, 1, static_cast<int>(timeout.count())) > 0;
+#endif
+}
+
+class RawSocket {
+public:
+    RawSocket() = default;
+    explicit RawSocket(raw_handle h) : h_(h) {}
+    RawSocket(RawSocket&& other) noexcept : h_(std::exchange(other.h_, kRawInvalid)) {}
+    RawSocket& operator=(RawSocket&& other) noexcept {
+        if (this != &other) {
+            close();
+            h_ = std::exchange(other.h_, kRawInvalid);
+        }
+        return *this;
+    }
+    RawSocket(const RawSocket&) = delete;
+    RawSocket& operator=(const RawSocket&) = delete;
+    ~RawSocket() { close(); }
+
+    void close() {
+        if (h_ != kRawInvalid) raw_close(std::exchange(h_, kRawInvalid));
+    }
+    bool valid() const { return h_ != kRawInvalid; }
+    raw_handle get() const { return h_; }
+
+    // Blocking TCP connect to the loopback address of @p family.
+    static RawSocket connect_loopback(uint16_t port, int family = AF_INET) {
+        nocturne::transport::tls::detail::ensure_winsock_initialized();
+        RawSocket s(::socket(family, SOCK_STREAM, IPPROTO_TCP));
+        REQUIRE(s.valid());
+        sockaddr_storage ss{};
+        socklen_t len = 0;
+        if (family == AF_INET6) {
+            auto* a = reinterpret_cast<sockaddr_in6*>(&ss);
+            a->sin6_family = AF_INET6;
+            a->sin6_port = htons(port);
+            a->sin6_addr.s6_addr[15] = 1;  // ::1
+            len = sizeof(sockaddr_in6);
+        } else {
+            auto* a = reinterpret_cast<sockaddr_in*>(&ss);
+            a->sin_family = AF_INET;
+            a->sin_port = htons(port);
+            a->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            len = sizeof(sockaddr_in);
+        }
+        REQUIRE(::connect(s.get(), reinterpret_cast<const sockaddr*>(&ss), len) == 0);
+        return s;
+    }
+
+    void send_all(std::string_view data) {
+        while (!data.empty()) {
+            const auto n = ::send(h_, data.data(), static_cast<int>(data.size()),
+                                  kRawSendFlags);
+            REQUIRE(n > 0);
+            data.remove_prefix(static_cast<std::size_t>(n));
+        }
+    }
+
+    // Reads whatever one recv() returns within @p timeout (0 on timeout or EOF).
+    std::size_t recv_some(std::chrono::milliseconds timeout) {
+        if (!raw_wait_readable(h_, timeout)) return 0;
+        char buf[16384];
+        const auto n = ::recv(h_, buf, static_cast<int>(sizeof(buf)), 0);
+        return n > 0 ? static_cast<std::size_t>(n) : 0;
+    }
+
+    // Discards incoming data until the peer closes the connection (EOF or
+    // reset). False if it is still open after @p timeout.
+    bool wait_peer_closed(std::chrono::milliseconds timeout) {
+        const auto deadline = std::chrono::steady_clock::now() + timeout;
+        for (;;) {
+            const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+                deadline - std::chrono::steady_clock::now());
+            if (left.count() <= 0 || !raw_wait_readable(h_, left)) return false;
+            char buf[4096];
+            if (::recv(h_, buf, static_cast<int>(sizeof(buf)), 0) <= 0) return true;
+        }
+    }
+
+private:
+    raw_handle h_ = kRawInvalid;
+};
+
+// A plain TCP listener on 127.0.0.1 with an ephemeral port.
+class RawListener {
+public:
+    explicit RawListener(int backlog = 8) {
+        nocturne::transport::tls::detail::ensure_winsock_initialized();
+        sock_ = RawSocket(::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
+        REQUIRE(sock_.valid());
+        sockaddr_in a{};
+        a.sin_family = AF_INET;
+        a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        a.sin_port = 0;
+        REQUIRE(::bind(sock_.get(), reinterpret_cast<const sockaddr*>(&a), sizeof(a)) == 0);
+        REQUIRE(::listen(sock_.get(), backlog) == 0);
+        socklen_t len = sizeof(a);
+        REQUIRE(::getsockname(sock_.get(), reinterpret_cast<sockaddr*>(&a), &len) == 0);
+        port_ = ntohs(a.sin_port);
+    }
+
+    uint16_t port() const { return port_; }
+
+    RawSocket accept_within(std::chrono::milliseconds timeout) {
+        if (!raw_wait_readable(sock_.get(), timeout)) return RawSocket{};
+        return RawSocket(::accept(sock_.get(), nullptr, nullptr));
+    }
+
+private:
+    RawSocket sock_;
+    uint16_t port_ = 0;
 };
 
 } // namespace
@@ -273,4 +429,32 @@ TEST_CASE("TcpTlsTransport receive_blocking returns nullopt on clean close",
     auto status = server_future.wait_for(std::chrono::seconds(10));
     REQUIRE(status == std::future_status::ready);
     server_future.get(); // surfaces any exception or REQUIRE failure
+}
+
+TEST_CASE("TcpTlsTransport closes its socket when the client handshake fails",
+          "[transport][tls]") {
+    // Declared first, destroyed last: closing the listener and the accepted
+    // socket below unblocks the client even if a check fails early.
+    std::future<void> client_future;
+    RawListener server;  // answers the ClientHello with bytes that are not TLS
+    const uint16_t port = server.port();
+
+    client_future = std::async(std::launch::async, [port] {
+        Session client_sess(2, FeatureSet{});
+        TlsConfig client_cfg;
+        TcpTlsTransport client(client_sess, "127.0.0.1", port, client_cfg);
+    });
+
+    RawSocket conn = server.accept_within(std::chrono::seconds(10));
+    REQUIRE(conn.valid());
+    REQUIRE(conn.recv_some(std::chrono::seconds(10)) > 0);  // the ClientHello
+    conn.send_all("HTTP/1.1 400 Bad Request\r\n\r\n");
+
+    REQUIRE(client_future.wait_for(std::chrono::seconds(10)) ==
+            std::future_status::ready);
+    REQUIRE_THROWS_AS(client_future.get(), std::runtime_error);
+
+    // The failed constructor must have closed its socket, so this end sees
+    // EOF or a reset. A leaked descriptor keeps the connection open.
+    CHECK(conn.wait_peer_closed(std::chrono::seconds(3)));
 }

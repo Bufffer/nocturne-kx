@@ -28,7 +28,7 @@
 #include "transport.hpp"
 
 #include <array>
-#include <atomic>
+#include <climits>
 #include <cstdint>
 #include <cstring>
 #include <memory>
@@ -36,6 +36,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 #ifdef _WIN32
   #ifndef WIN32_LEAN_AND_MEAN
@@ -43,11 +44,9 @@
   #endif
   #include <winsock2.h>
   #include <ws2tcpip.h>
-  #pragma comment(lib, "Ws2_32.lib")
-  using nocturne_tls_socket_t = SOCKET;
-  #define NOCTURNE_TLS_INVALID_SOCKET INVALID_SOCKET
-  #define NOCTURNE_TLS_SOCKET_ERROR   SOCKET_ERROR
-  #define nocturne_tls_close          ::closesocket
+  #ifdef _MSC_VER
+    #pragma comment(lib, "Ws2_32.lib")
+  #endif
 #else
   #include <arpa/inet.h>
   #include <netdb.h>
@@ -56,10 +55,6 @@
   #include <sys/socket.h>
   #include <sys/types.h>
   #include <unistd.h>
-  using nocturne_tls_socket_t = int;
-  #define NOCTURNE_TLS_INVALID_SOCKET (-1)
-  #define NOCTURNE_TLS_SOCKET_ERROR   (-1)
-  #define nocturne_tls_close          ::close
 #endif
 
 #include <openssl/bio.h>
@@ -95,6 +90,73 @@ struct TlsConfig {
 };
 
 namespace detail {
+
+#ifdef _WIN32
+using native_socket = SOCKET;
+inline constexpr native_socket kInvalidSocket = INVALID_SOCKET;
+#else
+using native_socket = int;
+inline constexpr native_socket kInvalidSocket = -1;
+#endif
+
+/**
+ * @brief Owns one OS socket and closes it exactly once (move-only).
+ *
+ * Every socket this header opens is held by a Socket from the moment it
+ * exists, so no exception path can leak it (NKX-AUD-013).
+ */
+class Socket {
+public:
+    Socket() noexcept = default;
+    explicit Socket(native_socket s) noexcept : s_(s) {}
+    Socket(Socket&& other) noexcept : s_(std::exchange(other.s_, kInvalidSocket)) {}
+    Socket& operator=(Socket&& other) noexcept {
+        if (this != &other) reset(std::exchange(other.s_, kInvalidSocket));
+        return *this;
+    }
+    Socket(const Socket&) = delete;
+    Socket& operator=(const Socket&) = delete;
+    ~Socket() { reset(); }
+
+    [[nodiscard]] native_socket get() const noexcept { return s_; }
+    [[nodiscard]] bool valid() const noexcept { return s_ != kInvalidSocket; }
+
+    /// Closes the owned socket (if any) and takes ownership of @p s.
+    void reset(native_socket s = kInvalidSocket) noexcept {
+        if (s_ != kInvalidSocket) {
+#ifdef _WIN32
+            ::closesocket(s_);
+#else
+            ::close(s_);
+#endif
+        }
+        s_ = s;
+    }
+
+private:
+    native_socket s_ = kInvalidSocket;
+};
+
+/**
+ * @brief The socket as the int descriptor OpenSSL's socket BIO stores.
+ *
+ * Windows SOCKETs are 64-bit handles whose significant bits fit in 32, so
+ * the conversion never loses bits in practice; it is checked rather than
+ * truncated silently (NKX-AUD-013).
+ */
+inline int openssl_fd(const Socket& s) {
+#ifdef _WIN32
+    if (s.get() > static_cast<native_socket>(INT_MAX)) {
+        throw std::runtime_error("TLS: socket handle does not fit OpenSSL's int descriptor");
+    }
+#endif
+    return static_cast<int>(s.get());
+}
+
+struct AddrInfoDeleter {
+    void operator()(addrinfo* p) const noexcept { if (p) ::freeaddrinfo(p); }
+};
+using AddrInfoPtr = std::unique_ptr<addrinfo, AddrInfoDeleter>;
 
 inline void ensure_winsock_initialized() {
 #ifdef _WIN32
@@ -139,7 +201,7 @@ inline std::string openssl_last_error(const std::string& context) {
     return context + ": " + buf;
 }
 
-inline nocturne_tls_socket_t tcp_connect(const std::string& host, uint16_t port) {
+inline Socket tcp_connect(const std::string& host, uint16_t port) {
     ensure_winsock_initialized();
 
     struct addrinfo hints{};
@@ -148,41 +210,33 @@ inline nocturne_tls_socket_t tcp_connect(const std::string& host, uint16_t port)
     hints.ai_protocol = IPPROTO_TCP;
 
     std::string port_str = std::to_string(port);
-    struct addrinfo* result = nullptr;
-    int rc = ::getaddrinfo(host.c_str(), port_str.c_str(), &hints, &result);
+    struct addrinfo* raw_result = nullptr;
+    int rc = ::getaddrinfo(host.c_str(), port_str.c_str(), &hints, &raw_result);
+    const AddrInfoPtr result(raw_result);
     if (rc != 0 || result == nullptr) {
         throw std::runtime_error("TLS resolve " + host + ":" + port_str +
                                  " failed: " +
                                  std::string(gai_strerror(rc)));
     }
 
-    nocturne_tls_socket_t sock = NOCTURNE_TLS_INVALID_SOCKET;
-    for (struct addrinfo* it = result; it != nullptr; it = it->ai_next) {
-        sock = ::socket(it->ai_family, it->ai_socktype, it->ai_protocol);
-        if (sock == NOCTURNE_TLS_INVALID_SOCKET) continue;
-        if (::connect(sock, it->ai_addr,
+    for (const struct addrinfo* it = result.get(); it != nullptr; it = it->ai_next) {
+        Socket sock(::socket(it->ai_family, it->ai_socktype, it->ai_protocol));
+        if (!sock.valid()) continue;
+        if (::connect(sock.get(), it->ai_addr,
 #ifdef _WIN32
                       static_cast<int>(it->ai_addrlen)
 #else
                       it->ai_addrlen
 #endif
                       ) == 0) {
-            break;
+            return sock;
         }
-        nocturne_tls_close(sock);
-        sock = NOCTURNE_TLS_INVALID_SOCKET;
     }
-    ::freeaddrinfo(result);
-
-    if (sock == NOCTURNE_TLS_INVALID_SOCKET) {
-        throw std::runtime_error("TLS TCP connect to " + host + ":" + port_str +
-                                 " failed");
-    }
-    return sock;
+    throw std::runtime_error("TLS TCP connect to " + host + ":" + port_str +
+                             " failed");
 }
 
-inline nocturne_tls_socket_t tcp_listen(const std::string& bind_host,
-                                       uint16_t port, uint16_t* out_port) {
+inline Socket tcp_listen(const std::string& bind_host, uint16_t port) {
     ensure_winsock_initialized();
 
     struct addrinfo hints{};
@@ -192,57 +246,56 @@ inline nocturne_tls_socket_t tcp_listen(const std::string& bind_host,
     hints.ai_flags = AI_PASSIVE;
 
     std::string port_str = std::to_string(port);
-    struct addrinfo* result = nullptr;
+    struct addrinfo* raw_result = nullptr;
     int rc = ::getaddrinfo(bind_host.empty() ? nullptr : bind_host.c_str(),
-                           port_str.c_str(), &hints, &result);
+                           port_str.c_str(), &hints, &raw_result);
+    const AddrInfoPtr result(raw_result);
     if (rc != 0 || result == nullptr) {
         throw std::runtime_error("TLS bind resolve failed: " +
                                  std::string(gai_strerror(rc)));
     }
 
-    nocturne_tls_socket_t sock = ::socket(result->ai_family,
-                                          result->ai_socktype,
-                                          result->ai_protocol);
-    if (sock == NOCTURNE_TLS_INVALID_SOCKET) {
-        ::freeaddrinfo(result);
+    Socket sock(::socket(result->ai_family, result->ai_socktype,
+                         result->ai_protocol));
+    if (!sock.valid()) {
         throw std::runtime_error("TLS listen socket() failed");
     }
 
     int yes = 1;
-    ::setsockopt(sock, SOL_SOCKET, SO_REUSEADDR,
+    ::setsockopt(sock.get(), SOL_SOCKET, SO_REUSEADDR,
                  reinterpret_cast<const char*>(&yes), sizeof(yes));
 
-    if (::bind(sock, result->ai_addr,
+    if (::bind(sock.get(), result->ai_addr,
 #ifdef _WIN32
                static_cast<int>(result->ai_addrlen)
 #else
                result->ai_addrlen
 #endif
                ) != 0) {
-        ::freeaddrinfo(result);
-        nocturne_tls_close(sock);
         throw std::runtime_error("TLS bind() failed");
     }
-    ::freeaddrinfo(result);
 
-    if (::listen(sock, 8) != 0) {
-        nocturne_tls_close(sock);
+    if (::listen(sock.get(), 8) != 0) {
         throw std::runtime_error("TLS listen() failed");
     }
-
-    if (out_port) {
-        struct sockaddr_storage ss{};
-        socklen_t len = sizeof(ss);
-        if (::getsockname(sock, reinterpret_cast<struct sockaddr*>(&ss),
-                          &len) == 0) {
-            if (ss.ss_family == AF_INET) {
-                *out_port = ntohs(reinterpret_cast<sockaddr_in*>(&ss)->sin_port);
-            } else if (ss.ss_family == AF_INET6) {
-                *out_port = ntohs(reinterpret_cast<sockaddr_in6*>(&ss)->sin6_port);
-            }
-        }
-    }
     return sock;
+}
+
+/// Port the listening socket is bound to (resolves an ephemeral port 0).
+inline uint16_t bound_port(const Socket& sock) {
+    struct sockaddr_storage ss{};
+    socklen_t len = sizeof(ss);
+    if (::getsockname(sock.get(), reinterpret_cast<struct sockaddr*>(&ss),
+                      &len) != 0) {
+        throw std::runtime_error("TLS getsockname() failed");
+    }
+    if (ss.ss_family == AF_INET) {
+        return ntohs(reinterpret_cast<const sockaddr_in*>(&ss)->sin_port);
+    }
+    if (ss.ss_family == AF_INET6) {
+        return ntohs(reinterpret_cast<const sockaddr_in6*>(&ss)->sin6_port);
+    }
+    throw std::runtime_error("TLS listen socket has an unexpected address family");
 }
 
 inline void apply_tls13_only(SSL_CTX* ctx) {
@@ -260,6 +313,17 @@ struct CtxDeleter { void operator()(SSL_CTX* p) const { if (p) SSL_CTX_free(p); 
 struct SslDeleter { void operator()(SSL* p) const { if (p) SSL_free(p); } };
 using CtxPtr = std::unique_ptr<SSL_CTX, CtxDeleter>;
 using SslPtr = std::unique_ptr<SSL, SslDeleter>;
+
+/// New SSL for @p sock. The socket BIO does not own the descriptor: @p sock
+/// does, and must outlive the returned SSL.
+inline SslPtr new_ssl(SSL_CTX* ctx, const Socket& sock) {
+    SslPtr ssl(SSL_new(ctx));
+    if (!ssl) throw std::runtime_error(openssl_last_error("SSL_new"));
+    if (SSL_set_fd(ssl.get(), openssl_fd(sock)) != 1) {
+        throw std::runtime_error(openssl_last_error("SSL_set_fd"));
+    }
+    return ssl;
+}
 
 inline CtxPtr make_server_ctx(const TlsConfig& cfg) {
     ensure_openssl_initialized();
@@ -357,14 +421,10 @@ class TlsAcceptor {
 public:
     TlsAcceptor(const std::string& bind_host, uint16_t port,
                 const TlsConfig& cfg)
-        : ctx_(detail::make_server_ctx(cfg)) {
-        // Assign in the body: local_port_ is declared after listen_sock_,
-        // so writing it through tcp_listen's out-param during the member
-        // initializer list would be clobbered by its `= 0` default.
-        listen_sock_ = detail::tcp_listen(bind_host, port, &local_port_);
-    }
+        : ctx_(detail::make_server_ctx(cfg)),
+          listen_sock_(detail::tcp_listen(bind_host, port)),
+          local_port_(detail::bound_port(listen_sock_)) {}
 
-    ~TlsAcceptor() { close(); }
     TlsAcceptor(const TlsAcceptor&) = delete;
     TlsAcceptor& operator=(const TlsAcceptor&) = delete;
 
@@ -376,39 +436,30 @@ public:
      */
     TcpTlsTransport accept(Session& sess);
 
-    void close() {
-        if (listen_sock_ != NOCTURNE_TLS_INVALID_SOCKET) {
-            nocturne_tls_close(listen_sock_);
-            listen_sock_ = NOCTURNE_TLS_INVALID_SOCKET;
-        }
-    }
+    void close() noexcept { listen_sock_.reset(); }
 
 private:
     detail::CtxPtr ctx_;
-    nocturne_tls_socket_t listen_sock_ = NOCTURNE_TLS_INVALID_SOCKET;
+    detail::Socket listen_sock_;
     uint16_t local_port_ = 0;
-
-    friend class TcpTlsTransport;
 };
 
 class TcpTlsTransport {
 public:
     /**
      * @brief Client-side: connect to host:port, perform TLS 1.3 handshake.
+     *
+     * Every resource is a member that owns itself, so if the handshake (or
+     * anything else in the body) throws, the socket is closed as well
+     * (NKX-AUD-013: the raw descriptor used to leak).
      */
     TcpTlsTransport(Session& sess,
                     const std::string& host, uint16_t port,
                     const TlsConfig& cfg)
         : sess_(&sess),
           ctx_(detail::make_client_ctx(cfg)),
-          sock_(detail::tcp_connect(host, port)) {
-        ssl_.reset(SSL_new(ctx_.get()));
-        if (!ssl_) throw std::runtime_error(detail::openssl_last_error("SSL_new"));
-
-        if (SSL_set_fd(ssl_.get(), static_cast<int>(sock_)) != 1) {
-            throw std::runtime_error(detail::openssl_last_error("SSL_set_fd"));
-        }
-
+          sock_(detail::tcp_connect(host, port)),
+          ssl_(detail::new_ssl(ctx_.get(), sock_)) {
         if (!cfg.sni_hostname.empty()) {
             // SNI
             SSL_set_tlsext_host_name(ssl_.get(), cfg.sni_hostname.c_str());
@@ -421,37 +472,25 @@ public:
         if (SSL_connect(ssl_.get()) != 1) {
             throw std::runtime_error(detail::openssl_last_error("TLS connect"));
         }
-        open_ = true;
     }
 
     ~TcpTlsTransport() { close(); }
 
     TcpTlsTransport(const TcpTlsTransport&) = delete;
     TcpTlsTransport& operator=(const TcpTlsTransport&) = delete;
-    TcpTlsTransport(TcpTlsTransport&& other) noexcept
-        : sess_(other.sess_),
-          ctx_(std::move(other.ctx_)),
-          ssl_(std::move(other.ssl_)),
-          sock_(other.sock_),
-          open_(other.open_) {
-        other.sock_ = NOCTURNE_TLS_INVALID_SOCKET;
-        other.open_ = false;
-    }
+    TcpTlsTransport(TcpTlsTransport&& other) noexcept = default;
     TcpTlsTransport& operator=(TcpTlsTransport&& other) noexcept {
         if (this != &other) {
-            close();
+            close();  // Shut our own connection down cleanly first.
             sess_ = other.sess_;
             ctx_ = std::move(other.ctx_);
+            sock_ = std::move(other.sock_);
             ssl_ = std::move(other.ssl_);
-            sock_ = other.sock_;
-            open_ = other.open_;
-            other.sock_ = NOCTURNE_TLS_INVALID_SOCKET;
-            other.open_ = false;
         }
         return *this;
     }
 
-    bool is_open() const { return open_; }
+    bool is_open() const noexcept { return ssl_ != nullptr; }
 
     /**
      * @brief Serialize @p f, prefix with 4-byte BE length, push over TLS.
@@ -459,7 +498,7 @@ public:
      *        with MemoryTransport::send).
      */
     void send(const Frame& f) {
-        if (!open_) throw std::runtime_error("TLS send on closed transport");
+        if (!is_open()) throw std::runtime_error("TLS send on closed transport");
         auto raw = serialize_frame(f);
         if (raw.size() > 0xFFFFFFFFu) {
             throw std::runtime_error("TLS frame too large for u32 length");
@@ -482,7 +521,7 @@ public:
      *        std::nullopt on clean peer close.
      */
     std::optional<Frame> receive_blocking() {
-        if (!open_) return std::nullopt;
+        if (!is_open()) return std::nullopt;
 
         std::array<uint8_t, 4> hdr{};
         if (!read_all(hdr.data(), hdr.size())) return std::nullopt;
@@ -504,33 +543,25 @@ public:
         return parse_frame(raw);
     }
 
-    void close() {
-        if (open_ && ssl_) {
+    void close() noexcept {
+        if (ssl_) {
             // Best effort: ignore errors during shutdown.
             SSL_shutdown(ssl_.get());
+            ERR_clear_error();
         }
         ssl_.reset();
+        sock_.reset();
         ctx_.reset();
-        if (sock_ != NOCTURNE_TLS_INVALID_SOCKET) {
-            nocturne_tls_close(sock_);
-            sock_ = NOCTURNE_TLS_INVALID_SOCKET;
-        }
-        open_ = false;
     }
 
 private:
-    // Server-side ctor used by TlsAcceptor::accept.
-    TcpTlsTransport(Session& sess,
-                    SSL_CTX* shared_ctx, // not owned; aliased
-                    detail::SslPtr ssl,
-                    nocturne_tls_socket_t sock)
+    // Server-side ctor used by TlsAcceptor::accept. The SSL keeps its own
+    // reference to the acceptor's SSL_CTX, so ctx_ stays empty here.
+    TcpTlsTransport(Session& sess, detail::Socket sock,
+                    detail::SslPtr ssl) noexcept
         : sess_(&sess),
-          ctx_(),                   // server ctx is owned by the acceptor
-          ssl_(std::move(ssl)),
-          sock_(sock),
-          open_(true) {
-        (void)shared_ctx;
-    }
+          sock_(std::move(sock)),
+          ssl_(std::move(ssl)) {}
 
     friend class TlsAcceptor;
 
@@ -567,36 +598,28 @@ private:
         return true;
     }
 
+    // Declaration order is destruction order in reverse: the SSL goes first,
+    // then the socket it reads from, then the client's context.
     Session* sess_ = nullptr;
     detail::CtxPtr ctx_;       // client owns its ctx; server side is null
-    detail::SslPtr ssl_;
-    nocturne_tls_socket_t sock_ = NOCTURNE_TLS_INVALID_SOCKET;
-    bool open_ = false;
+    detail::Socket sock_;
+    detail::SslPtr ssl_;       // non-null exactly while the transport is open
 };
 
 inline TcpTlsTransport TlsAcceptor::accept(Session& sess) {
     struct sockaddr_storage peer{};
     socklen_t plen = sizeof(peer);
-    nocturne_tls_socket_t client = ::accept(
-        listen_sock_, reinterpret_cast<struct sockaddr*>(&peer), &plen);
-    if (client == NOCTURNE_TLS_INVALID_SOCKET) {
+    detail::Socket client(::accept(
+        listen_sock_.get(), reinterpret_cast<struct sockaddr*>(&peer), &plen));
+    if (!client.valid()) {
         throw std::runtime_error("TLS accept() failed");
     }
 
-    detail::SslPtr ssl(SSL_new(ctx_.get()));
-    if (!ssl) {
-        nocturne_tls_close(client);
-        throw std::runtime_error(detail::openssl_last_error("SSL_new server"));
-    }
-    if (SSL_set_fd(ssl.get(), static_cast<int>(client)) != 1) {
-        nocturne_tls_close(client);
-        throw std::runtime_error(detail::openssl_last_error("SSL_set_fd server"));
-    }
+    detail::SslPtr ssl = detail::new_ssl(ctx_.get(), client);
     if (SSL_accept(ssl.get()) != 1) {
-        nocturne_tls_close(client);
         throw std::runtime_error(detail::openssl_last_error("TLS handshake"));
     }
-    return TcpTlsTransport(sess, ctx_.get(), std::move(ssl), client);
+    return TcpTlsTransport(sess, std::move(client), std::move(ssl));
 }
 
 } // namespace tls
