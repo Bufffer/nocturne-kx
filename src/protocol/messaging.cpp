@@ -55,7 +55,7 @@ namespace {
 
 /// RAII wiper for a fixed-size secret buffer. Construct it right after a
 /// secret lands in a local; every exit path (success or an early
-/// `return err(...)`) then zeroizes and cache-flushes the buffer. This
+/// `return err(...)`) then zeroizes the buffer. This
 /// replaces the scattered manual wipes that the early error returns used
 /// to skip, so no key material survives a failure path.
 class SecretGuard {
@@ -64,7 +64,6 @@ class SecretGuard {
         : ptr_{ptr}, len_{len} {}
     ~SecretGuard() {
         side_channel::secure_zero_memory(ptr_, len_);
-        side_channel::flush_cache_line(ptr_);
     }
     SecretGuard(const SecretGuard&)            = delete;
     SecretGuard& operator=(const SecretGuard&) = delete;
@@ -351,7 +350,6 @@ Result<Bytes> encrypt_packet(
         // intermediate copy ratchet_mix handed back right after we adopt it.
         *key = *mixed;
         side_channel::secure_zero_memory(mixed->data(), mixed->size());
-        side_channel::flush_cache_line(mixed->data());
     }
 
     p.aad = opts.aad;
@@ -444,7 +442,6 @@ Result<Bytes> decrypt_packet(
         // intermediate copy ratchet_mix handed back right after we adopt it.
         *key = *mixed;
         side_channel::secure_zero_memory(mixed->data(), mixed->size());
-        side_channel::flush_cache_line(mixed->data());
     }
 
     const Bytes associated = aead_associated_data(p);

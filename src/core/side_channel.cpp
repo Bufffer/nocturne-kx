@@ -14,39 +14,11 @@ void secure_zero_memory(void* ptr, size_t len) {
     sodium_memzero(ptr, len);
 }
 
-void flush_cache_line(const void* ptr) {
-#if defined(__x86_64__) || defined(__i386__)
-    _mm_clflush(ptr);
-#elif defined(__aarch64__)
-    // ARM64 cache flush - use portable approach if intrinsic not available
-#ifdef __has_builtin
-#if __has_builtin(__builtin_arm_dc_cvau)
-    __builtin___arm_dc_cvau(ptr);
-#else
-    // Portable fallback: memory barrier
-    std::atomic_thread_fence(std::memory_order_seq_cst);
-#endif
-#else
-    // Portable fallback: memory barrier
-    std::atomic_thread_fence(std::memory_order_seq_cst);
-#endif
-#else
-    // Portable fallback for other architectures
-    std::atomic_thread_fence(std::memory_order_seq_cst);
-#endif
-}
-
 void constant_time_conditional_copy(uint8_t* dst, const uint8_t* src, size_t len, bool condition) {
     uint8_t mask = condition ? 0xFF : 0x00;
     for (size_t i = 0; i < len; i++) {
         dst[i] = (dst[i] & ~mask) | (src[i] & mask);
     }
-}
-
-void secure_random_fill(uint8_t* buffer, size_t len) {
-    randombytes_buf(buffer, len);
-    // Flush cache to prevent cache attacks
-    flush_cache_line(buffer);
 }
 
 bool constant_time_string_compare(const std::string& a, const std::string& b) {

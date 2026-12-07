@@ -5,7 +5,7 @@
 /// The two helpers use @c memory_protection::SecureMemory to keep the
 /// freshly-generated secret key in a destructor-zeroed buffer until it's
 /// copied out into the caller's @ref X25519KeyPair / @ref Ed25519KeyPair,
-/// flush the cache line, then return. The post-copy keypair is plain
+/// then return. The post-copy keypair is plain
 /// memory — call-site code is responsible for wiping it once it's
 /// finished consuming the secret (which is what
 /// @c side_channel::secure_zero_memory in the encrypt/decrypt paths does).
@@ -16,7 +16,6 @@
 
 #pragma once
 
-#include "../core/side_channel.hpp"
 #include "../core/types.hpp"
 #include "../security/inline/memory_protection.hpp"
 
@@ -32,9 +31,6 @@ namespace nocturne {
 
     crypto_kx_keypair(secure_pk.get(), secure_sk.get());
 
-    side_channel::flush_cache_line(secure_sk.get());
-    side_channel::memory_barrier();
-
     X25519KeyPair kp;
     std::memcpy(kp.pk.data(), secure_pk.get(), crypto_kx_PUBLICKEYBYTES);
     std::memcpy(kp.sk.data(), secure_sk.get(), crypto_kx_SECRETKEYBYTES);
@@ -48,9 +44,6 @@ namespace nocturne {
     if (crypto_sign_keypair(secure_pk.get(), secure_sk.get()) != 0) {
         throw CryptoError("ed25519 keypair generation failed");
     }
-
-    side_channel::flush_cache_line(secure_sk.get());
-    side_channel::memory_barrier();
 
     Ed25519KeyPair kp;
     std::memcpy(kp.pk.data(), secure_pk.get(), crypto_sign_PUBLICKEYBYTES);

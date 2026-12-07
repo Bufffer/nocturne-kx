@@ -27,13 +27,6 @@ option(ENABLE_SANITIZERS "Enable AddressSanitizer + UndefinedBehaviorSanitizer" 
 set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wall -Wextra -Wpedantic")
 set(CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE} -O3 -DNDEBUG")
 
-# Platform-specific flags for side-channel protection
-if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-    if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|i386")
-        set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -msse2")
-    endif()
-endif()
-
 # Windows: <windows.h> pulls in <wingdi.h>, whose ERROR macro (0) breaks the
 # Severity::ERROR / AuditSeverity::ERROR enumerators. Nothing here uses GDI.
 if(WIN32)

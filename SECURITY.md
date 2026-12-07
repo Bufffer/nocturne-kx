@@ -17,10 +17,8 @@ Nocturne-KX implements multiple layers of security:
 - Compliant with NIST PQC standardization
 
 ### Side-Channel Protection
-- Constant-time cryptographic operations
-- Random timing delays to prevent timing attacks
-- Cache line flushing for sensitive operations
-- Memory barriers to prevent speculative execution leaks
+- Constant-time cryptographic operations (libsodium, liboqs)
+- Constant-time comparison of secrets (`sodium_memcmp`)
 
 ### Key Management
 - Hardware Security Module (HSM) support via PKCS#11
@@ -113,7 +111,7 @@ Include:
 ## Known Limitations
 
 - **Quantum Computing**: Secure against known quantum algorithms (Shor, Grover)
-- **Side-Channels**: Protected against timing, cache attacks; physical attacks require additional measures
+- **Side-Channels**: Timing and cache-timing resistance comes from the constant-time primitives in libsodium and liboqs; physical attacks require additional measures
 - **HSM Dependency**: Security level depends on HSM implementation quality
 
 ## Cryptographic Algorithms

@@ -87,7 +87,7 @@
 #include <sodium.h>
 
 // Platform-specific headers used to live here, but the symbols that needed
-// them (VirtualLock / mlock / _mm_clflush etc.) all moved out with P5.4's
+// them (VirtualLock / mlock etc.) all moved out with P5.4's
 // memory_protection extraction and P5.5's HSM extraction. The remaining
 // translation unit talks only to standard C++ headers and libsodium.
 

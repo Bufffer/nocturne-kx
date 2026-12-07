@@ -11,7 +11,7 @@ C++23 cryptographic communication toolkit. libsodium + optional liboqs (ML-KEM-1
 - `src/hsm/{hsm_interface,pkcs11_hsm,hsm_errors}.hpp` — production HSM hierarchy
 - `src/security/{audit_logger,key_rotation,siem_connector}.hpp` — hash-chained signed audit, dual-control rotation, SIEM formatters
 - `src/pqc/pqc_config.hpp`, `src/pqc/kem/{kem_interface,kem_factory,mlkem_wrapper,hybrid_kem}` — ML-KEM-1024 + X25519 hybrid KEM (NIST SP 800-56Cr2 combiner)
-- `src/core/side_channel.{hpp,cpp}` — sodium_memcmp/memzero, clflush, branchless ct_select
+- `src/core/side_channel.{hpp,cpp}` — sodium_memcmp/memzero, branchless ct_select
 
 ## Build
 - Single canonical `CMakeLists.txt` (v4.0.0). Defaults: ENABLE_PQC=ON, ENABLE_TLS_TRANSPORT=ON, BUILD_TESTS=OFF. liboqs falls back to FetchContent 0.12.0 when not system-installed.
@@ -21,7 +21,7 @@ C++23 cryptographic communication toolkit. libsodium + optional liboqs (ML-KEM-1
 
 ## Conventions
 - All cryptographic ops via libsodium (or liboqs for PQC). Never hand-roll.
-- Sensitive memory: `nocturne::side_channel::secure_zero_memory` + `flush_cache_line` + `memory_barrier`.
+- Sensitive memory: `nocturne::side_channel::secure_zero_memory` on every exit path (RAII guard). No cache flushes, fences or random delays: they protect nothing (NKX-AUD-018).
 - Constant-time comparison: `nocturne::side_channel::constant_time_compare`.
 - File-encrypted Ed25519 SK: `NCHSM2` magic header + Argon2id-derived AEAD; passphrase via `NOCTURNE_HSM_PASSPHRASE` env var.
 - Audit log: JSONL, BLAKE2b-256 hash chain in `<logfile>.chain`, optional Ed25519 sig per record, optional WORM directory.

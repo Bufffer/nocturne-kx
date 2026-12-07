@@ -90,10 +90,8 @@ derive_aead_key_from_session(BytesView session, std::string_view info) {
 //   client_tx == server_rx  iff  (eph_pk, eph_sk) is a valid keypair
 //                          and  (recv_pk, recv_sk) is too.
 //
-// Side-channel hooks: each call flushes the cache line holding the
-// caller's secret key and inserts a random delay before zeroizing the
-// intermediate `tx`/`rx` arrays. The delays are not constant-time per
-// se — they're noise injected to defeat coarse timing oracles.
+// Both zeroize the intermediate `tx`/`rx` arrays before returning.
+// Timing safety comes from libsodium's constant-time X25519 and BLAKE2b.
 // -----------------------------------------------------------------------
 
 using X25519PublicKey = std::array<std::uint8_t, crypto_kx_PUBLICKEYBYTES>;
@@ -116,7 +114,7 @@ using X25519SecretKey = std::array<std::uint8_t, crypto_kx_SECRETKEYBYTES>;
 ///   No-throw on the protocol path. Intermediate session keys are
 ///   zeroized on every exit path, success or failure.
 /// @par Side-channel
-///   flush_cache_line + secure_zero on intermediates.
+///   secure_zero on intermediates.
 [[nodiscard]] inline Result<AeadKey> derive_tx_key_client(
     const X25519PublicKey& pk_eph,
     const X25519SecretKey& sk_eph,
@@ -129,15 +127,11 @@ using X25519SecretKey = std::array<std::uint8_t, crypto_kx_SECRETKEYBYTES>;
         return err(ErrorCode::KeyAgreementFailed, "kx client session failed");
     }
 
-    side_channel::flush_cache_line(sk_eph.data());
-
     auto k = derive_aead_key_from_session(BytesView{tx.data(), tx.size()},
                                           std::string_view{"nocturne-tx-v3"});
 
     side_channel::secure_zero_memory(rx.data(), rx.size());
     side_channel::secure_zero_memory(tx.data(), tx.size());
-    side_channel::flush_cache_line(rx.data());
-    side_channel::flush_cache_line(tx.data());
 
     return k;
 }
@@ -160,15 +154,11 @@ using X25519SecretKey = std::array<std::uint8_t, crypto_kx_SECRETKEYBYTES>;
         return err(ErrorCode::KeyAgreementFailed, "kx server session failed");
     }
 
-    side_channel::flush_cache_line(sk_receiver.data());
-
     auto k = derive_aead_key_from_session(BytesView{rx.data(), rx.size()},
                                           std::string_view{"nocturne-tx-v3"});
 
     side_channel::secure_zero_memory(rx.data(), rx.size());
     side_channel::secure_zero_memory(tx.data(), tx.size());
-    side_channel::flush_cache_line(rx.data());
-    side_channel::flush_cache_line(tx.data());
 
     return k;
 }
@@ -236,7 +226,6 @@ using X25519SecretKey = std::array<std::uint8_t, crypto_kx_SECRETKEYBYTES>;
         sizeof(kInfo) - 1);
 
     side_channel::secure_zero_memory(seed.data(), seed.size());
-    side_channel::flush_cache_line(seed.data());
 
     if (rc != 0) {
         return err(ErrorCode::AeadKeyDerivationFailed, "ratchet kdf failed");

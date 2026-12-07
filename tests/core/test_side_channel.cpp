@@ -5,7 +5,6 @@
  * Tests:
  * - Constant-time operations
  * - Timing attack resistance
- * - Cache attack mitigations
  * - Memory safety
  */
 
@@ -209,57 +208,6 @@ TEST_CASE("Secure Memory Zeroing", "[side-channel][memory]") {
     }
 }
 
-TEST_CASE("Cache Line Flush", "[side-channel][cache]") {
-    SECTION("Flush Does Not Crash") {
-        std::array<uint8_t, 64> buffer;
-        randombytes_buf(buffer.data(), buffer.size());
-
-        // Should not crash
-        flush_cache_line(buffer.data());
-        REQUIRE(true);
-    }
-
-    SECTION("Flush Multiple Lines") {
-        std::vector<uint8_t> buffer(4096);
-        randombytes_buf(buffer.data(), buffer.size());
-
-        // Flush every cache line (64 bytes typical)
-        for (size_t i = 0; i < buffer.size(); i += 64) {
-            flush_cache_line(buffer.data() + i);
-        }
-
-        REQUIRE(true);
-    }
-}
-
-TEST_CASE("Memory Barrier", "[side-channel][barrier]") {
-    SECTION("Memory Barrier Executes") {
-        std::atomic<int> counter{0};
-
-        counter.store(1);
-        memory_barrier();
-        int value = counter.load();
-
-        REQUIRE(value == 1);
-    }
-
-    SECTION("Memory Barrier Prevents Reordering") {
-        std::atomic<bool> flag{false};
-        std::atomic<int> data{0};
-
-        // Write data then set flag
-        data.store(42);
-        memory_barrier();
-        flag.store(true);
-
-        // If barrier works, flag=true implies data=42
-        memory_barrier();
-        if (flag.load()) {
-            REQUIRE(data.load() == 42);
-        }
-    }
-}
-
 TEST_CASE("Constant-Time Conditional Copy", "[side-channel][ct-copy]") {
     SECTION("Copy When True") {
         std::array<uint8_t, 32> dst, src;
@@ -302,59 +250,6 @@ TEST_CASE("Constant-Time Conditional Copy", "[side-channel][ct-copy]") {
         for (size_t i = 32; i < 64; ++i) {
             REQUIRE(dst[i] == 0xAA);
         }
-    }
-}
-
-TEST_CASE("Secure Random Fill", "[side-channel][random]") {
-    if (sodium_init() < 0) {
-        FAIL("Failed to initialize libsodium");
-    }
-
-    SECTION("Fill With Random Data") {
-        std::array<uint8_t, 32> buffer{};
-
-        secure_random_fill(buffer.data(), buffer.size());
-
-        // Should not be all zeros (statistically impossible)
-        bool has_nonzero = false;
-        for (auto b : buffer) {
-            if (b != 0) {
-                has_nonzero = true;
-                break;
-            }
-        }
-
-        REQUIRE(has_nonzero);
-    }
-
-    SECTION("Multiple Fills Produce Different Data") {
-        std::array<uint8_t, 32> buf1, buf2;
-
-        secure_random_fill(buf1.data(), buf1.size());
-        secure_random_fill(buf2.data(), buf2.size());
-
-        REQUIRE_FALSE(constant_time_compare(buf1.data(), buf2.data(), 32));
-    }
-
-    SECTION("Large Buffer Random Fill") {
-        std::vector<uint8_t> buffer(10240);
-
-        secure_random_fill(buffer.data(), buffer.size());
-
-        // Check for sufficient entropy (simple test)
-        std::array<int, 256> byte_counts{};
-        for (auto b : buffer) {
-            byte_counts[b]++;
-        }
-
-        // Each byte value should appear at least once in 10KB
-        int unique_bytes = 0;
-        for (auto count : byte_counts) {
-            if (count > 0) unique_bytes++;
-        }
-
-        // Expect at least 250/256 unique byte values
-        REQUIRE(unique_bytes > 250);
     }
 }
 
@@ -428,18 +323,5 @@ TEST_CASE("Side-Channel Protection Performance", "[side-channel][benchmark]") {
     BENCHMARK("Secure Zero Memory (1 KB)") {
         secure_zero_memory(large_buf.data(), large_buf.size());
         return large_buf;
-    };
-
-    BENCHMARK("Cache Flush") {
-        flush_cache_line(a.data());
-    };
-
-    BENCHMARK("Memory Barrier") {
-        memory_barrier();
-    };
-
-    BENCHMARK("Secure Random Fill (32 bytes)") {
-        secure_random_fill(a.data(), a.size());
-        return a;
     };
 }

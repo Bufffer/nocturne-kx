@@ -3,16 +3,10 @@
 #include <cstdint>
 #include <cstring>
 #include <string>
-#include <atomic>
 #include <chrono>
 #include <thread>
 #include <random>
 #include <cstdlib>
-
-// Platform-specific headers for side-channel protection
-#if defined(__x86_64__) || defined(__i386__)
-#include <immintrin.h>
-#endif
 
 namespace nocturne {
 namespace side_channel {
@@ -57,20 +51,6 @@ inline uint32_t ct_select_u32(uint32_t a, uint32_t b, bool pick_b) {
 }
 
 /**
- * @brief Flush cache line to prevent cache attacks
- * @param ptr Pointer to cache line to flush
- * @note Architecture-specific implementation (x86-64, ARM64, portable fallback)
- */
-void flush_cache_line(const void* ptr);
-
-/**
- * @brief Memory barrier to prevent reordering attacks
- */
-inline void memory_barrier() {
-    std::atomic_thread_fence(std::memory_order_seq_cst);
-}
-
-/**
  * @brief Constant-time conditional copy
  * @param dst Destination buffer
  * @param src Source buffer
@@ -78,14 +58,6 @@ inline void memory_barrier() {
  * @param condition Copy if true, no-op if false
  */
 void constant_time_conditional_copy(uint8_t* dst, const uint8_t* src, size_t len, bool condition);
-
-/**
- * @brief Secure random number generation with side-channel protection
- * @param buffer Buffer to fill with random bytes
- * @param len Length of buffer
- * @note Includes random delay and cache flush
- */
-void secure_random_fill(uint8_t* buffer, size_t len);
 
 /**
  * @brief Constant-time string comparison (DEPRECATED - use fixed-size comparison)

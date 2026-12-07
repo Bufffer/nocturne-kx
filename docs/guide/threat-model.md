@@ -78,9 +78,12 @@ cache timings or branch behaviour during a `sign` or `decrypt`.
 
 **Mitigation:** All comparisons go through `sodium_memcmp` /
 `constant_time_compare`. Secret memory is `sodium_memzero`'d on
-destructor + `clflush`'d + `memory_barrier`'d. Timing safety rests on
-the constant-time primitives in libsodium and liboqs; random delays were
-removed because averaging over many samples cancels them out.
+destructor. Timing safety rests on the constant-time primitives in
+libsodium and liboqs. Random delays were removed because averaging over
+many samples cancels them out. Cache-line flushes and their paired memory
+fences were removed too: a flush covered a single 64-byte line, was only a
+fence on ARM64, and cannot stop cache-timing attacks; only constant-time
+code does.
 
 ### Audit-log tampering
 
