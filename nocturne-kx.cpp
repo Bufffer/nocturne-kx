@@ -265,10 +265,13 @@ Subcommands:
 
   tls-send --host <h> --port <n> --in <pkt>
            [--ca <pem>] [--sni <name>] [--cert <pem> --key <pem>]
+           [--insecure-skip-verify]
       Sends one encrypted Nocturne packet (produced by `encrypt`) to a
-      tls-recv peer over TLS 1.3. --ca enables server certificate
-      verification (add --sni for hostname checking); --cert/--key present
-      a client certificate (mTLS). Requires a build with OpenSSL.
+      tls-recv peer over TLS 1.3. The server certificate must chain to
+      --ca (default: the system trust store) and match --sni (default:
+      --host). --insecure-skip-verify turns that check off (testing only);
+      --cert/--key present a client certificate (mTLS). Requires a build
+      with OpenSSL.
 
   tls-recv --port <n> --cert <pem> --key <pem> --out <pkt>
            [--bind <host>] [--ca <pem> --require-client-cert]
@@ -756,6 +759,7 @@ int main(int argc, char** argv) {
             std::filesystem::path cert, key, ca, in, out;
             uint16_t port = 0;
             bool require_client_cert = false;
+            bool insecure_skip_verify = false;
 
             for (std::size_t i = 1; i < args.size(); ++i) {
                 const std::string& a = args[i];
@@ -772,6 +776,7 @@ int main(int argc, char** argv) {
                 else if (a=="--ca") ca = cli_next_arg(i, args, a);
                 else if (a=="--sni") sni = cli_next_arg(i, args, a);
                 else if (a=="--require-client-cert") require_client_cert = true;
+                else if (a=="--insecure-skip-verify") insecure_skip_verify = true;
                 else if (a=="--in") in = cli_next_arg(i, args, a);
                 else if (a=="--out") out = cli_next_arg(i, args, a);
                 else throw std::runtime_error("unknown arg: " + a);
@@ -784,9 +789,13 @@ int main(int argc, char** argv) {
             if (!ca.empty()) cfg.ca_pem_path = ca.string();
             cfg.require_client_cert = require_client_cert;
             cfg.sni_hostname = sni;
+            cfg.insecure_skip_verify = insecure_skip_verify;
 
             if (cmd == "tls-send") {
                 if (host.empty() || in.empty()) throw std::runtime_error("tls-send requires --host and --in");
+                if (insecure_skip_verify) {
+                    std::cerr << "WARN: --insecure-skip-verify: the server certificate is NOT verified\n";
+                }
                 auto pkt = read_all(in, MAX_PACKET_FILE_SIZE);
 
                 Session sess(1, FeatureSet{});
@@ -810,7 +819,9 @@ int main(int argc, char** argv) {
                 t.send(sess.make_close());
                 t.close();
                 std::cout << "Sent " << pkt_size << " byte packet to " << host
-                          << ":" << port << " (TLS 1.3, ACK seq " << df.header.seq << ")\n";
+                          << ":" << port << " (TLS 1.3"
+                          << (insecure_skip_verify ? ", server NOT verified" : "")
+                          << ", ACK seq " << df.header.seq << ")\n";
                 return 0;
             }
 

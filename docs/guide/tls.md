@@ -15,7 +15,10 @@ adds:
 
 - Network reachability over arbitrary IP infrastructure.
 - Optional mutual authentication (mTLS) against a CA bundle.
-- Server certificate verification with SNI hostname pinning.
+- Server certificate verification on every connection: the chain
+  against `--ca` (default: the system trust store) and the name against
+  `--sni` (default: `--host`). `--insecure-skip-verify` is the only way
+  to turn it off.
 
 ## Requirements
 

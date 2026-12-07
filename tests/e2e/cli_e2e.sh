@@ -120,8 +120,8 @@ cmp -s msg.txt g1.txt || fail "round trip with a leading global option: plaintex
 pass "global options are accepted before the subcommand"
 
 # ---------------------------------------------------------------- TLS transport
-# A client that does not speak TLS must not end tls-recv (NKX-AUD-011): it is
-# reported on stderr, and the next sender still gets its packet through.
+# A client that does not speak TLS must not end tls-recv (NKX-AUD-011), and
+# tls-send verifies the receiver even without --ca (NKX-AUD-012).
 tls_probe="$("$BIN" tls-send 2>&1 || true)"
 if grep -q "built without the TLS transport" <<<"$tls_probe"; then
     echo "  skip - TLS transport not built"
@@ -133,35 +133,57 @@ else
         openssl req -x509 -newkey ed25519 -keyout tls_key.pem -out tls_cert.pem -days 1 \
         -nodes -subj "/CN=localhost" -addext "subjectAltName=DNS:localhost,IP:127.0.0.1" \
         >/dev/null 2>&1 || fail "openssl could not create a test certificate"
-    rx_pid="" bad_sent=""
-    for _ in 1 2 3 4 5; do  # a random port can be taken: try another
-        port=$((20000 + RANDOM % 40000))
-        "$BIN" tls-recv --bind 127.0.0.1 --port "$port" --cert tls_cert.pem \
-            --key tls_key.pem --out tls_rx.bin >tls_rx.out 2>tls_rx.err &
-        rx_pid=$!
-        # The first connection to get through sends HTTP instead of a ClientHello.
-        for _ in $(seq 100); do
-            if ( exec 3<>"/dev/tcp/127.0.0.1/$port" && printf 'GET / HTTP/1.0\r\n\r\n' >&3 ) 2>/dev/null; then
-                bad_sent=1; break
-            fi
-            kill -0 "$rx_pid" 2>/dev/null || break
-            sleep 0.1
+
+    # start_tls_recv <out>: runs tls-recv on a free port (sets port, rx_pid).
+    # The first connection to get through sends HTTP instead of a ClientHello.
+    start_tls_recv() {
+        local bad_sent=""
+        for _ in 1 2 3 4 5; do  # a random port can be taken: try another
+            port=$((20000 + RANDOM % 40000))
+            "$BIN" tls-recv --bind 127.0.0.1 --port "$port" --cert tls_cert.pem \
+                --key tls_key.pem --out "$1" >"$1.out" 2>"$1.err" &
+            rx_pid=$!
+            for _ in $(seq 100); do
+                if ( exec 3<>"/dev/tcp/127.0.0.1/$port" && printf 'GET / HTTP/1.0\r\n\r\n' >&3 ) 2>/dev/null; then
+                    bad_sent=1; break
+                fi
+                kill -0 "$rx_pid" 2>/dev/null || break
+                sleep 0.1
+            done
+            [ -n "$bad_sent" ] && return 0
+            kill "$rx_pid" 2>/dev/null || true
+            wait "$rx_pid" 2>/dev/null || true
         done
-        [ -n "$bad_sent" ] && break
-        kill "$rx_pid" 2>/dev/null || true
-        wait "$rx_pid" 2>/dev/null || true
-    done
-    [ -n "$bad_sent" ] || fail "could not start tls-recv"
+        fail "could not start tls-recv"
+    }
+
+    start_tls_recv rx1.bin
     if ! "$BIN" tls-send --host 127.0.0.1 --port "$port" --ca tls_cert.pem --sni localhost \
             --in c1.bin >/dev/null 2>&1; then
         kill "$rx_pid" 2>/dev/null || true
-        cat tls_rx.err >&2
+        cat rx1.bin.err >&2
         fail "tls-send after a client that does not speak TLS"
     fi
-    wait "$rx_pid" || { cat tls_rx.err >&2; fail "tls-recv exit code"; }
-    cmp -s c1.bin tls_rx.bin || fail "tls-recv wrote a different packet"
-    grep -q "dropped a connection" tls_rx.err || fail "tls-recv did not report the bad client"
+    wait "$rx_pid" || { cat rx1.bin.err >&2; fail "tls-recv exit code"; }
+    cmp -s c1.bin rx1.bin || fail "tls-recv wrote a different packet"
+    grep -q "dropped a connection" rx1.bin.err || fail "tls-recv did not report the bad client"
     pass "tls-recv survives a client that does not speak TLS"
+
+    # The self-signed certificate is in no system trust store.
+    start_tls_recv rx2.bin
+    expect_fail "tls-send without --ca rejects an untrusted receiver" \
+        "certificate verify failed|self-signed" \
+        "$BIN" tls-send --host 127.0.0.1 --port "$port" --in c1.bin
+    if ! "$BIN" tls-send --host 127.0.0.1 --port "$port" --insecure-skip-verify \
+            --in c1.bin >tls_send.out 2>&1; then
+        kill "$rx_pid" 2>/dev/null || true
+        cat tls_send.out >&2
+        fail "tls-send --insecure-skip-verify"
+    fi
+    wait "$rx_pid" || { cat rx2.bin.err >&2; fail "tls-recv exit code (second run)"; }
+    cmp -s c1.bin rx2.bin || fail "tls-recv wrote a different packet (second run)"
+    grep -q "NOT verified" tls_send.out || fail "tls-send --insecure-skip-verify did not warn"
+    pass "tls-send --insecure-skip-verify is the only way past verification"
 fi
 
 # ---------------------------------------------------------------- header authentication

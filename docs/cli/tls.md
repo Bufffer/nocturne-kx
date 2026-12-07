@@ -19,6 +19,7 @@ nocturne-kx tls-send \
   --host <h> --port <n> --in <packet>
   [--ca <pem>] [--sni <name>]
   [--cert <pem> --key <pem>]
+  [--insecure-skip-verify]
 
 nocturne-kx tls-recv \
   --port <n> --cert <pem> --key <pem> --out <packet>
@@ -32,10 +33,15 @@ nocturne-kx tls-recv \
 | `--host`  | yes      | DNS name or IP of the receiver. |
 | `--port`  | yes      | TLS server port. |
 | `--in`    | yes      | Packet to send (produced by `encrypt`). |
-| `--ca`    | no       | CA bundle for server verification. Without it, the server cert is not validated. |
-| `--sni`   | no       | SNI hostname (and `SSL_set1_host` target). Required if `--ca` is set. |
+| `--ca`    | no       | CA bundle the server certificate must chain to. Default: the system trust store. |
+| `--sni`   | no       | Name the server certificate must match; also sent as SNI. Default: `--host` (an IP address is matched against the certificate's IP addresses and not sent as SNI). |
 | `--cert`  | no       | Client cert PEM for mTLS. |
 | `--key`   | no       | Client key PEM for mTLS. Required if `--cert`. |
+| `--insecure-skip-verify` | no | Accept any server certificate. Testing only: prints a warning, and the success line says `server NOT verified`. Cannot be combined with `--ca`. |
+
+The server is always verified unless `--insecure-skip-verify` is given:
+a missing `--ca` means the system trust store, not "no check", and the
+name checked defaults to `--host`.
 
 ## `tls-recv` flags
 

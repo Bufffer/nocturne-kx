@@ -8,11 +8,15 @@
 //
 // Design points:
 //   - TLS 1.3 only. Older versions explicitly disabled (SSL_OP_NO_TLSv1_2 etc).
+//   - The client always verifies the server: the chain against
+//     TlsConfig::ca_pem_path (default: OpenSSL's trust store) and the name
+//     against TlsConfig::sni_hostname, or else the host it dialled.
+//     TlsConfig::insecure_skip_verify is the explicit opt-out (NKX-AUD-012).
 //   - Optional mTLS:
 //       * Server: TlsConfig::require_client_cert => SSL_VERIFY_PEER |
 //         SSL_VERIFY_FAIL_IF_NO_PEER_CERT and CA bundle for client verification.
-//       * Client: TlsConfig::ca_pem_path + TlsConfig::sni_hostname enables
-//         SNI + hostname verification (SSL_set1_host).
+//       * Client: TlsConfig::cert_pem_path + key_pem_path present a client
+//         certificate.
 //   - Framing on top of TLS stream: 4-byte big-endian length prefix, then the
 //     output of transport::serialize_frame(). The Session's frame format
 //     already self-describes its own length, but length-prefixing makes the
@@ -75,6 +79,7 @@
 #include <openssl/bio.h>
 #include <openssl/err.h>
 #include <openssl/ssl.h>
+#include <openssl/x509v3.h>
 
 #ifndef _WIN32
 #include <csignal>
@@ -99,9 +104,14 @@ struct TlsConfig {
     // Server-only: refuse the connection if the client presents no cert.
     bool require_client_cert = false;
 
-    // Client-only: hostname for SNI + RFC 6125 hostname verification.
-    // If empty, hostname verification is skipped (test-only path).
+    // Client-only: name for SNI + RFC 6125 hostname verification. If empty,
+    // the host passed to the constructor is used. An IP literal is matched
+    // against the certificate's IP addresses and is not sent as SNI.
     std::string sni_hostname;
+
+    // Client-only: accept any server certificate. For tests and deliberate
+    // opt-outs only (CLI: --insecure-skip-verify); never with ca_pem_path.
+    bool insecure_skip_verify = false;
 
     // Time limits; zero (or negative) disables one.
     //   connect_timeout:   TCP connect, for each resolved address tried.
@@ -711,18 +721,27 @@ inline CtxPtr make_client_ctx(const TlsConfig& cfg) {
     if (!ctx) throw std::runtime_error(openssl_last_error("SSL_CTX_new client"));
     apply_tls13_only(ctx.get());
 
-    if (cfg.ca_pem_path) {
-        if (SSL_CTX_load_verify_locations(ctx.get(),
-                                          cfg.ca_pem_path->c_str(),
-                                          nullptr) != 1) {
-            throw std::runtime_error(openssl_last_error("load client CA bundle"));
+    // The server is verified unless the caller opts out explicitly. A
+    // missing CA used to switch verification off silently (NKX-AUD-012);
+    // it now means OpenSSL's default trust store, as documented.
+    if (cfg.insecure_skip_verify) {
+        if (cfg.ca_pem_path) {
+            throw std::runtime_error(
+                "TLS client: insecure_skip_verify contradicts ca_pem_path");
+        }
+        SSL_CTX_set_verify(ctx.get(), SSL_VERIFY_NONE, nullptr);
+    } else {
+        if (cfg.ca_pem_path) {
+            if (SSL_CTX_load_verify_locations(ctx.get(),
+                                              cfg.ca_pem_path->c_str(),
+                                              nullptr) != 1) {
+                throw std::runtime_error(openssl_last_error("load client CA bundle"));
+            }
+        } else if (SSL_CTX_set_default_verify_paths(ctx.get()) != 1) {
+            throw std::runtime_error(openssl_last_error("load the default trust store"));
         }
         SSL_CTX_set_verify(ctx.get(), SSL_VERIFY_PEER, nullptr);
         SSL_CTX_set_verify_depth(ctx.get(), 4);
-    } else {
-        // No CA configured: skip verification. Useful for tests against
-        // self-signed certs; production callers MUST set ca_pem_path.
-        SSL_CTX_set_verify(ctx.get(), SSL_VERIFY_NONE, nullptr);
     }
 
     // Optional client cert (mTLS).
@@ -740,6 +759,44 @@ inline CtxPtr make_client_ctx(const TlsConfig& cfg) {
         }
     }
     return ctx;
+}
+
+inline bool is_ip_literal(const std::string& name) {
+    ASN1_OCTET_STRING* ip = a2i_IPADDRESS(name.c_str());  // OpenSSL's own parser
+    ERR_clear_error();
+    const bool literal = ip != nullptr;
+    ASN1_OCTET_STRING_free(ip);
+    return literal;
+}
+
+/**
+ * @brief Sends @p name as SNI (DNS names only, RFC 6066) and, when
+ *        @p verify, makes the handshake fail unless the server certificate
+ *        matches it (RFC 6125): an IP literal must match an iPAddress SAN,
+ *        anything else a DNS name, with no partial-label wildcards.
+ *
+ * X509_VERIFY_PARAM_set1_host / set1_ip_asc via SSL_get0_param() compile
+ * without warnings on OpenSSL 3.x and 4.x; OpenSSL 4 deprecates
+ * SSL_set1_host.
+ */
+inline void set_peer_name(SSL* ssl, const std::string& name, bool verify) {
+    const bool ip = is_ip_literal(name);
+    if (!ip && SSL_set_tlsext_host_name(ssl, name.c_str()) != 1) {
+        throw std::runtime_error(openssl_last_error("TLS: SNI name \"" + name + "\""));
+    }
+    if (!verify) return;
+    X509_VERIFY_PARAM* param = SSL_get0_param(ssl);
+    int ok = 0;
+    if (ip) {
+        ok = X509_VERIFY_PARAM_set1_ip_asc(param, name.c_str());
+    } else {
+        X509_VERIFY_PARAM_set_hostflags(param, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
+        ok = X509_VERIFY_PARAM_set1_host(param, name.data(), name.size());
+    }
+    if (ok != 1) {
+        throw std::runtime_error(openssl_last_error("TLS: cannot verify the server as \"" +
+                                                    name + "\""));
+    }
 }
 
 } // namespace detail
@@ -803,8 +860,13 @@ public:
      * anything else in the body) throws, the socket is closed as well
      * (NKX-AUD-013: the raw descriptor used to leak).
      *
+     * The server must present a certificate that chains to ca_pem_path (or
+     * the default trust store) and matches sni_hostname, or @p host when
+     * that is empty, unless cfg.insecure_skip_verify is set.
+     *
      * @throws TlsConnectionError (TlsTimeoutError when connect_timeout or
-     *         handshake_timeout expires) if the connection cannot be made.
+     *         handshake_timeout expires) if the connection cannot be made
+     *         or the server cannot be verified.
      */
     TcpTlsTransport(Session& sess,
                     const std::string& host, uint16_t port,
@@ -814,18 +876,25 @@ public:
           sock_(detail::tcp_connect(host, port, cfg.connect_timeout)),
           ssl_(detail::new_ssl(ctx_.get(), sock_)),
           io_timeout_(cfg.io_timeout) {
-        if (!cfg.sni_hostname.empty()) {
-            // SNI
-            SSL_set_tlsext_host_name(ssl_.get(), cfg.sni_hostname.c_str());
-            // RFC 6125 hostname verification (only effective if CA configured).
-            if (cfg.ca_pem_path) {
-                SSL_set1_host(ssl_.get(), cfg.sni_hostname.c_str());
-            }
-        }
+        // The name the caller dialled is checked unless another is given:
+        // a CA without --sni used to accept any certificate it had signed
+        // (NKX-AUD-012).
+        const bool verify = !cfg.insecure_skip_verify;
+        detail::set_peer_name(ssl_.get(),
+                              cfg.sni_hostname.empty() ? host : cfg.sni_hostname,
+                              verify);
 
         detail::run_handshake(ssl_.get(), sock_, /*server=*/false,
                               cfg.handshake_timeout,
                               host + ":" + std::to_string(port));
+
+        // SSL_VERIFY_PEER already fails the handshake on a bad chain or
+        // name; this also refuses a handshake that ended without one.
+        if (verify && (SSL_get0_peer_certificate(ssl_.get()) == nullptr ||
+                       SSL_get_verify_result(ssl_.get()) != X509_V_OK)) {
+            throw TlsConnectionError("TLS: the server certificate of " + host +
+                                     " was not verified");
+        }
     }
 
     ~TcpTlsTransport() { close(); }

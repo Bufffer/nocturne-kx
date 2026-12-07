@@ -6,12 +6,17 @@
 // API and written to a tempdir for SSL_CTX_use_certificate_chain_file().
 //
 // Tests:
-//   1. Plain TLS 1.3 — no client cert, client skips peer verification.
+//   1. Plain TLS 1.3 — no client cert; the client verifies the server
+//      against the self-signed cert as its CA.
 //   2. mTLS — server requires client cert; same self-signed pair acts as
 //      both server cert and client cert (OK for a loopback test).
 //   3. Bad cert path is rejected up front.
+//   4. Robustness: socket ownership, time limits, misbehaving peers,
+//      framing, dual-stack listening, server verification (NKX-AUD-011,
+//      -012, -013).
 //
-// POSIX-only at compile time (matches MemoryTransport's CI surface).
+// Builds on Linux and Windows (MSYS2); peers that misbehave use the OS
+// socket API directly.
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -35,9 +40,9 @@
 
 #include <openssl/evp.h>
 #include <openssl/pem.h>
-#include <openssl/x509.h>
-
 #include <openssl/ssl.h>
+#include <openssl/x509.h>
+#include <openssl/x509v3.h>
 
 #ifndef _WIN32
 #include <arpa/inet.h>
@@ -64,11 +69,15 @@ using namespace std::chrono_literals;
 
 namespace {
 
-// Generate an Ed25519 self-signed cert (CN=localhost) and write cert + key
-// to the given file paths in PEM. Throws on any OpenSSL failure — we do not
-// expect this to fail on Ubuntu CI.
+// The names hostname verification can match in the default test cert.
+constexpr const char* kLoopbackSans = "DNS:localhost,IP:127.0.0.1,IP:::1";
+
+// Generate an Ed25519 self-signed cert (CN=localhost, subjectAltName @p san)
+// and write cert + key to the given file paths in PEM. Throws on any
+// OpenSSL failure — we do not expect this to fail on Ubuntu CI.
 void generate_self_signed_pem(const std::string& cert_path,
-                              const std::string& key_path) {
+                              const std::string& key_path,
+                              const std::string& san) {
     EVP_PKEY_CTX* kctx = EVP_PKEY_CTX_new_id(EVP_PKEY_ED25519, nullptr);
     REQUIRE(kctx != nullptr);
     REQUIRE(EVP_PKEY_keygen_init(kctx) == 1);
@@ -96,6 +105,15 @@ void generate_self_signed_pem(const std::string& cert_path,
     REQUIRE(X509_set_issuer_name(x, name) == 1);
     X509_NAME_free(name);
 
+    // The names a client checks the certificate against.
+    X509V3_CTX v3{};
+    X509V3_set_ctx_nodb(&v3);
+    X509V3_set_ctx(&v3, x, x, nullptr, nullptr, 0);
+    X509_EXTENSION* ext = X509V3_EXT_nconf_nid(nullptr, &v3, NID_subject_alt_name, san.c_str());
+    REQUIRE(ext != nullptr);
+    REQUIRE(X509_add_ext(x, ext, -1) == 1);
+    X509_EXTENSION_free(ext);
+
     // Ed25519 self-sign requires nullptr digest.
     REQUIRE(X509_sign(x, pkey, nullptr) > 0);
 
@@ -122,7 +140,7 @@ struct EphemeralCert {
     std::string cert;
     std::string key;
 
-    EphemeralCert() {
+    explicit EphemeralCert(const std::string& san = kLoopbackSans) {
         auto ns = std::chrono::steady_clock::now().time_since_epoch().count();
         dir = std::filesystem::temp_directory_path() /
               ("nocturne-tls-test-" +
@@ -131,7 +149,7 @@ struct EphemeralCert {
         std::filesystem::create_directories(dir);
         cert = (dir / "cert.pem").string();
         key  = (dir / "key.pem").string();
-        generate_self_signed_pem(cert, key);
+        generate_self_signed_pem(cert, key, san);
     }
     ~EphemeralCert() {
         std::error_code ec;
@@ -470,9 +488,12 @@ TlsConfig server_config(const EphemeralCert& ec) {
     return cfg;
 }
 
-// The client side of the loopback tests.
-TlsConfig client_config(const EphemeralCert&) {
-    return TlsConfig{};  // no CA: the client skips server verification
+// The client side of the loopback tests: it verifies the server, trusting
+// the self-signed test certificate as its CA.
+TlsConfig client_config(const EphemeralCert& ec) {
+    TlsConfig cfg;
+    cfg.ca_pem_path = ec.cert;
+    return cfg;
 }
 
 // Sends one DATA frame from a fresh client connecting to @p host and returns
@@ -497,6 +518,34 @@ void expect_acceptor_serves(TlsAcceptor& acceptor, const EphemeralCert& ec,
     REQUIRE(server.wait_for(10s) == std::future_status::ready);
     unblock.dismiss();
     CHECK(server.get() == Bytes{7, 7, 7});
+}
+
+// Connects a client configured by @p cfg to @p host on @p acceptor's port.
+// Returns the client's TlsConnectionError message, or "" if its handshake
+// succeeded. The server side's outcome is not checked.
+std::string client_handshake_error(TlsAcceptor& acceptor, const std::string& host,
+                                   const TlsConfig& cfg) {
+    std::future<void> server;
+    AcceptUnblocker unblock(acceptor.local_port());
+    server = std::async(std::launch::async, [&acceptor] {
+        try {
+            Session sess(1, FeatureSet{});
+            TcpTlsTransport srv = acceptor.accept(sess);
+            (void)srv.receive_blocking();  // until the client hangs up
+        } catch (const std::exception&) {
+            // A client that rejects the server aborts the handshake.
+        }
+    });
+    std::string error;
+    try {
+        Session sess(2, FeatureSet{});
+        TcpTlsTransport client(sess, host, acceptor.local_port(), cfg);
+    } catch (const TlsConnectionError& e) {
+        error = e.what();
+    }
+    REQUIRE(server.wait_for(10s) == std::future_status::ready);
+    unblock.dismiss();
+    return error;
 }
 
 } // namespace
@@ -527,7 +576,7 @@ TEST_CASE("TcpTlsTransport plain TLS 1.3 loopback delivers a frame",
     });
 
     TlsConfig client_cfg;
-    // No CA configured ⇒ client skips server verification (test only).
+    client_cfg.ca_pem_path = ec.cert;  // verify the server (IP SAN 127.0.0.1)
     TcpTlsTransport client(client_sess, "127.0.0.1", port, client_cfg);
 
     Bytes aad = {0xDE, 0xAD};
@@ -567,7 +616,7 @@ TEST_CASE("TcpTlsTransport mTLS: server requires client cert", "[transport][tls]
     TlsConfig client_cfg;
     client_cfg.cert_pem_path = ec.cert; // present client cert (mTLS)
     client_cfg.key_pem_path  = ec.key;
-    // No ca_pem_path on client side: skip server verification (test only).
+    client_cfg.ca_pem_path   = ec.cert; // and verify the server
 
     TcpTlsTransport client(client_sess, "127.0.0.1", port, client_cfg);
     client.send(client_sess.make_data({0x01}, {0x02, 0x03}));
@@ -644,8 +693,7 @@ TEST_CASE("TcpTlsTransport receive_blocking returns nullopt on clean close",
     });
 
     {
-        TlsConfig client_cfg;
-        TcpTlsTransport client(client_sess, "127.0.0.1", port, client_cfg);
+        TcpTlsTransport client(client_sess, "127.0.0.1", port, client_config(ec));
         // explicit close on scope exit triggers SSL_shutdown
     }
 
@@ -1083,4 +1131,68 @@ TEST_CASE("TcpTlsTransport tries every address a name resolves to",
     REQUIRE(server.wait_for(10s) == std::future_status::ready);
     unblock.dismiss();
     CHECK(server.get() == Bytes{9});
+}
+
+TEST_CASE("TcpTlsTransport verifies the server by default",
+          "[transport][tls][verify]") {
+    EphemeralCert ec;  // self-signed, so no default trust store has it
+    TlsAcceptor acceptor("127.0.0.1", 0, server_config(ec));
+    // No CA given: the client used to skip verification altogether.
+    const std::string error = client_handshake_error(acceptor, "127.0.0.1", TlsConfig{});
+    INFO(error);
+    CHECK(error.find("certificate") != std::string::npos);
+}
+
+TEST_CASE("insecure_skip_verify is an explicit opt-out", "[transport][tls][verify]") {
+    EphemeralCert ec;
+    TlsAcceptor acceptor("127.0.0.1", 0, server_config(ec));
+    TlsConfig cfg;
+    cfg.insecure_skip_verify = true;
+    CHECK(client_handshake_error(acceptor, "127.0.0.1", cfg).empty());
+
+    // A CA as well makes no sense: refused before any connection is made.
+    // Nothing listens on the port, so a connect attempt would fail too,
+    // only later and with a different error.
+    uint16_t closed_port = 0;
+    {
+        RawListener probe;
+        closed_port = probe.port();
+    }
+    cfg.ca_pem_path = ec.cert;
+    Session sess(2, FeatureSet{});
+    try {
+        TcpTlsTransport client(sess, "127.0.0.1", closed_port, cfg);
+        FAIL("insecure_skip_verify together with ca_pem_path was accepted");
+    } catch (const TlsConnectionError& e) {
+        FAIL("expected a configuration error, got: " << e.what());
+    } catch (const std::runtime_error& e) {
+        CHECK(std::string(e.what()).find("insecure_skip_verify") != std::string::npos);
+    }
+}
+
+TEST_CASE("a trusted certificate issued for another name is rejected",
+          "[transport][tls][verify]") {
+    EphemeralCert ec;
+    TlsAcceptor acceptor("127.0.0.1", 0, server_config(ec));
+    TlsConfig cfg = client_config(ec);
+    cfg.sni_hostname = "evil.example";
+    const std::string error = client_handshake_error(acceptor, "127.0.0.1", cfg);
+    INFO(error);
+    CHECK(error.find("hostname mismatch") != std::string::npos);
+}
+
+TEST_CASE("without sni_hostname the client verifies the host it dialled",
+          "[transport][tls][verify]") {
+    // Trusted CA, but the certificate names only "localhost".
+    EphemeralCert ec("DNS:localhost");
+    TlsAcceptor acceptor("127.0.0.1", 0, server_config(ec));
+    TlsConfig cfg = client_config(ec);  // no sni_hostname
+    cfg.connect_timeout = 1s;           // "localhost" may try ::1 first (Windows)
+
+    const std::string error = client_handshake_error(acceptor, "127.0.0.1", cfg);
+    INFO(error);
+    // A CA without --sni used to accept any certificate it had signed.
+    CHECK(error.find("IP address mismatch") != std::string::npos);
+    // The name on the certificate passes.
+    CHECK(client_handshake_error(acceptor, "localhost", cfg).empty());
 }
