@@ -196,9 +196,12 @@ class SecureAllocator {
 };
 
 // -----------------------------------------------------------------------
-// Global accessors — instance lives in memory_protection.cpp.
+// Global accessors — instance lives in memory_protection.cpp. All of them
+// are thread-safe; the instance is created on first use and never destroyed.
 // -----------------------------------------------------------------------
 
+/// @brief Create the process-wide allocator with @p config. Only the first
+///        call, or the first allocation if that comes earlier, takes effect.
 void initialize(const MemoryProtectionConfig& config = MemoryProtectionConfig{});
 
 [[nodiscard]] void* allocate_secure(std::size_t size);

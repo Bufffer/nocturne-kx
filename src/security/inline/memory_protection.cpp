@@ -1,35 +1,49 @@
 /// @file memory_protection.cpp
-/// @brief Global singleton storage + free-function accessors for the
-///        memory_protection subsystem declared in @ref memory_protection.hpp.
+/// @brief Process-wide @ref memory_protection::SecureAllocator instance and
+///        the free-function accessors declared in @ref memory_protection.hpp.
 
 #include "memory_protection.hpp"
-
-#include <memory>
 
 namespace memory_protection {
 
 namespace {
-std::unique_ptr<SecureAllocator> g_allocator;
+
+/// The process-wide allocator.
+///
+/// It is built exactly once, by whichever thread uses it first: the
+/// initialisation of a function-local static is thread-safe. The previous
+/// `if (!g_allocator) g_allocator = std::make_unique<...>()` let two threads
+/// race. Each could build an allocator, and the loser's assignment destroyed
+/// the instance the winner was already handing blocks out of.
+///
+/// The allocator is deliberately never destroyed. SecureMemory objects with
+/// static storage duration may be destroyed after this TU's statics, and
+/// they must still find the allocator so they can wipe and release their
+/// blocks. With a destroyed unique_ptr they silently skipped the free.
+SecureAllocator& instance(const MemoryProtectionConfig& config = MemoryProtectionConfig{}) {
+    static SecureAllocator* const alloc = new SecureAllocator(config);
+    return *alloc;
+}
+
 }  // namespace
 
 void initialize(const MemoryProtectionConfig& config) {
-    if (!g_allocator) {
-        g_allocator = std::make_unique<SecureAllocator>(config);
-    }
+    (void)instance(config);  // The first caller's config wins; later calls are no-ops.
 }
 
 void* allocate_secure(std::size_t size) {
-    if (!g_allocator) initialize();
-    return g_allocator->allocate(size);
+    return instance().allocate(size);
 }
 
 void deallocate_secure(void* ptr) noexcept {
-    if (g_allocator) g_allocator->deallocate(ptr);
+    if (ptr == nullptr) return;
+    // A non-null pointer can only have come from allocate_secure, so the
+    // allocator already exists and instance() cannot throw here.
+    instance().deallocate(ptr);
 }
 
 std::string get_stats() {
-    if (!g_allocator) return "Secure allocator not initialized";
-    return g_allocator->get_stats();
+    return instance().get_stats();
 }
 
 }  // namespace memory_protection

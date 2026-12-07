@@ -8,13 +8,17 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <latch>
 #include <limits>
 #include <stdexcept>
+#include <thread>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 #include "security/inline/memory_protection.hpp"
 
@@ -101,6 +105,37 @@ TEST_CASE("SecureMemory: move transfers ownership without copying",
     c = std::move(b);
     CHECK(c.get() == storage);
     CHECK(c.size_bytes() == 32);
+}
+
+TEST_CASE("Global secure allocator: concurrent use from many threads",
+          "[memory_protection][threads]") {
+    // NKX-AUD-003c: the process-wide allocator used to be created lazily by an
+    // unsynchronised `if (!g_allocator) g_allocator = make_unique<...>()`, so
+    // threads racing on first use could destroy the instance another thread
+    // was allocating from. All threads start together and hammer the global
+    // accessors through SecureMemory.
+    constexpr int kThreads    = 8;
+    constexpr int kIterations = 200;
+    std::latch        start{1};
+    std::atomic<int>  corrupted{0};
+    std::vector<std::thread> threads;
+    threads.reserve(kThreads);
+    for (int t = 0; t < kThreads; ++t) {
+        threads.emplace_back([&start, &corrupted, t] {
+            start.wait();
+            const auto fill = static_cast<std::uint8_t>(0x30 + t);
+            for (int i = 0; i < kIterations; ++i) {
+                SecureMemory<std::uint8_t> block{64};
+                std::memset(block.get(), fill, block.size_bytes());
+                if (!all_bytes_equal(block.get(), block.size_bytes(), fill)) {
+                    corrupted.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        });
+    }
+    start.count_down();
+    for (auto& th : threads) th.join();
+    CHECK(corrupted.load() == 0);
 }
 
 TEST_CASE("SecureMemory: an element count whose byte size would wrap is rejected",
