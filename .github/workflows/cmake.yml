@@ -204,9 +204,10 @@ jobs:
     - name: Test
       run: ctest --test-dir build --output-on-failure --timeout 300
 
+  # Runs on pull requests too: a gate that only fires after merging to main
+  # cannot stop a bad change.
   fuzzing:
     runs-on: ubuntu-latest
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
 
     steps:
     - uses: actions/checkout@v4
@@ -245,7 +246,6 @@ jobs:
 
   security-scan:
     runs-on: ubuntu-latest
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
 
     steps:
     - uses: actions/checkout@v4
@@ -256,7 +256,8 @@ jobs:
         sudo apt-get install -y cppcheck
 
     # Warning- and portability-class findings fail the job. Verified clean
-    # locally with cppcheck 2.19 on the tree this was added in.
+    # locally with cppcheck 2.19; the runner's Ubuntu package is older
+    # (2.13), so its first run is the real check for that version.
     - name: Static analysis with cppcheck
       run: |
         cppcheck --enable=warning,portability --inline-suppr \

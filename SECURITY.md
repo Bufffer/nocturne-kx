@@ -31,8 +31,8 @@ Nocturne-KX implements multiple layers of security:
 ### Protocol Security
 - Forward secrecy via Double Ratchet protocol
 - Replay attack protection with nonce tracking
-- Rate limiting to prevent DoS attacks
 - Authenticated encryption with XChaCha20-Poly1305
+- No built-in rate limiting: enforce DoS limits at the transport or service layer
 
 ## Reporting a Vulnerability
 
