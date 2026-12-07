@@ -6,10 +6,15 @@
 # Security: Non-root user, read-only filesystem, minimal dependencies
 # =============================================================================
 
+# Base images are pinned by the digest of their multi-arch image index, so a
+# re-pushed tag cannot change what gets built (NKX-AUD-028). The tag is kept
+# for readers; Docker uses the digest. To update, resolve the tag's current
+# index digest (e.g. `docker buildx imagetools inspect <image>:<tag>`).
+
 # -----------------------------------------------------------------------------
 # Stage 1: Build Environment (Alpine for minimal size)
 # -----------------------------------------------------------------------------
-FROM alpine:3.19 AS builder
+FROM alpine:3.19@sha256:6baf43584bcb78f2e5847d1de515f23499913ac9f12bdf834811a3145eb11ca1 AS builder
 
 # Install build dependencies
 RUN apk add --no-cache \
@@ -57,7 +62,7 @@ RUN readelf -d nocturne-kx | grep -E 'RELRO|BIND_NOW|PIE' || exit 0
 # -----------------------------------------------------------------------------
 # Stage 2: Runtime Environment (Distroless - Minimal Attack Surface)
 # -----------------------------------------------------------------------------
-FROM gcr.io/distroless/cc-debian12:nonroot
+FROM gcr.io/distroless/cc-debian12:nonroot@sha256:9dac0a79194e45a7da0158a9c6da57b217585af0786db3845d1f0ec1a0dd182f
 
 # Metadata
 LABEL maintainer="serdarogluibrahim@gmail.com" \
