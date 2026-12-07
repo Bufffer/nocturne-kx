@@ -394,7 +394,8 @@ if(BUILD_TESTS)
 
         # CLI secret hygiene and input limits: owner-only, atomically
         # written key files (NKX-AUD-017), capped reads (NKX-AUD-031), the
-        # in-process FileHSM passphrase.
+        # in-process FileHSM passphrase, and global options on either side
+        # of the subcommand (NKX-AUD-019).
         add_executable(cli-secrets-test
             tests/core/test_file_io.cpp
             tests/cli/test_cli_options.cpp

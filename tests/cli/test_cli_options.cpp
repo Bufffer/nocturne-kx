@@ -1,10 +1,12 @@
 /// @file test_cli_options.cpp
 /// @brief The FileHSM passphrase reaches FileHSM in-process, never through
-///        the environment (NKX-AUD-017).
+///        the environment (NKX-AUD-017), and global options work on either
+///        side of the subcommand (NKX-AUD-019).
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
 
+#include "cli/global_options.hpp"
 #include "cli/passphrase.hpp"
 #include "hsm/inline/file_hsm.hpp"
 
@@ -15,6 +17,7 @@
 #include <fstream>
 #include <initializer_list>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -225,4 +228,69 @@ TEST_CASE("a passphrase taken from argv is wiped there", "[cli][passphrase]") {
     Argv empty{"nocturne-kx", ""};
     CHECK_THROWS_WITH(SecretPassphrase::take_from_arg(empty.argv()[1]),
                       ContainsSubstring("empty"));
+}
+
+TEST_CASE("global options are accepted before and after the subcommand",
+          "[cli][options]") {
+    std::ostringstream             warn;
+    const std::vector<std::string> subcommand{"encrypt", "--in", "m.txt", "--out", "c.bin"};
+
+    const auto check = [&](Argv argv) {
+        const auto g = nocturne::cli::parse_global_options(argv.argc(), argv.argv(), warn);
+        CHECK(g.args == subcommand);
+        CHECK(g.audit_log == fs::path{"audit.jsonl"});
+        CHECK(g.tpm_counter == fs::path{"counter.bin"});
+        CHECK_FALSE(g.hsm_passphrase());
+    };
+    SECTION("before") {
+        check({"nocturne-kx", "--audit-log", "audit.jsonl", "--tpm-counter", "counter.bin",
+               "encrypt", "--in", "m.txt", "--out", "c.bin"});
+    }
+    SECTION("after") {
+        check({"nocturne-kx", "encrypt", "--in", "m.txt", "--out", "c.bin",
+               "--audit-log", "audit.jsonl", "--tpm-counter", "counter.bin"});
+    }
+    SECTION("on both sides and between the subcommand's own options") {
+        check({"nocturne-kx", "--tpm-counter", "counter.bin", "encrypt", "--in", "m.txt",
+               "--audit-log", "audit.jsonl", "--out", "c.bin"});
+    }
+    CHECK(warn.str().empty());
+
+    Argv dangling{"nocturne-kx", "encrypt", "--tpm-counter"};
+    CHECK_THROWS_WITH(nocturne::cli::parse_global_options(dangling.argc(), dangling.argv(), warn),
+                      ContainsSubstring("missing value for --tpm-counter"));
+}
+
+TEST_CASE("--hsm-pass still works, is wiped from argv and never exported",
+          "[cli][options][passphrase]") {
+    const ScopedEnv    no_env{kPassEnv, nullptr};
+    std::ostringstream warn;
+    Argv               argv{"nocturne-kx", "--hsm-pass", "hunter2", "encrypt", "--in", "m.txt"};
+
+    const auto g = nocturne::cli::parse_global_options(argv.argc(), argv.argv(), warn);
+
+    REQUIRE(g.hsm_passphrase());
+    CHECK(*g.hsm_passphrase() == "hunter2");
+    CHECK(argv.bytes(2) == std::string(7, '\0'));
+    CHECK(std::getenv(kPassEnv) == nullptr);
+    CHECK_THAT(warn.str(), ContainsSubstring("deprecated"));
+    CHECK(g.args == std::vector<std::string>{"encrypt", "--in", "m.txt"});
+}
+
+TEST_CASE("the HSM passphrase may come from one option only", "[cli][options][passphrase]") {
+    ScratchDir     dir;
+    const fs::path f = dir.path() / "hsm.pass";
+    write_text(f, "from-file\n");
+    const std::string  file_arg = f.string();
+    std::ostringstream warn;
+
+    Argv from_file{"nocturne-kx", "--hsm-pass-file", file_arg, "memory-stats"};
+    const auto g = nocturne::cli::parse_global_options(from_file.argc(), from_file.argv(), warn);
+    REQUIRE(g.hsm_passphrase());
+    CHECK(*g.hsm_passphrase() == "from-file");
+    CHECK(warn.str().empty());
+
+    Argv both{"nocturne-kx", "--hsm-pass-file", file_arg, "--hsm-pass", "x", "memory-stats"};
+    CHECK_THROWS_WITH(nocturne::cli::parse_global_options(both.argc(), both.argv(), warn),
+                      ContainsSubstring("give the HSM passphrase once"));
 }

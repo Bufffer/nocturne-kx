@@ -65,7 +65,7 @@
 #include "src/security/inline/memory_protection.hpp"
 #include "src/security/inline/replay_db.hpp"
 #include "src/core/file_io.hpp"
-#include "src/cli/passphrase.hpp"
+#include "src/cli/global_options.hpp"
 #include "src/hsm/inline/secure_storage.hpp"
 #include "src/hsm/inline/hsm_interface.hpp"
 #include "src/hsm/inline/file_hsm.hpp"
@@ -185,23 +185,13 @@ static T cli_unwrap(nocturne::Result<T> r) {
     return std::move(*r);
 }
 
-// Consume the next argv token; throws if none remains.
-static std::string cli_next_arg(int& i, int argc, char** argv, std::string_view flag) {
-    if (i + 1 >= argc)
+// Consume the value of the option at args[i]. Subcommand parsers read each
+// token once, so the value is moved out rather than copied.
+static std::string cli_next_arg(std::size_t& i, std::vector<std::string>& args,
+                                std::string_view flag) {
+    if (i + 1 >= args.size())
         throw std::runtime_error("missing value for " + std::string(flag));
-    return std::string(argv[++i]);
-}
-
-// Returns true for options consumed during the global prescan so subcommand
-// parsers can skip them without listing them again.
-static bool is_global_opt(std::string_view a) {
-    static constexpr std::string_view kGlobalOpts[] = {
-        "--audit-log", "--audit-sign-key",
-        "--audit-anchor", "--audit-worm-dir", "--tpm-counter", "--hsm-pass",
-        "--hsm-pass-file",
-    };
-    for (const auto& opt : kGlobalOpts) if (a == opt) return true;
-    return false;
+    return std::move(args[++i]);
 }
 
 // Open the replay DB named by --replay-db for encrypt/decrypt. The DB must
@@ -318,7 +308,7 @@ Subcommands:
   hs-demo
       -> Demonstrates authenticated handshake (initiator/responder) and derives session keys.
 
-Global options:
+Global options (before or after the subcommand):
   --audit-log <path>  --audit-sign-key <file>  --audit-anchor <file>
   --audit-worm-dir <dir>  --tpm-counter <file>
   --hsm-pass-file <file|->
@@ -348,48 +338,22 @@ int main(int argc, char** argv) {
         nocturne::check_sodium();
         if (argc < 2) { usage(); return 1; }
 
-        // Global options
-        std::optional<std::filesystem::path> opt_audit_log = std::nullopt;
-        std::optional<std::filesystem::path> opt_audit_sign_key = std::nullopt; // Ed25519 sk for audit signing
-        std::optional<std::filesystem::path> opt_audit_anchor = std::nullopt;   // External anchor blob (e.g., TSA token)
-        std::optional<std::filesystem::path> opt_tpm_counter = std::nullopt;    // External monotonic counter path
-        // FileHSM passphrase: kept in guarded memory and handed to FileHSM
-        // in-process, never placed in the environment (NKX-AUD-017).
-        std::optional<nocturne::cli::SecretPassphrase> opt_hsm_pass;
+        // Global options may come before or after the subcommand. The
+        // subcommand parsers below read only `args`, which holds the
+        // subcommand and its own arguments. A FileHSM passphrase stays in
+        // guarded memory and goes to FileHSM in-process, never through the
+        // environment.
+        auto globals = nocturne::cli::parse_global_options(argc, argv, std::cerr);
+        const auto& opt_tpm_counter = globals.tpm_counter;  // External monotonic counter path
+        auto& args = globals.args;
 
-        // Pre-scan args for global options and filter remaining into a vector.
-        std::optional<std::filesystem::path> opt_audit_worm_dir = std::nullopt;
-        std::vector<std::string> args; args.reserve(argc-1);
-        for (int i=1; i<argc; ++i) {
-            const std::string a = argv[i];
-            if      (a == "--audit-log")        opt_audit_log      = cli_next_arg(i, argc, argv, a);
-            else if (a == "--audit-sign-key")   opt_audit_sign_key = cli_next_arg(i, argc, argv, a);
-            else if (a == "--audit-anchor")     opt_audit_anchor   = cli_next_arg(i, argc, argv, a);
-            else if (a == "--audit-worm-dir")   opt_audit_worm_dir = cli_next_arg(i, argc, argv, a);
-            else if (a == "--tpm-counter")      opt_tpm_counter    = cli_next_arg(i, argc, argv, a);
-            else if (a == "--hsm-pass" || a == "--hsm-pass-file") {
-                if (opt_hsm_pass) {
-                    throw std::runtime_error("give the HSM passphrase once: "
-                                             "--hsm-pass-file or --hsm-pass, not both or twice");
-                }
-                if (i + 1 >= argc) throw std::runtime_error("missing value for " + a);
-                if (a == "--hsm-pass-file") {
-                    opt_hsm_pass = nocturne::cli::SecretPassphrase::read_from_file(argv[++i]);
-                } else {
-                    std::cerr << "WARNING: --hsm-pass is deprecated: other local users can read the "
-                                 "passphrase in the process list, and it stays in shell history. "
-                                 "Use --hsm-pass-file <file|-> or NOCTURNE_HSM_PASSPHRASE instead.\n";
-                    // Taken without a std::string copy; the argv bytes are wiped.
-                    opt_hsm_pass = nocturne::cli::SecretPassphrase::take_from_arg(argv[++i]);
-                }
-            }
-            else                                args.push_back(a);
+        if (globals.audit_log) {
+            audit_log::initialize(globals.audit_log, globals.audit_sign_key,
+                                  globals.audit_anchor, globals.audit_worm_dir);
         }
 
-        if (opt_audit_log) audit_log::initialize(opt_audit_log, opt_audit_sign_key, opt_audit_anchor, opt_audit_worm_dir);
-
         if (args.empty()) { usage(); return 1; }
-        std::string cmd = args[0];
+        const std::string& cmd = args[0];
 
         if (cmd == "gen-receiver") {
             if (args.size() < 2) { usage(); return 1; }
@@ -425,13 +389,13 @@ int main(int argc, char** argv) {
         }
 
         if (cmd == "gen-signer") {
-            if (argc < 3) { usage(); return 1; }
-            std::filesystem::path outdir = argv[2];
+            if (args.size() < 2) { usage(); return 1; }
+            const std::filesystem::path outdir{std::move(args[1])};
             std::string sig_str = "ed25519";
-            for (int i = 3; i < argc; ++i) {
-                std::string a = argv[i];
-                if (a == "--sig-type" && i + 1 < argc) {
-                    sig_str = argv[++i];
+            for (std::size_t i = 2; i < args.size(); ++i) {
+                const std::string& a = args[i];
+                if (a == "--sig-type" && i + 1 < args.size()) {
+                    sig_str = std::move(args[++i]);
                 } else {
                     std::cerr << "ERR: unknown gen-signer arg: " << a << "\n";
                     return 1;
@@ -472,30 +436,28 @@ int main(int argc, char** argv) {
 
             // ERROR HANDLING: Comprehensive input validation and error management
             try {
-                for (int i=2; i<argc; ++i) {
-                    const std::string a = argv[i];
+                for (std::size_t i = 1; i < args.size(); ++i) {
+                    const std::string& a = args[i];
 
-                    if (is_global_opt(a)) { cli_next_arg(i, argc, argv, a); continue; }
-
-                    if      (a=="--rx-pk") rxpk = cli_next_arg(i, argc, argv, a);
-                    else if (a=="--sign-hsm-uri") signer_uri = cli_next_arg(i, argc, argv, a);
-                    else if (a=="--aad") aad_str = cli_next_arg(i, argc, argv, a);
+                    if      (a=="--rx-pk") rxpk = cli_next_arg(i, args, a);
+                    else if (a=="--sign-hsm-uri") signer_uri = cli_next_arg(i, args, a);
+                    else if (a=="--aad") aad_str = cli_next_arg(i, args, a);
                     else if (a=="--rotation-id") {
                         try {
-                            rotation_id = static_cast<uint32_t>(std::stoul(cli_next_arg(i, argc, argv, a)));
+                            rotation_id = static_cast<uint32_t>(std::stoul(cli_next_arg(i, args, a)));
                         } catch (const std::exception&) {
                             throw std::runtime_error("invalid rotation-id: must be a positive integer");
                         }
                     }
                     else if (a=="--ratchet") use_ratchet = true;
-                    else if (a=="--kem") kem_str = cli_next_arg(i, argc, argv, a);
-                    else if (a=="--in") in = cli_next_arg(i, argc, argv, a);
-                    else if (a=="--out") out = cli_next_arg(i, argc, argv, a);
-                    else if (a=="--replay-db") replaydb_path = cli_next_arg(i, argc, argv, a);
-                    else if (a=="--mac-key") mac_key_path = cli_next_arg(i, argc, argv, a);
-                    else if (a=="--pqc-sign-key") pqc_sign_key_path = cli_next_arg(i, argc, argv, a);
-                    else if (a=="--pqc-sign-pk") pqc_sign_pk_path = cli_next_arg(i, argc, argv, a);
-                    else if (a=="--pqc-sig-type") pqc_sig_str = cli_next_arg(i, argc, argv, a);
+                    else if (a=="--kem") kem_str = cli_next_arg(i, args, a);
+                    else if (a=="--in") in = cli_next_arg(i, args, a);
+                    else if (a=="--out") out = cli_next_arg(i, args, a);
+                    else if (a=="--replay-db") replaydb_path = cli_next_arg(i, args, a);
+                    else if (a=="--mac-key") mac_key_path = cli_next_arg(i, args, a);
+                    else if (a=="--pqc-sign-key") pqc_sign_key_path = cli_next_arg(i, args, a);
+                    else if (a=="--pqc-sign-pk") pqc_sign_pk_path = cli_next_arg(i, args, a);
+                    else if (a=="--pqc-sig-type") pqc_sig_str = cli_next_arg(i, args, a);
                     else throw std::runtime_error("unknown argument: " + a);
                 }
                 
@@ -563,10 +525,7 @@ int main(int argc, char** argv) {
                         }
 #endif
                         
-                        const std::optional<std::string_view> passphrase =
-                            opt_hsm_pass ? std::optional<std::string_view>{opt_hsm_pass->view()}
-                                         : std::nullopt;
-                        signer = std::make_unique<FileHSM>(hsm_path, passphrase);
+                        signer = std::make_unique<FileHSM>(hsm_path, globals.hsm_passphrase());
                     } else if (signer_uri.rfind("hsm://",0)==0) {
                         // HSM INTEGRATION: PKCS#11 implementation
                         std::string hsm_spec = signer_uri.substr(strlen("hsm://"));
@@ -602,7 +561,7 @@ int main(int argc, char** argv) {
                     return 1;
                 }
             }
-            opt_hsm_pass.reset();  // Only FileHSM needed it: wipe it now.
+            globals.hsm_pass.reset();  // Only FileHSM needed it: wipe it now.
 
             auto pt = read_all(in, MAX_PLAINTEXT_FILE_SIZE);
             nocturne::Bytes aad(aad_str.begin(), aad_str.end());
@@ -684,22 +643,20 @@ int main(int argc, char** argv) {
             std::filesystem::path expect_pqc_pk_path;
             std::string expect_pqc_sig_str;
             std::optional<uint32_t> min_rotation = std::nullopt;
-            for (int i=2; i<argc; ++i) {
-                const std::string a = argv[i];
+            for (std::size_t i = 1; i < args.size(); ++i) {
+                const std::string& a = args[i];
 
-                if (is_global_opt(a)) { cli_next_arg(i, argc, argv, a); continue; }
-
-                if      (a=="--rx-pk") rxpk = cli_next_arg(i, argc, argv, a);
-                else if (a=="--rx-sk") rxsk = cli_next_arg(i, argc, argv, a);
-                else if (a=="--expect-signer") expectpk_path = cli_next_arg(i, argc, argv, a);
+                if      (a=="--rx-pk") rxpk = cli_next_arg(i, args, a);
+                else if (a=="--rx-sk") rxsk = cli_next_arg(i, args, a);
+                else if (a=="--expect-signer") expectpk_path = cli_next_arg(i, args, a);
                 else if (a=="--min-rotation") min_rotation = static_cast<uint32_t>(
-                                                  std::stoul(cli_next_arg(i, argc, argv, a)));
-                else if (a=="--in") in = cli_next_arg(i, argc, argv, a);
-                else if (a=="--out") out = cli_next_arg(i, argc, argv, a);
-                else if (a=="--replay-db") replaydb_path = cli_next_arg(i, argc, argv, a);
-                else if (a=="--mac-key") mac_key_path = cli_next_arg(i, argc, argv, a);
-                else if (a=="--expect-pqc-signer") expect_pqc_pk_path = cli_next_arg(i, argc, argv, a);
-                else if (a=="--pqc-sig-type") expect_pqc_sig_str = cli_next_arg(i, argc, argv, a);
+                                                  std::stoul(cli_next_arg(i, args, a)));
+                else if (a=="--in") in = cli_next_arg(i, args, a);
+                else if (a=="--out") out = cli_next_arg(i, args, a);
+                else if (a=="--replay-db") replaydb_path = cli_next_arg(i, args, a);
+                else if (a=="--mac-key") mac_key_path = cli_next_arg(i, args, a);
+                else if (a=="--expect-pqc-signer") expect_pqc_pk_path = cli_next_arg(i, args, a);
+                else if (a=="--pqc-sig-type") expect_pqc_sig_str = cli_next_arg(i, args, a);
                 else throw std::runtime_error("unknown arg: " + a);
             }
             if (rxpk.empty() || rxsk.empty() || in.empty() || out.empty()) throw std::runtime_error("missing required args");
@@ -798,25 +755,23 @@ int main(int argc, char** argv) {
             uint16_t port = 0;
             bool require_client_cert = false;
 
-            for (int i = 2; i < argc; ++i) {
-                const std::string a = argv[i];
+            for (std::size_t i = 1; i < args.size(); ++i) {
+                const std::string& a = args[i];
 
-                if (is_global_opt(a)) { cli_next_arg(i, argc, argv, a); continue; }
-
-                if      (a=="--host") host = cli_next_arg(i, argc, argv, a);
-                else if (a=="--bind") bind_host = cli_next_arg(i, argc, argv, a);
+                if      (a=="--host") host = cli_next_arg(i, args, a);
+                else if (a=="--bind") bind_host = cli_next_arg(i, args, a);
                 else if (a=="--port") {
-                    const unsigned long v = std::stoul(cli_next_arg(i, argc, argv, a));
+                    const unsigned long v = std::stoul(cli_next_arg(i, args, a));
                     if (v == 0 || v > 65535) throw std::runtime_error("--port out of range (1-65535)");
                     port = static_cast<uint16_t>(v);
                 }
-                else if (a=="--cert") cert = cli_next_arg(i, argc, argv, a);
-                else if (a=="--key") key = cli_next_arg(i, argc, argv, a);
-                else if (a=="--ca") ca = cli_next_arg(i, argc, argv, a);
-                else if (a=="--sni") sni = cli_next_arg(i, argc, argv, a);
+                else if (a=="--cert") cert = cli_next_arg(i, args, a);
+                else if (a=="--key") key = cli_next_arg(i, args, a);
+                else if (a=="--ca") ca = cli_next_arg(i, args, a);
+                else if (a=="--sni") sni = cli_next_arg(i, args, a);
                 else if (a=="--require-client-cert") require_client_cert = true;
-                else if (a=="--in") in = cli_next_arg(i, argc, argv, a);
-                else if (a=="--out") out = cli_next_arg(i, argc, argv, a);
+                else if (a=="--in") in = cli_next_arg(i, args, a);
+                else if (a=="--out") out = cli_next_arg(i, args, a);
                 else throw std::runtime_error("unknown arg: " + a);
             }
             if (port == 0) throw std::runtime_error("missing required argument: --port");
@@ -1170,13 +1125,13 @@ int main(int argc, char** argv) {
         }
 
         if (cmd == "audit-verify") {
-            if (argc < 3) { usage(); return 1; }
-            std::filesystem::path log_path = argv[2];
+            if (args.size() < 2) { usage(); return 1; }
+            const std::filesystem::path log_path{std::move(args[1])};
             std::optional<std::array<uint8_t, crypto_sign_PUBLICKEYBYTES>> expect_pk;
-            for (int i = 3; i < argc; ++i) {
-                std::string a = argv[i];
-                if (a == "--expect-signer" && i + 1 < argc) {
-                    std::filesystem::path pkp = argv[++i];
+            for (std::size_t i = 2; i < args.size(); ++i) {
+                const std::string& a = args[i];
+                if (a == "--expect-signer" && i + 1 < args.size()) {
+                    const std::filesystem::path pkp{std::move(args[++i])};
                     const auto kb = read_all(pkp, MAX_KEY_FILE_SIZE);
                     if (kb.size() != crypto_sign_PUBLICKEYBYTES) {
                         std::cerr << "ERR: --expect-signer pk has wrong size (" << kb.size()
@@ -1208,11 +1163,10 @@ int main(int argc, char** argv) {
 
         if (cmd == "replay-db-init") {
             std::string db_path, key_path;
-            for (int i = 2; i < argc; ++i) {
-                const std::string a = argv[i];
-                if (is_global_opt(a)) { cli_next_arg(i, argc, argv, a); continue; }
-                if      (a == "--replay-db") db_path  = cli_next_arg(i, argc, argv, a);
-                else if (a == "--mac-key")   key_path = cli_next_arg(i, argc, argv, a);
+            for (std::size_t i = 1; i < args.size(); ++i) {
+                const std::string& a = args[i];
+                if      (a == "--replay-db") db_path  = cli_next_arg(i, args, a);
+                else if (a == "--mac-key")   key_path = cli_next_arg(i, args, a);
                 else throw std::runtime_error("unknown argument: " + a);
             }
             if (db_path.empty() || key_path.empty()) {
@@ -1225,7 +1179,7 @@ int main(int argc, char** argv) {
         }
 
         if (cmd == "memory-stats") {
-            if (argc != 2) { usage(); return 1; }
+            if (args.size() != 1) { usage(); return 1; }
             std::cout << "Secure Memory Statistics:\n";
             std::cout << memory_protection::get_stats() << "\n";
             return 0;

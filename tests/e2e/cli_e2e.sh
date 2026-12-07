@@ -104,6 +104,21 @@ pass "unsigned X25519 round trip"
 [ "$(head -c 1 c1.bin | od -An -tu1 | tr -d ' ')" = "4" ] || fail "wire version byte is not 4"
 pass "packets carry wire version 4"
 
+# ---------------------------------------------------------------- global options
+# Global options work before the subcommand as well as after it (NKX-AUD-019).
+"$BIN" --audit-log "$WORK/audit.jsonl" encrypt --rx-pk keys/receiver_x25519_pk.bin \
+    --in msg.txt --out g1.bin >/dev/null || fail "global option before encrypt"
+"$BIN" --audit-log "$WORK/audit.jsonl" decrypt --rx-pk keys/receiver_x25519_pk.bin \
+    --rx-sk keys/receiver_x25519_sk.bin --in g1.bin --out g1.txt >/dev/null \
+    || fail "global option before decrypt"
+cmp -s msg.txt g1.txt || fail "round trip with a leading global option: plaintext mismatch"
+"$BIN" --audit-log "$WORK/audit.jsonl" gen-signer gsig >/dev/null && [ -s gsig/sender_ed25519_sk.bin ] \
+    || fail "global option before gen-signer"
+"$BIN" --audit-log "$WORK/audit.jsonl" memory-stats >/dev/null || fail "global option before memory-stats"
+"$BIN" --tpm-counter tpm.ctr replay-db-init --replay-db tpm.db --mac-key mac.key >/dev/null \
+    && [ -s tpm.db ] && [ -s tpm.ctr ] || fail "--tpm-counter before replay-db-init"
+pass "global options are accepted before the subcommand"
+
 # ---------------------------------------------------------------- header authentication
 # Header layout: 0 version | 1 flags | 2..5 rotation_id | 6..37 eph_pk |
 #                38..61 nonce | 62..69 counter
