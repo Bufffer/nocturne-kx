@@ -110,27 +110,29 @@ constexpr size_t MAX_PLAINTEXT_FILE_SIZE =
 constexpr size_t MAX_KEY_FILE_SIZE = 8 * 1024;
 
 /*
- Nocturne-KX - hardened / near-military prototype v3
- ----------------------------------------------------
- This file extends the earlier prototype with the following practical hardening additions:
+ Nocturne-KX CLI - research prototype
+ ------------------------------------
+ This file is the command-line front end; the protocol code lives in src/.
+ What the CLI provides, and where it stops:
 
- 1) Robust Replay DB: atomic writes, HMAC-protected JSON, anti-rollback version counter.
- 2) Key rotation enforcement + rotation metadata. Rotation metadata can be audited.
- 3) Ratchet scaffolding updated and an example "simple DH ratchet" implemented as an optional
-    feature (NOT a full Double-Ratchet; see notes below).
- 4) HSM/PKCS#11 loader example (stub + PKCS#11 helper wrapper) and integration note.
- 5) CI/test hooks (Catch2 unit test skeleton added in tests/). New GitHub Actions workflow runs
-    sanitizers (ASAN/UBSAN), unit tests, and a fuzzing job skeleton.
- 6) ReplayDB encrypted/MACed and persisted atomically to prevent easy tampering/rollback.
- 7) More defensive coding: strict length checks, fewer implicit casts, and explicit zeroing.
+ 1) Replay DB: XChaCha20-Poly1305-encrypted with a key derived from the MAC
+    key, written to <db>.tmp and renamed over the old file (no fsync). Restoring
+    an older copy is caught only with --tpm-counter, which names a plain
+    counter file in the same trust domain, not a TPM.
+ 2) Key rotation: packets carry a sender-chosen rotation_id that decrypt can
+    floor with --min-rotation. The CLI has no rotation management.
+ 3) --ratchet mixes a second ephemeral DH against the receiver's long-term key;
+    it gives no forward secrecy (NKX-AUD-007). The Double Ratchet in
+    src/double_ratchet.hpp is used only by dr-demo.
+ 4) HSM: hsm:// signs through PKCS#11; file:// is a development FileHSM. Only
+    the Ed25519 signing key can live in an HSM.
+ 5) --audit-log records only replay-DB rollback / counter failures and an
+    optional anchor record, not encrypt or decrypt (NKX-AUD-020).
 
  IMPORTANT SECURITY NOTES:
- - This remains *prototype* code. It is NOT production-ready without formal security audit.
- - For production you MUST: obtain formal specification, peer review, formal verification, and an independent security audit.
- - Replace the simple ratchet with a formal Double Ratchet or Noise-based handshake if you want forward secrecy + post-compromise recovery.
- - Integrate HSMs using validated PKCS#11 modules and ensure private keys never leave secure hardware.
-
- The code compiles with C++23 and libsodium. See README and CI for build/test instructions.
+ - This remains *prototype* code. It is NOT production-ready without an
+   independent security audit.
+ - Packets have no forward secrecy or post-compromise recovery.
 */
 
 // Structured audit logging subsystem moved to src/security/inline/audit_logger.{hpp,cpp}
@@ -233,7 +235,9 @@ static nocturne::pqc::SigType sig_str_to_type(std::string_view s) {
 // Usage message
 static void usage() {
     std::cout <<
-R"(nocturne-kx (C++23, libsodium) - hardened prototype v3
+R"(nocturne-kx (C++23, libsodium, liboqs) - research prototype, not independently audited
+
+Usage: nocturne-kx <subcommand> [args] [global options]
 
 Subcommands:
 
@@ -248,20 +252,25 @@ Subcommands:
       hybrid:            writes sender_hybrid_sig_{pk,sk}.bin (2624B/4960B, Ed25519+ML-DSA-87)
 
   encrypt --rx-pk <file> [--kem x25519|hybrid|mlkem]
-          [--sign-hsm-uri file://<skfile> or hsm://<id>] [--aad <str>] [--rotation-id <n>] [--ratchet]
+          [--sign-hsm-uri file://<skfile> | hsm://<token_label>:<key_label>]
+          [--aad <str>] [--rotation-id <n>] [--ratchet]
           [--pqc-sign-key <file> --pqc-sign-pk <file> --pqc-sig-type ed25519|hybrid|mldsa]
-          --in <pt> --out <pkt> [--replay-db <path>] [--mac-key <file>]
+          --in <pt> --out <pkt> [--replay-db <path> --mac-key <file>]
+      The default KEM is x25519, which is not post-quantum.
       --pqc-sign-key uses the FLAG_HAS_PQC_SIG path (variable-length signature),
       --pqc-sign-pk is its matching public key (bound into the packet),
       orthogonal to --sign-hsm-uri's classical Ed25519 path. Combine
-      --kem hybrid + --pqc-sig-type hybrid for full PQ-resistant E2E.
+      --kem hybrid + --pqc-sig-type hybrid for post-quantum confidentiality
+      and signatures. A receiver that pins only --expect-signer needs the
+      classical --sign-hsm-uri signature.
 
   decrypt --rx-pk <file> --rx-sk <file> [--expect-signer <file>] [--min-rotation <n>]
           [--expect-pqc-signer <pk-file> --pqc-sig-type ed25519|hybrid|mldsa]
-          --in <pkt> --out <pt> [--replay-db <path>] [--mac-key <file>]
+          --in <pkt> --out <pt> [--replay-db <path> --mac-key <file>]
       KEM mode is auto-detected from the packet header. The rx-pk/rx-sk file
       sizes must match the mode: 32B for X25519, 1600B/3200B for hybrid,
-      1568B/3168B for mlkem.
+      1568B/3168B for mlkem. Without --expect-signer / --expect-pqc-signer
+      the sender is not authenticated, and --replay-db is refused.
 
   tls-send --host <h> --port <n> --in <pkt>
            [--ca <pem>] [--sni <name>] [--cert <pem> --key <pem>]
@@ -282,25 +291,36 @@ Subcommands:
       enforces mTLS against the --ca bundle.
 
   self-test
-      -> Runs a suite of self-tests to verify basic functionality.
+      -> Quick check of the classical path: X25519/Ed25519 key generation,
+         key derivation, one X25519 packet round trip, an Ed25519 signature
+         and a replay-DB store/read. ML-KEM, ML-DSA, HSMs and TLS are not
+         exercised. Creates and deletes test_replaydb.bin and
+         test_mac_key.bin in the current directory.
 
   security-check
-      -> Performs a basic security check of the application.
+      -> Prints the libsodium version, checks that the RNG returns non-zero
+         bytes, checks the permissions of ./receiver_x25519_sk.bin and
+         ./sender_ed25519_sk.bin if they exist, and lists which of the
+         environment variables nocturne-kx reads are set.
 
   audit-log
-      -> Displays a summary of security features and recommendations.
+      -> Prints a fixed summary of features, warnings and recommendations.
+         It does not read any audit log (see audit-verify).
 
   audit-verify <log-path> [--expect-signer <pk-file>]
       -> Walks the JSONL audit log written by --audit-log, recomputes the
          BLAKE2b hash chain, and (if records are signed) verifies the
-         per-record Ed25519 signatures. Exits 0 on full integrity,
-         non-zero with line numbers + reasons on the first failure.
+         per-record Ed25519 signatures. Exits 0 if every record verifies,
+         3 otherwise, with line numbers and reasons. It does not detect
+         records cut from the end or an emptied log, and without
+         --expect-signer a rewritten log may carry its own signing key.
 
   replay-db-init --replay-db <path> --mac-key <file>
       -> Creates an empty replay DB. Required once before --replay-db is used:
          encrypt/decrypt refuse a missing DB rather than restart every replay
-         counter at zero. Refuses to overwrite an existing DB, and with
-         --tpm-counter refuses while the counter shows earlier history.
+         counter at zero. The MAC key is an existing 32-byte file that you
+         create, e.g. from /dev/urandom. Refuses to overwrite an existing DB,
+         and with --tpm-counter refuses while the counter shows earlier history.
          A DB written with --tpm-counter is bound to it: every later
          encrypt/decrypt must pass the same --tpm-counter.
 
@@ -314,26 +334,42 @@ Subcommands:
       -> Demonstrates authenticated handshake (initiator/responder) and derives session keys.
 
 Global options (before or after the subcommand):
-  --audit-log <path>  --audit-sign-key <file>  --audit-anchor <file>
-  --audit-worm-dir <dir>  --tpm-counter <file>
-  --hsm-pass-file <file|->
-      Passphrase for an NCHSM2-encrypted FileHSM key: the first line of the
-      file ('-' reads standard input). Without it, NOCTURNE_HSM_PASSPHRASE
-      is used.
-  --hsm-pass <passphrase>
-      Deprecated: other local users can read it in the process list.
+  --audit-log <path>        Append to a hash-chained JSONL log. Only replay-DB
+                            rollback / counter failures and the --audit-anchor
+                            record are logged; encrypt and decrypt are not.
+  --audit-sign-key <file>   Raw 64-byte Ed25519 secret key; each record is signed.
+                            A file of any other size is ignored (log unsigned).
+  --audit-anchor <file>     Log the file's bytes once per run as an ANCHOR record.
+  --audit-worm-dir <dir>    Also write each record to <dir> and clear its owner
+                            write bit. Not write-once storage: the owner can undo it.
+  --tpm-counter <file>      Plain file holding a monotonic counter for replay-DB
+                            rollback detection. Not a TPM: whoever can replace
+                            the DB can usually replace this file too.
+  --hsm-pass-file <file|->  Passphrase for an NCHSM2-encrypted FileHSM key: the
+                            first line of the file ('-' reads standard input).
+                            Without it, NOCTURNE_HSM_PASSPHRASE is used.
+  --hsm-pass <str>          Deprecated: other local users can read it in the
+                            process list. Prefer --hsm-pass-file.
 
 Limits: plaintext input up to 1048560 bytes (1 MiB minus the 16-byte tag),
 packet files up to 2 MiB, key files up to 8 KiB. Larger files are refused
 before they are read.
 
 Notes:
- - Secret keys: gen-receiver and gen-signer create them readable by the
+ - Replay DB: --replay-db needs --mac-key and a DB created once with
+   replay-db-init. decrypt also needs a pinned signer. The sender needs its
+   own replay DB for counters that survive restarts; without one it uses a
+   strictly increasing clock counter (microseconds since the Unix epoch).
+ - Ratchet: --ratchet mixes in a second ephemeral DH against the receiver's
+   long-term key. It gives no forward secrecy (NKX-AUD-007), and packets have
+   none either way.
+ - HSM: hsm:// signs through PKCS#11 (PKCS11_LIB, NOCTURNE_HSM_PIN); file:// is
+   a development FileHSM. Only the Ed25519 signing key can live in an HSM.
+   NOCTURNE_HSM_FIPS=1 is a reported label; no FIPS mode is enforced.
+ - Keys: gen-receiver and gen-signer create secret keys readable by the
    current user only (mode 0600; on Windows an owner-only ACL).
- - Replay DB: if provided, the DB path will be used and protected with a MAC key (preferably stored in HSM).
- - Ratchet: this implements a simple DH-based mixing step. Real Double Ratchet needed for full security guarantees.
- - HSM: use hsm:// in a real deployment and implement a PKCS#11 wrapper; a FileHSM is provided only for demos.
- - CI: see .github/workflows/cmake.yml for sanitizer, unit-tests and fuzzing job skeletons.
+ - Exit status: 0 on success, non-zero on failure (audit-verify: 3 when the
+   chain does not verify).
 )";
 }
 
@@ -890,7 +926,7 @@ int main(int argc, char** argv) {
             auto client_tx = nocturne::derive_tx_key_client(alice.pk, alice.sk, bob.pk);
             auto server_rx = nocturne::derive_rx_key_server(alice.pk, bob.pk, bob.sk);
             if (client_tx.has_value() && server_rx.has_value() && *client_tx == *server_rx) {
-                std::cout << "    ✓ Key derivation\n";
+                std::cout << "    ✓ X25519 key derivation (client TX == server RX)\n";
             } else {
                 throw std::runtime_error("key derivation failed");
             }
@@ -903,7 +939,7 @@ int main(int argc, char** argv) {
                 nocturne::EncryptOptions{.aad = test_aad}));
             auto decrypted = cli_unwrap(nocturne::decrypt_packet(bob.pk, bob.sk, encrypted));
             if (decrypted == test_pt) {
-                std::cout << "    ✓ Encryption/decryption\n";
+                std::cout << "    ✓ X25519 packet encrypt/decrypt\n";
             } else {
                 throw std::runtime_error("encryption/decryption failed");
             }
@@ -913,13 +949,13 @@ int main(int argc, char** argv) {
             nocturne::Bytes test_msg = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
             auto sig = nocturne::ed25519_sign(test_msg, ed25519_kp.sk);
             if (nocturne::ed25519_verify(test_msg, ed25519_kp.pk, sig)) {
-                std::cout << "    ✓ Digital signatures\n";
+                std::cout << "    ✓ Ed25519 sign/verify\n";
             } else {
                 throw std::runtime_error("digital signature verification failed");
             }
             
             // Test replay protection
-            std::cout << "  Testing replay protection...\n";
+            std::cout << "  Testing replay DB storage...\n";
             std::filesystem::path test_db = "test_replaydb.bin";
             std::filesystem::path test_key = "test_mac_key.bin";
             
@@ -932,7 +968,7 @@ int main(int argc, char** argv) {
             ReplayDB test_rdb(test_db, test_key, std::nullopt, nocturne::ReplayDbOpen::CreateNew);
             test_rdb.set("test_key", 42);
             if (test_rdb.get("test_key") == 42) {
-                std::cout << "    ✓ Replay protection\n";
+                std::cout << "    ✓ Replay DB create/store/read (replay rejection is not tested here)\n";
             } else {
                 throw std::runtime_error("replay protection failed");
             }
@@ -941,7 +977,7 @@ int main(int argc, char** argv) {
             std::filesystem::remove(test_db);
             std::filesystem::remove(test_key);
             
-            std::cout << "All tests passed! ✓\n";
+            std::cout << "All tests passed! ✓ (classical path only: ML-KEM, ML-DSA, HSMs and TLS are not exercised)\n";
             return 0;
         }
 
@@ -1070,13 +1106,13 @@ int main(int argc, char** argv) {
             bool has_entropy = false;
             for (const auto b : random_bytes) if (b != 0) { has_entropy = true; break; }
             if (has_entropy) {
-                std::cout << "    ✓ Secure random number generation\n";
+                std::cout << "    ✓ randombytes_buf returned non-zero bytes (not a quality test)\n";
             } else {
                 std::cout << "    ⚠ Warning: Random number generation may not be secure\n";
             }
             
             // Check file permissions (if keys exist)
-            std::cout << "  Checking file permissions...\n";
+            std::cout << "  Checking file permissions (two default key names, current directory only)...\n";
             std::vector<std::string> key_files = {
                 "receiver_x25519_sk.bin",
                 "sender_ed25519_sk.bin"
@@ -1091,15 +1127,19 @@ int main(int argc, char** argv) {
                     } else {
                         std::cout << "    ⚠ Warning: " << key_file << " has insecure permissions\n";
                     }
+                } else {
+                    std::cout << "    ℹ " << key_file << " not found here (not checked)\n";
                 }
             }
-            
+
             // Check environment variables
             std::cout << "  Checking environment variables...\n";
-            const char* sensitive_vars[] = {"HSM_PIN", "HSM_SO_PIN", "NOCTURNE_SECRET_KEY"};
+            // The variables nocturne-kx actually reads (PKCS#11 adapter, FileHSM).
+            const char* sensitive_vars[] = {"PKCS11_LIB", "NOCTURNE_HSM_PIN",
+                                            "NOCTURNE_HSM_PASSPHRASE", "NOCTURNE_HSM_FIPS"};
             for (const auto& var : sensitive_vars) {
                 if (std::getenv(var)) {
-                    std::cout << "    ✓ " << var << " is set\n";
+                    std::cout << "    ℹ " << var << " is set\n";
                 } else {
                     std::cout << "    ℹ " << var << " is not set (may be optional)\n";
                 }

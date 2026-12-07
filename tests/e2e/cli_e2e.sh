@@ -58,6 +58,25 @@ pass "dr-demo exchanges and verifies messages"
 "$BIN" hs-demo >/dev/null 2>&1 || fail "hs-demo"
 pass "hs-demo completes"
 
+# ---------------------------------------------------------------- CLI text (NKX-AUD-027)
+# usage(), self-test and security-check must not claim more than the code does.
+"$BIN" help >usage.out 2>&1 || true   # usage exits 1 by design
+grep -qi "no forward secrecy" usage.out || fail "usage must say --ratchet gives no forward secrecy"
+grep -qi "not a TPM" usage.out || fail "usage must say --tpm-counter is a plain file"
+grep -qi "simple DH-based mixing step" usage.out && fail "usage still describes --ratchet as a ratchet"
+pass "usage describes --ratchet and --tpm-counter as they are"
+
+"$BIN" self-test >selftest.out 2>&1 || { cat selftest.out; fail "self-test exit code"; }
+grep -qi "ML-KEM, ML-DSA, HSMs and TLS are not exercised" selftest.out \
+    || fail "self-test must say what it does not cover"
+pass "self-test states its coverage"
+
+NOCTURNE_HSM_PIN=0000 "$BIN" security-check >seccheck.out 2>&1 || fail "security-check exit code"
+grep -q "NOCTURNE_HSM_PIN is set" seccheck.out \
+    || fail "security-check must report the PIN variable the PKCS#11 adapter reads"
+grep -q "HSM_SO_PIN" seccheck.out && fail "security-check reports a variable nothing reads"
+pass "security-check reports the environment variables nocturne-kx reads"
+
 # ---------------------------------------------------------------- keys
 "$BIN" gen-receiver keys >/dev/null
 "$BIN" gen-signer keys >/dev/null
