@@ -321,8 +321,56 @@ private:
     std::string key_label_;              // Guarded by key_cache_.mutex once constructed.
     std::atomic<bool> initialized_{false};
     std::atomic<bool> authenticated_{false};
-    bool owns_cryptoki_ = false;         // Our C_Initialize call succeeded; we finalise.
     bool require_fips_ = true;
+
+    // Cryptoki state belongs to the process, not to one PKCS11HSM. Each
+    // module counts its users process-wide; C_Finalize runs when the last one
+    // goes, and only if a PKCS11HSM initialised it. Finalising whenever the
+    // instance that happened to call C_Initialize died broke every other
+    // instance using the same module (auditor, Phase 2e).
+    struct CryptokiUsers {
+        std::size_t users             = 0;
+        bool        initialized_by_us = false;
+    };
+    // Leaked on purpose: instances with static storage may outlive any
+    // function-local static map.
+    static std::mutex& cryptoki_mutex() {
+        static auto* m = new std::mutex;
+        return *m;
+    }
+    static std::unordered_map<const CK_FUNCTION_LIST*, CryptokiUsers>& cryptoki_users() {
+        static auto* users = new std::unordered_map<const CK_FUNCTION_LIST*, CryptokiUsers>;
+        return *users;
+    }
+
+    void acquire_cryptoki() {
+        std::lock_guard<std::mutex> lock(cryptoki_mutex());
+        CryptokiUsers& entry = cryptoki_users()[functions_];
+        if (entry.users == 0) {
+            // The session pool calls the module from several threads.
+            CK_C_INITIALIZE_ARGS init_args{};
+            init_args.flags = CKF_OS_LOCKING_OK;
+            const CK_RV rv = functions_->C_Initialize(&init_args);
+            if (rv != CKR_OK && rv != CKR_CRYPTOKI_ALREADY_INITIALIZED) {
+                cryptoki_users().erase(functions_);
+                throw HSMError("C_Initialize failed");
+            }
+            // Already initialised by something else in this process: that
+            // code owns it, so never finalise it from here.
+            entry.initialized_by_us = (rv == CKR_OK);
+        }
+        ++entry.users;
+    }
+
+    void release_cryptoki() noexcept {
+        std::lock_guard<std::mutex> lock(cryptoki_mutex());
+        const auto it = cryptoki_users().find(functions_);
+        if (it == cryptoki_users().end()) return;
+        if (--it->second.users == 0) {
+            if (it->second.initialized_by_us) functions_->C_Finalize(nullptr);
+            cryptoki_users().erase(it);
+        }
+    }
 
     // Session pool for high throughput
     struct SessionPool {
@@ -673,24 +721,19 @@ public:
             throw HSMError("Failed to load PKCS#11 library: " + library_path);
         }
 
-        // Initialize PKCS#11 for concurrent use: the session pool calls the
-        // module from several threads.
-        CK_C_INITIALIZE_ARGS init_args{};
-        init_args.flags = CKF_OS_LOCKING_OK;
-        CK_RV rv = functions_->C_Initialize(&init_args);
-        if (rv != CKR_OK && rv != CKR_CRYPTOKI_ALREADY_INITIALIZED) {
+        // Initialize PKCS#11 (process-wide reference count per module).
+        try {
+            acquire_cryptoki();
+        } catch (...) {
             unload_library();
-            throw HSMError("C_Initialize failed");
+            throw;
         }
-        // Only whoever initialised Cryptoki may finalise it. Another component
-        // (or a second PKCS11HSM) in this process may still be using it.
-        owns_cryptoki_ = (rv == CKR_OK);
 
         // Find slot
         try {
             slot_id_ = find_slot_by_token(token_label);
         } catch (...) {
-            if (owns_cryptoki_) functions_->C_Finalize(nullptr);
+            release_cryptoki();
             unload_library();
             throw;
         }
@@ -699,7 +742,7 @@ public:
         try {
             initialize_session_pool();
         } catch (...) {
-            if (owns_cryptoki_) functions_->C_Finalize(nullptr);
+            release_cryptoki();
             unload_library();
             throw;
         }
@@ -724,9 +767,9 @@ public:
             functions_->C_CloseSession(session);
         }
 
-        // Finalize PKCS#11, but only if we initialised it.
-        if (functions_ && owns_cryptoki_) {
-            functions_->C_Finalize(nullptr);
+        // Drop our use of the module; the last PKCS11HSM finalises it.
+        if (functions_) {
+            release_cryptoki();
         }
 
         unload_library();

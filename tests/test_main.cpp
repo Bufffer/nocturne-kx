@@ -754,6 +754,46 @@ TEST_CASE("PKCS11HSM round-trips against SoftHSM2", "[softhsm]") {
     }
 }
 
+TEST_CASE("PKCS11HSM: destroying the instance that initialised Cryptoki keeps others working",
+          "[softhsm]") {
+    // Cryptoki is per process. The first instance used to call C_Finalize in
+    // its destructor even while a second instance was still using the module.
+    nocturne::check_sodium();
+    const char* lib = std::getenv("PKCS11_LIB");
+    if (!lib || lib[0] == '\0') {
+        SKIP("PKCS11_LIB env var not set — skipping SoftHSM integration test");
+    }
+    const char* token_env = std::getenv("NOCTURNE_HSM_TOKEN");
+    const std::string token_label = token_env && token_env[0] ? token_env : "nocturne-test";
+    const char* pin_env = std::getenv("NOCTURNE_HSM_PIN");
+    const std::string pin_value = pin_env && pin_env[0] ? pin_env : "1234";
+
+    std::optional<nocturne::hsm::PKCS11HSM> first;
+    first.emplace(lib, token_label, "nocturne-it-key", false);  // Initialises Cryptoki.
+    std::string pin1 = pin_value;
+    REQUIRE(first->authenticate(pin1));
+
+    nocturne::hsm::PKCS11HSM second(lib, token_label, "nocturne-it-key", false);
+    std::string pin2 = pin_value;
+    REQUIRE(second.authenticate(pin2));
+
+    first.reset();  // Must not finalise the module under `second`.
+
+    REQUIRE(second.is_healthy());
+    REQUIRE(second.generate_random(16).size() == 16);
+    std::array<uint8_t, 6> r{};
+    randombytes_buf(r.data(), r.size());
+    std::string label = "nocturne-it-refcount-";
+    for (auto b : r) { label += "0123456789abcdef"[b >> 4]; label += "0123456789abcdef"[b & 15]; }
+    second.generate_key(label, "Ed25519", nocturne::hsm::KeyPolicy{});
+    const auto pk = second.get_public_key();
+    REQUIRE(pk.has_value());
+    const std::string msg = "after the first instance is gone";
+    const auto sig = second.sign({reinterpret_cast<const uint8_t*>(msg.data()), msg.size()});
+    REQUIRE(crypto_sign_verify_detached(sig.data(), reinterpret_cast<const uint8_t*>(msg.data()),
+                                        msg.size(), pk->data()) == 0);
+}
+
 TEST_CASE("Audit log verify_chain", "[audit]") {
     nocturne::check_sodium();
     namespace fs = std::filesystem;
