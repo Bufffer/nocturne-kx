@@ -266,6 +266,12 @@ inline CtxPtr make_server_ctx(const TlsConfig& cfg) {
     CtxPtr ctx(SSL_CTX_new(TLS_server_method()));
     if (!ctx) throw std::runtime_error(openssl_last_error("SSL_CTX_new server"));
     apply_tls13_only(ctx.get());
+    // No TLS 1.3 session tickets: nothing here resumes sessions. A server
+    // that sends tickets writes after the client's Finished; if the client
+    // has already closed, its stack answers with RST and the server's
+    // SSL_accept fails with SSL_ERROR_SYSCALL (short-lived connections were
+    // lost, most often on Windows).
+    SSL_CTX_set_num_tickets(ctx.get(), 0);
 
     if (cfg.cert_pem_path.empty() || cfg.key_pem_path.empty()) {
         throw std::runtime_error("TLS server requires cert + key PEM paths");
