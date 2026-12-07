@@ -41,7 +41,7 @@ AEAD, signing, replay-DB write, and audit-log entry into a transaction.
 | `src/security/siem_connector.hpp`    | Syslog/CEF/LEEF formatters + UDP/TCP/TLS sinks.                                   |
 | `src/transport.hpp`                  | Frame protocol, `NEGOTIATE/DATA/ACK/NAK/CLOSE` + `MemoryTransport`.               |
 | `src/tcp_tls_transport.hpp`          | OpenSSL TLS 1.3 sibling to `MemoryTransport`; optional mTLS.                       |
-| `src/handshake.hpp`                  | SIGMA 3-message handshake; Ed25519 ID + X25519 ephemeral; `TrustStore`.            |
+| `src/handshake.hpp`                  | Handshake v2 (SIGMA-I style): identities bound into the transcript, MAC key confirmation; `TrustStore`. |
 | `src/double_ratchet.hpp`             | Signal DR (per-direction chains, MAX_SKIP=1000, transactional decrypt, NDR2 state). |
 | `src/core/side_channel.{hpp,cpp}`    | `secure_zero_memory`, branchless `ct_select`, `clflush`.                           |
 

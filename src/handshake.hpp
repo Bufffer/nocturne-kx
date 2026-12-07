@@ -1,26 +1,61 @@
 #pragma once
 
+/// @file handshake.hpp
+/// @brief Mutually authenticated X25519 key agreement (handshake v2,
+///        SIGMA-I style) between two pinned Ed25519 identities.
+///
+/// Wire format:
+///   I -> R : Hello1 = eph_pk_i                          (32 B)
+///   R -> I : Hello2 = eph_pk_r || sig_r || mac_r        (32 + 64 + 32 = 128 B)
+///   I -> R : Hello3 = sig_i || mac_i                    (64 + 32 = 96 B)
+///
+/// Derivation:
+///   th    = BLAKE2b-256("NOCTURNE-HS-V2" || u32le(|prologue|) || prologue
+///                       || id_pk_I || id_pk_R || eph_pk_i || eph_pk_r)
+///   prk   = BLAKE2b-256(key = X25519(eph_sk, peer_eph_pk), msg = th)
+///   k_i2r, k_r2i, km_i, km_r = crypto_kdf_derive_from_key(prk, 1..4, "NKXHS002")
+///   sig_X = Ed25519(sk_X, "NOCTURNE-HS-V2/X" || th)         X in {I, R}
+///   mac_X = HMAC-SHA-512-256(km_X, "NOCTURNE-HS-V2/X" || th)
+///
+/// Both identities go into the transcript, so each signature also states
+/// whom the signer believes it is talking to. A responder that expects some
+/// other initiator signs a transcript that the real initiator refuses. The
+/// MAC proves possession of the session key. Together they close the
+/// identity-misbinding (unknown key-share) attack of v1, where the transcript
+/// covered only the ephemerals and a third trusted identity could claim
+/// another party's session (NKX-AUD-009).
+///
+/// Session keys are readable only once the handshake is complete. The
+/// handshake objects are neither copyable nor movable, so the secrets they
+/// hold are never duplicated; their destructors wipe every secret.
+
 #include <array>
 #include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <optional>
+#include <sstream>
 #include <stdexcept>
 #include <string>
-#include <vector>
-#include <cstring>
-#include <fstream>
-#include <sstream>
+#include <string_view>
 #include <unordered_map>
-#include <filesystem>
+#include <utility>
+#include <vector>
 
 #include <sodium.h>
 
 namespace nocturne {
 namespace handshake {
 
-using Bytes = std::vector<uint8_t>;
+using Bytes       = std::vector<uint8_t>;
+using IdentityPk  = std::array<uint8_t, crypto_sign_PUBLICKEYBYTES>;
+using EphemeralPk = std::array<uint8_t, crypto_kx_PUBLICKEYBYTES>;
+using SessionKey  = std::array<uint8_t, crypto_aead_xchacha20poly1305_ietf_KEYBYTES>;
+using Transcript  = std::array<uint8_t, 32>;
 
 struct Ed25519KeyPair {
-    std::array<uint8_t, crypto_sign_PUBLICKEYBYTES> pk{};
+    IdentityPk                                      pk{};
     std::array<uint8_t, crypto_sign_SECRETKEYBYTES> sk{};
 };
 
@@ -37,12 +72,12 @@ public:
         try { load(); } catch (...) {}
     }
 
-    void set(const std::string& label, const std::array<uint8_t, crypto_sign_PUBLICKEYBYTES>& pk) {
+    void set(const std::string& label, const IdentityPk& pk) {
         store_[label] = pk;
         persist();
     }
 
-    std::optional<std::array<uint8_t, crypto_sign_PUBLICKEYBYTES>> get(const std::string& label) const {
+    std::optional<IdentityPk> get(const std::string& label) const {
         auto it = store_.find(label);
         if (it == store_.end()) return std::nullopt;
         return it->second;
@@ -55,7 +90,7 @@ public:
 
 private:
     std::filesystem::path path_;
-    std::unordered_map<std::string, std::array<uint8_t, crypto_sign_PUBLICKEYBYTES>> store_;
+    std::unordered_map<std::string, IdentityPk> store_;
 
     [[nodiscard]] static std::string to_hex(const uint8_t* p, size_t n) {
         static const char* hex = "0123456789abcdef";
@@ -91,7 +126,7 @@ private:
             if (pos == std::string::npos) continue;
             std::string label = line.substr(0, pos);
             std::string hex = line.substr(pos+1);
-            std::array<uint8_t, crypto_sign_PUBLICKEYBYTES> pk{};
+            IdentityPk pk{};
             if (from_hex(hex, pk.data(), pk.size())) store_[label] = pk;
         }
     }
@@ -112,196 +147,348 @@ private:
     }
 };
 
-// Handshake messages
+// ---------------------------------------------------------------------------
+// Messages
+// ---------------------------------------------------------------------------
+
 struct Hello1 {
-    std::array<uint8_t, crypto_kx_PUBLICKEYBYTES> eph_pk_i{};
+    EphemeralPk eph_pk_i{};
 };
 
 struct Hello2 {
-    std::array<uint8_t, crypto_kx_PUBLICKEYBYTES> eph_pk_r{};
-    std::array<uint8_t, crypto_sign_BYTES> sig_r{}; // Ed25519(signature over transcript)
+    EphemeralPk                                 eph_pk_r{};
+    std::array<uint8_t, crypto_sign_BYTES>      sig_r{};  ///< Ed25519 over "…/R" || th
+    std::array<uint8_t, crypto_auth_BYTES>      mac_r{};  ///< Key confirmation by R
 };
 
 struct Hello3 {
-    std::array<uint8_t, crypto_sign_BYTES> sig_i{}; // Ed25519(signature over transcript)
+    std::array<uint8_t, crypto_sign_BYTES>      sig_i{};  ///< Ed25519 over "…/I" || th
+    std::array<uint8_t, crypto_auth_BYTES>      mac_i{};  ///< Key confirmation by I
 };
 
-// Serialization helpers
-inline Bytes serialize(const Hello1& m){ return Bytes(m.eph_pk_i.begin(), m.eph_pk_i.end()); }
-inline Bytes serialize(const Hello2& m){ Bytes b; b.insert(b.end(), m.eph_pk_r.begin(), m.eph_pk_r.end()); b.insert(b.end(), m.sig_r.begin(), m.sig_r.end()); return b; }
-inline Bytes serialize(const Hello3& m){ return Bytes(m.sig_i.begin(), m.sig_i.end()); }
+inline constexpr std::size_t kHello1Size = crypto_kx_PUBLICKEYBYTES;
+inline constexpr std::size_t kHello2Size = crypto_kx_PUBLICKEYBYTES + crypto_sign_BYTES + crypto_auth_BYTES;
+inline constexpr std::size_t kHello3Size = crypto_sign_BYTES + crypto_auth_BYTES;
 
-inline Hello1 parse_hello1(const Bytes& b){ if (b.size()!=crypto_kx_PUBLICKEYBYTES) throw std::runtime_error("Hello1 size"); Hello1 m; std::memcpy(m.eph_pk_i.data(), b.data(), m.eph_pk_i.size()); return m; }
-inline Hello2 parse_hello2(const Bytes& b){ if (b.size()!=crypto_kx_PUBLICKEYBYTES+crypto_sign_BYTES) throw std::runtime_error("Hello2 size"); Hello2 m; std::memcpy(m.eph_pk_r.data(), b.data(), m.eph_pk_r.size()); std::memcpy(m.sig_r.data(), b.data()+m.eph_pk_r.size(), m.sig_r.size()); return m; }
-inline Hello3 parse_hello3(const Bytes& b){ if (b.size()!=crypto_sign_BYTES) throw std::runtime_error("Hello3 size"); Hello3 m; std::memcpy(m.sig_i.data(), b.data(), m.sig_i.size()); return m; }
+namespace detail {
 
-// Transcript helper
-inline std::array<uint8_t, 32> compute_transcript_hash(const std::array<uint8_t, crypto_kx_PUBLICKEYBYTES>& eph_i,
-                                                       const std::array<uint8_t, crypto_kx_PUBLICKEYBYTES>& eph_r,
-                                                       const std::string& prologue = "") {
-    std::array<uint8_t, 32> h{};
-    crypto_generichash_state st; crypto_generichash_init(&st, nullptr, 0, h.size());
-    const char* ctx = "NOCTURNE-HS-V1"; crypto_generichash_update(&st, reinterpret_cast<const unsigned char*>(ctx), std::strlen(ctx));
-    if (!prologue.empty()) crypto_generichash_update(&st, reinterpret_cast<const unsigned char*>(prologue.data()), prologue.size());
-    crypto_generichash_update(&st, eph_i.data(), eph_i.size());
-    crypto_generichash_update(&st, eph_r.data(), eph_r.size());
-    crypto_generichash_final(&st, h.data(), h.size());
-    return h;
+template <typename Array>
+void append(Bytes& out, const Array& a) { out.insert(out.end(), a.begin(), a.end()); }
+
+template <typename Array>
+std::size_t take(const Bytes& in, std::size_t off, Array& a) {
+    std::memcpy(a.data(), in.data() + off, a.size());
+    return off + a.size();
 }
 
-// Key derivation helper for session keys
-inline void derive_session_keys(const std::array<uint8_t, crypto_scalarmult_BYTES>& shared,
-                                const std::array<uint8_t, 32>& transcript_hash,
-                                bool initiator,
-                                std::array<uint8_t, crypto_aead_xchacha20poly1305_ietf_KEYBYTES>& tx,
-                                std::array<uint8_t, crypto_aead_xchacha20poly1305_ietf_KEYBYTES>& rx) {
-    std::array<uint8_t, crypto_aead_xchacha20poly1305_ietf_KEYBYTES> kbase{};
-    // Mix shared || transcript -> base key
-    Bytes seed; seed.insert(seed.end(), shared.begin(), shared.end()); seed.insert(seed.end(), transcript_hash.begin(), transcript_hash.end());
-    if (crypto_generichash(kbase.data(), kbase.size(), seed.data(), seed.size(), reinterpret_cast<const unsigned char*>("nocturne-hs-base"), sizeof("nocturne-hs-base")-1) != 0)
-        throw std::runtime_error("hs base kdf failed");
+}  // namespace detail
 
-    auto derive = [&](const char* info, std::array<uint8_t, crypto_aead_xchacha20poly1305_ietf_KEYBYTES>& out){
-        if (crypto_generichash(out.data(), out.size(), kbase.data(), kbase.size(), reinterpret_cast<const unsigned char*>(info), std::strlen(info)) != 0)
-            throw std::runtime_error("hs kdf failed");
-    };
+inline Bytes serialize(const Hello1& m) { return Bytes(m.eph_pk_i.begin(), m.eph_pk_i.end()); }
 
-    // Two directional keys derived from the same base. Both roles derive
-    // the SAME pair, then assign them to tx/rx by role so the initiator's tx
-    // equals the responder's rx and vice versa. The previous role-keyed
-    // labels (init-tx/init-rx vs resp-tx/resp-rx) produced four distinct
-    // keys, so initiator.tx never matched responder.rx and a bidirectional
-    // channel keyed on them could not decrypt.
-    std::array<uint8_t, crypto_aead_xchacha20poly1305_ietf_KEYBYTES> k_i2r{}; // initiator -> responder
-    std::array<uint8_t, crypto_aead_xchacha20poly1305_ietf_KEYBYTES> k_r2i{}; // responder -> initiator
-    derive("nocturne-hs-i2r", k_i2r);
-    derive("nocturne-hs-r2i", k_r2i);
-    if (initiator) {
-        tx = k_i2r;
-        rx = k_r2i;
-    } else {
-        tx = k_r2i;
-        rx = k_i2r;
+inline Bytes serialize(const Hello2& m) {
+    Bytes b; b.reserve(kHello2Size);
+    detail::append(b, m.eph_pk_r); detail::append(b, m.sig_r); detail::append(b, m.mac_r);
+    return b;
+}
+
+inline Bytes serialize(const Hello3& m) {
+    Bytes b; b.reserve(kHello3Size);
+    detail::append(b, m.sig_i); detail::append(b, m.mac_i);
+    return b;
+}
+
+inline Hello1 parse_hello1(const Bytes& b) {
+    if (b.size() != kHello1Size) throw std::runtime_error("Hello1 size");
+    Hello1 m; detail::take(b, 0, m.eph_pk_i); return m;
+}
+
+inline Hello2 parse_hello2(const Bytes& b) {
+    if (b.size() != kHello2Size) throw std::runtime_error("Hello2 size");
+    Hello2 m;
+    std::size_t off = detail::take(b, 0, m.eph_pk_r);
+    off = detail::take(b, off, m.sig_r);
+    detail::take(b, off, m.mac_r);
+    return m;
+}
+
+inline Hello3 parse_hello3(const Bytes& b) {
+    if (b.size() != kHello3Size) throw std::runtime_error("Hello3 size");
+    Hello3 m;
+    const std::size_t off = detail::take(b, 0, m.sig_i);
+    detail::take(b, off, m.mac_i);
+    return m;
+}
+
+// ---------------------------------------------------------------------------
+// Transcript, key schedule, signatures and key confirmation
+// ---------------------------------------------------------------------------
+
+/// Transcript hash. The identities are listed in role order (initiator,
+/// responder) whichever side computes it.
+inline Transcript compute_transcript_hash(std::string_view prologue,
+                                          const IdentityPk& id_pk_initiator,
+                                          const IdentityPk& id_pk_responder,
+                                          const EphemeralPk& eph_pk_i,
+                                          const EphemeralPk& eph_pk_r) {
+    static constexpr std::string_view kLabel = "NOCTURNE-HS-V2";
+    if (prologue.size() > 0xFFFFFFFFu) throw std::invalid_argument("handshake prologue too long");
+    const auto plen = static_cast<std::uint32_t>(prologue.size());
+    const std::array<uint8_t, 4> plen_le = {
+        static_cast<uint8_t>(plen), static_cast<uint8_t>(plen >> 8),
+        static_cast<uint8_t>(plen >> 16), static_cast<uint8_t>(plen >> 24)};
+
+    Transcript th{};
+    crypto_generichash_state st;
+    crypto_generichash_init(&st, nullptr, 0, th.size());
+    crypto_generichash_update(&st, reinterpret_cast<const unsigned char*>(kLabel.data()), kLabel.size());
+    crypto_generichash_update(&st, plen_le.data(), plen_le.size());
+    crypto_generichash_update(&st, reinterpret_cast<const unsigned char*>(prologue.data()), prologue.size());
+    crypto_generichash_update(&st, id_pk_initiator.data(), id_pk_initiator.size());
+    crypto_generichash_update(&st, id_pk_responder.data(), id_pk_responder.size());
+    crypto_generichash_update(&st, eph_pk_i.data(), eph_pk_i.size());
+    crypto_generichash_update(&st, eph_pk_r.data(), eph_pk_r.size());
+    crypto_generichash_final(&st, th.data(), th.size());
+    return th;
+}
+
+namespace detail {
+
+/// Fixed-size secret buffer wiped when it goes out of scope.
+template <std::size_t N>
+struct Secret {
+    std::array<uint8_t, N> v{};
+    Secret() = default;
+    Secret(const Secret&)            = delete;
+    Secret& operator=(const Secret&) = delete;
+    ~Secret() { sodium_memzero(v.data(), v.size()); }
+};
+
+enum class Role : char { Initiator = 'I', Responder = 'R' };
+
+/// "NOCTURNE-HS-V2/<role>" || th: what each side signs and MACs.
+inline std::array<uint8_t, 16 + 32> role_message(Role role, const Transcript& th) {
+    static constexpr std::string_view kPrefix = "NOCTURNE-HS-V2/";
+    static_assert(kPrefix.size() == 15);
+    std::array<uint8_t, 16 + 32> m{};
+    std::memcpy(m.data(), kPrefix.data(), kPrefix.size());
+    m[15] = static_cast<uint8_t>(role);
+    std::memcpy(m.data() + 16, th.data(), th.size());
+    return m;
+}
+
+struct KeySchedule {
+    Secret<crypto_aead_xchacha20poly1305_ietf_KEYBYTES> i2r;   // initiator -> responder
+    Secret<crypto_aead_xchacha20poly1305_ietf_KEYBYTES> r2i;   // responder -> initiator
+    Secret<crypto_auth_KEYBYTES>                        mac_i;  // initiator's key confirmation
+    Secret<crypto_auth_KEYBYTES>                        mac_r;  // responder's key confirmation
+};
+
+/// X25519 + BLAKE2b key schedule. Every intermediate (shared secret, prk)
+/// lives in a wiped stack buffer; nothing touches the heap.
+inline void derive_keys(const std::array<uint8_t, crypto_kx_SECRETKEYBYTES>& eph_sk,
+                        const EphemeralPk& peer_eph_pk,
+                        const Transcript& th,
+                        KeySchedule& out) {
+    Secret<crypto_scalarmult_BYTES> shared;
+    if (crypto_scalarmult(shared.v.data(), eph_sk.data(), peer_eph_pk.data()) != 0) {
+        throw std::runtime_error("handshake: invalid peer ephemeral key");
     }
-    // Wipe every intermediate derived from the shared secret; only the
-    // caller's tx/rx outputs survive this function.
-    sodium_memzero(seed.data(), seed.size());
-    sodium_memzero(kbase.data(), kbase.size());
-    sodium_memzero(k_i2r.data(), k_i2r.size());
-    sodium_memzero(k_r2i.data(), k_r2i.size());
+    Secret<crypto_kdf_KEYBYTES> prk;
+    if (crypto_generichash(prk.v.data(), prk.v.size(), th.data(), th.size(),
+                           shared.v.data(), shared.v.size()) != 0) {
+        throw std::runtime_error("handshake: key derivation failed");
+    }
+    static constexpr char kCtx[crypto_kdf_CONTEXTBYTES + 1] = "NKXHS002";
+    if (crypto_kdf_derive_from_key(out.i2r.v.data(),   out.i2r.v.size(),   1, kCtx, prk.v.data()) != 0 ||
+        crypto_kdf_derive_from_key(out.r2i.v.data(),   out.r2i.v.size(),   2, kCtx, prk.v.data()) != 0 ||
+        crypto_kdf_derive_from_key(out.mac_i.v.data(), out.mac_i.v.size(), 3, kCtx, prk.v.data()) != 0 ||
+        crypto_kdf_derive_from_key(out.mac_r.v.data(), out.mac_r.v.size(), 4, kCtx, prk.v.data()) != 0) {
+        throw std::runtime_error("handshake: key derivation failed");
+    }
 }
 
+inline std::array<uint8_t, crypto_sign_BYTES> sign(Role role, const Transcript& th,
+                                                   const std::array<uint8_t, crypto_sign_SECRETKEYBYTES>& sk) {
+    const auto m = role_message(role, th);
+    std::array<uint8_t, crypto_sign_BYTES> sig{};
+    crypto_sign_detached(sig.data(), nullptr, m.data(), m.size(), sk.data());
+    return sig;
+}
+
+[[nodiscard]] inline bool verify(Role role, const Transcript& th,
+                                 const std::array<uint8_t, crypto_sign_BYTES>& sig,
+                                 const IdentityPk& pk) {
+    const auto m = role_message(role, th);
+    return crypto_sign_verify_detached(sig.data(), m.data(), m.size(), pk.data()) == 0;
+}
+
+inline std::array<uint8_t, crypto_auth_BYTES> mac(Role role, const Transcript& th,
+                                                  const Secret<crypto_auth_KEYBYTES>& key) {
+    const auto m = role_message(role, th);
+    std::array<uint8_t, crypto_auth_BYTES> tag{};
+    crypto_auth(tag.data(), m.data(), m.size(), key.v.data());
+    return tag;
+}
+
+[[nodiscard]] inline bool mac_ok(Role role, const Transcript& th,
+                                 const std::array<uint8_t, crypto_auth_BYTES>& tag,
+                                 const Secret<crypto_auth_KEYBYTES>& key) {
+    const auto m = role_message(role, th);
+    return crypto_auth_verify(tag.data(), m.data(), m.size(), key.v.data()) == 0;
+}
+
+}  // namespace detail
+
+// ---------------------------------------------------------------------------
 // Initiator role
+// ---------------------------------------------------------------------------
+
 class InitiatorHandshake {
 public:
-    InitiatorHandshake(const Ed25519KeyPair& id, const std::array<uint8_t, crypto_sign_PUBLICKEYBYTES>& expected_responder_id_pk,
-                       const std::string& prologue = "")
-        : id_(id), responder_id_pk_(expected_responder_id_pk), prologue_(prologue) {
-        crypto_kx_keypair(eph_pk_i_.data(), eph_sk_i_.data());
+    InitiatorHandshake(const Ed25519KeyPair& id, const IdentityPk& expected_responder_id_pk,
+                       std::string prologue = "")
+        : id_(id), responder_id_pk_(expected_responder_id_pk), prologue_(std::move(prologue)) {
+        crypto_kx_keypair(eph_pk_i_.data(), eph_sk_i_.v.data());
     }
+
+    InitiatorHandshake(const InitiatorHandshake&)            = delete;
+    InitiatorHandshake& operator=(const InitiatorHandshake&) = delete;
 
     Hello1 create_hello1() const { Hello1 h{}; h.eph_pk_i = eph_pk_i_; return h; }
 
-    // Returns Hello3 and derives tx/rx keys
+    /// Verify the responder and return Hello3. Throws on any failure; the
+    /// object is then unusable.
     Hello3 process_hello2(const Hello2& h2) {
-        auto th = compute_transcript_hash(eph_pk_i_, h2.eph_pk_r, prologue_);
-        // Verify responder signature over transcript hash
-        if (crypto_sign_verify_detached(h2.sig_r.data(), th.data(), th.size(), responder_id_pk_.data()) != 0)
+        if (state_ != State::AwaitingHello2) throw std::logic_error("handshake: unexpected Hello2");
+        state_ = State::Failed;  // Until proven otherwise.
+
+        const Transcript th = compute_transcript_hash(prologue_, id_.pk, responder_id_pk_,
+                                                      eph_pk_i_, h2.eph_pk_r);
+        if (!detail::verify(detail::Role::Responder, th, h2.sig_r, responder_id_pk_)) {
             throw std::runtime_error("handshake: responder signature verify failed");
-        // Compute shared
-        std::array<uint8_t, crypto_scalarmult_BYTES> shared{};
-        if (crypto_scalarmult(shared.data(), eph_sk_i_.data(), h2.eph_pk_r.data()) != 0)
-            throw std::runtime_error("handshake: scalarmult failed (init)");
-        derive_session_keys(shared, th, true, tx_key_, rx_key_);
-        sodium_memzero(shared.data(), shared.size());
-        // Produce initiator signature
+        }
+        detail::KeySchedule ks;
+        detail::derive_keys(eph_sk_i_.v, h2.eph_pk_r, th, ks);
+        sodium_memzero(eph_sk_i_.v.data(), eph_sk_i_.v.size());  // Ephemeral is spent.
+        if (!detail::mac_ok(detail::Role::Responder, th, h2.mac_r, ks.mac_r)) {
+            throw std::runtime_error("handshake: responder key confirmation failed");
+        }
+
         Hello3 h3{};
-        crypto_sign_detached(h3.sig_i.data(), nullptr, th.data(), th.size(), id_.sk.data());
-        complete_ = true;
+        h3.sig_i = detail::sign(detail::Role::Initiator, th, id_.sk);
+        h3.mac_i = detail::mac(detail::Role::Initiator, th, ks.mac_i);
+        tx_key_.v = ks.i2r.v;
+        rx_key_.v = ks.r2i.v;
+        state_ = State::Complete;
         return h3;
     }
 
-    bool is_complete() const { return complete_; }
-    std::array<uint8_t, crypto_aead_xchacha20poly1305_ietf_KEYBYTES> tx_key() const { return tx_key_; }
-    std::array<uint8_t, crypto_aead_xchacha20poly1305_ietf_KEYBYTES> rx_key() const { return rx_key_; }
+    bool is_complete() const { return state_ == State::Complete; }
 
-    // Wipe the ephemeral secret, the derived session keys, and our copy
-    // of the long-term identity secret key when the exchange is torn down.
-    ~InitiatorHandshake() {
-        sodium_memzero(eph_sk_i_.data(), eph_sk_i_.size());
-        sodium_memzero(tx_key_.data(), tx_key_.size());
-        sodium_memzero(rx_key_.data(), rx_key_.size());
-        sodium_memzero(id_.sk.data(), id_.sk.size());
-    }
+    /// Session keys, by reference so the secret is not duplicated; valid
+    /// until this object is destroyed. Throw std::logic_error until the
+    /// handshake is complete.
+    const SessionKey& tx_key() const { require_complete(); return tx_key_.v; }
+    const SessionKey& rx_key() const { require_complete(); return rx_key_.v; }
+
+    // Wipe the identity secret key copy (the other secrets wipe themselves).
+    ~InitiatorHandshake() { sodium_memzero(id_.sk.data(), id_.sk.size()); }
 
 private:
-    Ed25519KeyPair id_{};
-    std::array<uint8_t, crypto_sign_PUBLICKEYBYTES> responder_id_pk_{};
-    std::string prologue_{};
-    std::array<uint8_t, crypto_kx_PUBLICKEYBYTES> eph_pk_i_{};
-    std::array<uint8_t, crypto_kx_SECRETKEYBYTES> eph_sk_i_{};
-    std::array<uint8_t, crypto_aead_xchacha20poly1305_ietf_KEYBYTES> tx_key_{};
-    std::array<uint8_t, crypto_aead_xchacha20poly1305_ietf_KEYBYTES> rx_key_{};
-    bool complete_{false};
+    enum class State { AwaitingHello2, Complete, Failed };
+
+    void require_complete() const {
+        if (state_ != State::Complete) throw std::logic_error("handshake: keys requested before completion");
+    }
+
+    Ed25519KeyPair                                       id_{};
+    IdentityPk                                           responder_id_pk_{};
+    std::string                                          prologue_{};
+    EphemeralPk                                          eph_pk_i_{};
+    detail::Secret<crypto_kx_SECRETKEYBYTES>             eph_sk_i_{};
+    detail::Secret<crypto_aead_xchacha20poly1305_ietf_KEYBYTES> tx_key_{};
+    detail::Secret<crypto_aead_xchacha20poly1305_ietf_KEYBYTES> rx_key_{};
+    State                                                state_{State::AwaitingHello2};
 };
 
+// ---------------------------------------------------------------------------
 // Responder role
+// ---------------------------------------------------------------------------
+
 class ResponderHandshake {
 public:
-    ResponderHandshake(const Ed25519KeyPair& id, const std::array<uint8_t, crypto_sign_PUBLICKEYBYTES>& expected_initiator_id_pk,
-                       const std::string& prologue = "")
-        : id_(id), initiator_id_pk_(expected_initiator_id_pk), prologue_(prologue) {}
+    ResponderHandshake(const Ed25519KeyPair& id, const IdentityPk& expected_initiator_id_pk,
+                       std::string prologue = "")
+        : id_(id), initiator_id_pk_(expected_initiator_id_pk), prologue_(std::move(prologue)) {}
+
+    ResponderHandshake(const ResponderHandshake&)            = delete;
+    ResponderHandshake& operator=(const ResponderHandshake&) = delete;
 
     Hello2 process_hello1(const Hello1& h1) {
-        crypto_kx_keypair(eph_pk_r_.data(), eph_sk_r_.data());
-        auto th = compute_transcript_hash(h1.eph_pk_i, eph_pk_r_, prologue_);
-        // Sign transcript
-        Hello2 h2{}; h2.eph_pk_r = eph_pk_r_;
-        crypto_sign_detached(h2.sig_r.data(), nullptr, th.data(), th.size(), id_.sk.data());
-        // Compute shared and derive keys (responder perspective)
-        std::array<uint8_t, crypto_scalarmult_BYTES> shared{};
-        if (crypto_scalarmult(shared.data(), eph_sk_r_.data(), h1.eph_pk_i.data()) != 0)
-            throw std::runtime_error("handshake: scalarmult failed (resp)");
-        derive_session_keys(shared, th, false, tx_key_, rx_key_);
-        sodium_memzero(shared.data(), shared.size());
-        seen_hello1_ = h1;
+        if (state_ != State::AwaitingHello1) throw std::logic_error("handshake: unexpected Hello1");
+        state_ = State::Failed;  // Until proven otherwise.
+
+        EphemeralPk eph_pk_r{};
+        detail::Secret<crypto_kx_SECRETKEYBYTES> eph_sk_r;
+        crypto_kx_keypair(eph_pk_r.data(), eph_sk_r.v.data());
+
+        th_ = compute_transcript_hash(prologue_, initiator_id_pk_, id_.pk, h1.eph_pk_i, eph_pk_r);
+        detail::KeySchedule ks;
+        detail::derive_keys(eph_sk_r.v, h1.eph_pk_i, th_, ks);
+
+        Hello2 h2{};
+        h2.eph_pk_r = eph_pk_r;
+        h2.sig_r    = detail::sign(detail::Role::Responder, th_, id_.sk);
+        h2.mac_r    = detail::mac(detail::Role::Responder, th_, ks.mac_r);
+        // Held until finalize(); readable only after the initiator is verified.
+        tx_key_.v       = ks.r2i.v;
+        rx_key_.v       = ks.i2r.v;
+        initiator_mac_.v = ks.mac_i.v;
+        state_ = State::AwaitingHello3;
         return h2;
     }
 
+    /// Verify the initiator. Throws on any failure; the object is then unusable.
     void finalize(const Hello3& h3) {
-        if (!seen_hello1_.has_value()) throw std::runtime_error("handshake: missing hello1");
-        auto th = compute_transcript_hash(seen_hello1_->eph_pk_i, eph_pk_r_, prologue_);
-        if (crypto_sign_verify_detached(h3.sig_i.data(), th.data(), th.size(), initiator_id_pk_.data()) != 0)
+        if (state_ != State::AwaitingHello3) throw std::logic_error("handshake: unexpected Hello3");
+        state_ = State::Failed;  // Until proven otherwise.
+        if (!detail::verify(detail::Role::Initiator, th_, h3.sig_i, initiator_id_pk_)) {
             throw std::runtime_error("handshake: initiator signature verify failed");
-        complete_ = true;
+        }
+        if (!detail::mac_ok(detail::Role::Initiator, th_, h3.mac_i, initiator_mac_)) {
+            throw std::runtime_error("handshake: initiator key confirmation failed");
+        }
+        sodium_memzero(initiator_mac_.v.data(), initiator_mac_.v.size());
+        state_ = State::Complete;
     }
 
-    bool is_complete() const { return complete_; }
-    std::array<uint8_t, crypto_aead_xchacha20poly1305_ietf_KEYBYTES> tx_key() const { return tx_key_; }
-    std::array<uint8_t, crypto_aead_xchacha20poly1305_ietf_KEYBYTES> rx_key() const { return rx_key_; }
+    bool is_complete() const { return state_ == State::Complete; }
 
-    // Wipe the ephemeral secret, the derived session keys, and our copy
-    // of the long-term identity secret key when the exchange is torn down.
-    ~ResponderHandshake() {
-        sodium_memzero(eph_sk_r_.data(), eph_sk_r_.size());
-        sodium_memzero(tx_key_.data(), tx_key_.size());
-        sodium_memzero(rx_key_.data(), rx_key_.size());
-        sodium_memzero(id_.sk.data(), id_.sk.size());
-    }
+    /// Session keys, by reference so the secret is not duplicated; valid
+    /// until this object is destroyed. Throw std::logic_error until the
+    /// handshake is complete.
+    const SessionKey& tx_key() const { require_complete(); return tx_key_.v; }
+    const SessionKey& rx_key() const { require_complete(); return rx_key_.v; }
+
+    // Wipe the identity secret key copy (the other secrets wipe themselves).
+    ~ResponderHandshake() { sodium_memzero(id_.sk.data(), id_.sk.size()); }
 
 private:
-    Ed25519KeyPair id_{};
-    std::array<uint8_t, crypto_sign_PUBLICKEYBYTES> initiator_id_pk_{};
-    std::string prologue_{};
-    std::array<uint8_t, crypto_kx_PUBLICKEYBYTES> eph_pk_r_{};
-    std::array<uint8_t, crypto_kx_SECRETKEYBYTES> eph_sk_r_{};
-    std::optional<Hello1> seen_hello1_{};
-    std::array<uint8_t, crypto_aead_xchacha20poly1305_ietf_KEYBYTES> tx_key_{};
-    std::array<uint8_t, crypto_aead_xchacha20poly1305_ietf_KEYBYTES> rx_key_{};
-    bool complete_{false};
+    enum class State { AwaitingHello1, AwaitingHello3, Complete, Failed };
+
+    void require_complete() const {
+        if (state_ != State::Complete) throw std::logic_error("handshake: keys requested before completion");
+    }
+
+    Ed25519KeyPair                                       id_{};
+    IdentityPk                                           initiator_id_pk_{};
+    std::string                                          prologue_{};
+    Transcript                                           th_{};
+    detail::Secret<crypto_aead_xchacha20poly1305_ietf_KEYBYTES> tx_key_{};
+    detail::Secret<crypto_aead_xchacha20poly1305_ietf_KEYBYTES> rx_key_{};
+    detail::Secret<crypto_auth_KEYBYTES>                 initiator_mac_{};
+    State                                                state_{State::AwaitingHello1};
 };
 
 } // namespace handshake
 } // namespace nocturne
-
-

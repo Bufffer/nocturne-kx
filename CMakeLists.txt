@@ -422,6 +422,21 @@ if(BUILD_TESTS)
         )
         add_test(NAME double-ratchet-test COMMAND double-ratchet-test)
 
+        # Handshake v2 (SIGMA-I style): key agreement, identity binding
+        # (NKX-AUD-009), key confirmation and tamper resistance.
+        add_executable(handshake-test
+            tests/protocol/test_handshake.cpp
+        )
+        target_link_libraries(handshake-test PRIVATE
+            Catch2::Catch2WithMain
+            ${SODIUM_LIBRARIES}
+        )
+        target_include_directories(handshake-test PRIVATE
+            ${SODIUM_INCLUDE_DIRS}
+            ${CMAKE_CURRENT_SOURCE_DIR}/src
+        )
+        add_test(NAME handshake-test COMMAND handshake-test)
+
         # Packet v4 header authentication + replay-DB semantics, exercised
         # through the production encrypt/decrypt entry points.
         add_executable(packet-security-test
