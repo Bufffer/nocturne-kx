@@ -1,12 +1,14 @@
 ---
 title: audit-verify
-description: Walk a JSONL audit log; recompute the BLAKE2b hash chain, verify Ed25519 per-record signatures.
+description: Walk a JSONL audit log written by --audit-log; recompute the BLAKE2b hash chain and verify per-record Ed25519 signatures.
 ---
 
 # `audit-verify`
 
-Validates an audit log written by any `--audit-log` invocation.
-Reports the first chain break (with seq number) or a clean head hash.
+Validates an audit log written by `--audit-log` (the CLI's inline
+format). Reports every chain or signature error it finds, with line
+numbers. See the [audit guide](../guide/audit) for the record format and
+for what the log records in the first place.
 
 ## Synopsis
 
@@ -19,69 +21,77 @@ nocturne-kx audit-verify <log-path> [--expect-signer <pk-file>]
 | Argument            | Description |
 |---------------------|-------------|
 | `&lt;log-path&gt;`        | JSONL file written by `--audit-log`. |
-| `--expect-signer`   | Optional Ed25519 PK to pin. With this, every record's `sig` field must verify against this key; mismatches are reported per-record. |
+| `--expect-signer`   | Optional 32-byte Ed25519 public key file. With it, every record must carry a signature by this key; unsigned records and other keys are errors. Without it, a signed record is checked against the `pub` key it carries itself. |
 
 ## Examples
 
 ### Plain chain verification
 
 ```bash
-nocturne-kx audit-verify /var/log/nocturne/audit.log
-# ok: 247 records verified
-# chain head: deca...f00d
+nocturne-kx audit-verify /var/log/nocturne/audit.jsonl
+# Audit chain verification
+#   file:             "/var/log/nocturne/audit.jsonl"
+#   records checked:  3
+#   ok:               yes
 ```
 
 ### Chain + signer pinning
 
 ```bash
-nocturne-kx audit-verify /var/log/nocturne/audit.log \
+nocturne-kx audit-verify /var/log/nocturne/audit.jsonl \
   --expect-signer /etc/nocturne/auditor_pk.bin
-# ok: 247 records verified, all Ed25519 signatures match
-# chain head: deca...f00d
 ```
 
 ### Tampered log
 
 ```bash
-# attacker rewrote record 78
-sed -i '78s/.*/{"ts":"forged","seq":78,"op":"DECRYPT",...}/' audit.log
+# change the subject of record 2
+sed -i '2s/"sub":"TSA"/"sub":"XSA"/' audit.jsonl
 
-nocturne-kx audit-verify /var/log/nocturne/audit.log
-# fail: chain break at seq=78
-# expected prev_hash=a1b2..ef10
-# actual   prev_hash=0000..0000
-# exit 1
+nocturne-kx audit-verify audit.jsonl
+# Audit chain verification
+#   file:             "audit.jsonl"
+#   records checked:  3
+#   ok:               NO
+#   first failure:    line 2
+#   errors:
+#     line 2: hash mismatch (record tampered)
+# (exit 3)
 ```
 
-Only the first failure is shown; up to 16 follow-on errors are
-captured for diagnostics but truncated to keep stderr usable.
+Up to 32 errors are listed.
 
-## What gets canonicalised
+## What gets hashed
 
-The chain hash is computed over a deterministic byte serialisation:
+Each line is parsed field by field; the hash is recomputed over a byte
+string, not over the JSON text:
 
-- JSON keys sorted lexicographically.
-- Whitespace stripped between values.
-- UTF-8 throughout.
+```
+hash = BLAKE2b-256(prev || u64le(ts) || u8(sev) || 0x00 || cat || 0x00 || sub || 0x00 || msg)
+```
 
-This means the on-disk pretty-printed form can be re-pretty-printed
-without breaking the chain, but content changes (adding a field,
-modifying a value) break it deterministically.
+Each record's `prev` must equal the previous record's `hash`, and the
+first record's `prev` must be all zeros. The parser expects the exact
+single-line layout the logger writes, so re-formatting the JSON (for
+example pretty-printing it) breaks verification.
 
-## Two different formats
+## Limits
 
-The CLI's inline `audit_log::AuditLogger` (legacy) and the enterprise
-`nocturne::security::AuditLogger` write subtly different canonical
-forms. `audit-verify` accepts both, it sniffs the first record's
-shape to pick the right canonicaliser.
+`audit-verify` does not detect:
 
-Bridging the two formats is a tracked cleanup item; in the meantime,
-the user-facing CLI is always the inline format.
+- records removed from the end of the log, or an empty log (no signed
+  chain head or record count exists);
+- a rewritten unsigned log (the chain is an unkeyed hash);
+- a log re-signed with another key when `--expect-signer` is not given.
+
+It reads only the CLI's inline format. The separate
+`nocturne::security::AuditLogger` format has its own `verify_chain()`.
 
 ## Exit codes
 
 | Code | Meaning |
 |------|---------|
-| 0    | Chain verified end-to-end; all signatures match (if pinned). |
-| 1    | Chain break or signature mismatch. |
-| 2    | File missing, malformed JSON, or pinned-signer file invalid. |
+| 0    | Every record verified (and matched `--expect-signer`, if given). |
+| 1    | Missing `&lt;log-path&gt;` or unknown argument. |
+| 2    | `--expect-signer` file missing or not 32 bytes. |
+| 3    | Verification failed, or the log file could not be opened. |

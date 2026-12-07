@@ -1,8 +1,9 @@
 /// @file audit_logger.hpp
 /// @brief In-process audit logger with BLAKE2b hash chaining, optional
-///        Ed25519 signing per record, optional WORM directory mirror,
-///        and a verify_chain() free function that re-checks integrity
-///        from a JSONL file.
+///        Ed25519 signing per record, an optional mirror directory (each
+///        copy's owner-write bit cleared; not WORM storage), and a
+///        verify_chain() free function that re-checks integrity from a
+///        JSONL file.
 ///
 /// **Scope.** This is the *inline* audit logger the CLI consumes when
 /// `--audit-log <path>` is supplied. It is distinct from the enterprise
@@ -29,8 +30,11 @@
 ///
 /// **Hash chain**: `hash[N] = BLAKE2b-256(prev[N] || u64_le(ts) || u8(sev)
 /// || 0 || cat || 0 || sub || 0 || msg)`. The first record's `prev` is
-/// 32 zero bytes. Tampering with any record breaks the chain at that
-/// line; verify_chain reports the line number.
+/// 32 zero bytes. Changing or removing a record in the middle breaks the
+/// chain at that line; verify_chain reports the line number. Records cut
+/// from the end, an empty file and a rewritten unsigned log are NOT
+/// detected: nothing signs the chain head or the record count
+/// (NKX-AUD-020).
 ///
 /// @par Thread safety
 ///   AuditLogger::log is protected by an internal mutex; concurrent
@@ -118,9 +122,10 @@ class AuditLogger {
     ///                    as the chain's anchor record on startup
     ///                    (typically an RFC 3161 TSA token). nullopt →
     ///                    no anchor.
-    /// @param worm_dir    Append-only directory; each record is also
-    ///                    written as a per-file copy with owner-write
-    ///                    bit cleared. nullopt → no WORM mirror.
+    /// @param worm_dir    Mirror directory; each record is also written
+    ///                    as a per-file copy with the owner-write bit
+    ///                    cleared (the owner can restore it, so this is
+    ///                    not write-once). nullopt → no mirror.
     explicit AuditLogger(const std::optional<std::filesystem::path>& path,
                          const std::optional<std::filesystem::path>& key_path,
                          const std::optional<std::filesystem::path>& anchor_file,

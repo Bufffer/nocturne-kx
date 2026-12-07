@@ -24,7 +24,7 @@ C++23 cryptographic communication toolkit. libsodium + optional liboqs (ML-KEM-1
 - Sensitive memory: `nocturne::side_channel::secure_zero_memory` on every exit path (RAII guard). No cache flushes, fences or random delays: they protect nothing (NKX-AUD-018).
 - Constant-time comparison: `nocturne::side_channel::constant_time_compare`.
 - File-encrypted Ed25519 SK: `NCHSM2` magic header + Argon2id-derived AEAD; passphrase via `NOCTURNE_HSM_PASSPHRASE` env var.
-- Audit log: JSONL, BLAKE2b-256 hash chain in `<logfile>.chain`, optional Ed25519 sig per record, optional WORM directory.
+- Audit log: JSONL, BLAKE2b-256 hash chain (head in `<logfile>.chain`), optional Ed25519 sig per record, optional mirror directory (owner-write bit cleared; not WORM). The CLI logs only ReplayDB rollback/counter failures + an optional anchor, and `audit-verify` misses tail truncation (NKX-AUD-020).
 - ReplayDB on-disk format: `[8B version|MSB=encryption-flag][24B nonce][4B ct_len][AEAD ct]`. AAD = plaintext version.
 
 ## Active roadmap

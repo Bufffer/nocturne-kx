@@ -39,7 +39,7 @@ const features: Feature[] = [
   },
   {
     title: 'Hash-chained audit log',
-    body: 'BLAKE2b chain + per-record Ed25519 signatures + optional WORM directory. verify_chain replays the whole history.',
+    body: 'BLAKE2b chain + optional per-record Ed25519 signatures. Records only replay-DB rollback events today; truncation is not detected.',
     href: './guide/audit',
     iconPath:
       'M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Zm0 0v6h6M9 13h6M9 17h6',
@@ -68,11 +68,11 @@ const features: Feature[] = [
   <section class="nx-features">
     <header class="nx-features__header">
       <h2 class="nx-features__title">
-        Six primitives. One binary. Audit-trail by default.
+        Six primitives. One binary.
       </h2>
       <p class="nx-features__sub">
-        Nocturne-KX folds modern cryptography into the operational shape of a Unix tool.
-        text in, ciphertext out, every operation hash-chained.
+        Nocturne-KX folds modern cryptography into the operational shape of a Unix tool:
+        text in, ciphertext out, one invocation per message.
       </p>
     </header>
 

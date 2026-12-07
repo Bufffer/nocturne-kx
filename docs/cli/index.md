@@ -40,10 +40,10 @@ in a prescan before subcommand dispatch.
 
 | Flag                       | Effect                                                  |
 |----------------------------|---------------------------------------------------------|
-| `--audit-log &lt;path&gt;`       | Append every CLI action to this JSONL audit log.        |
-| `--audit-sign-key &lt;path&gt;`  | Ed25519 SK file used to sign each audit record.         |
-| `--audit-anchor &lt;path&gt;`    | External anchor blob (e.g. TSA token) per record.       |
-| `--audit-worm-dir &lt;dir&gt;`   | Mirror each record to `&lt;dir&gt;/&lt;seq&gt;.json` (WORM).        |
+| `--audit-log &lt;path&gt;`       | Append to this hash-chained JSONL log. Only replay-DB rollback / counter-file failures and the anchor record are logged, not encrypt or decrypt. Give the path a directory part (`./audit.jsonl`): a bare file name is silently not written. See the [audit guide](../guide/audit). |
+| `--audit-sign-key &lt;path&gt;`  | Raw 64-byte Ed25519 SK file used to sign each audit record. Any other size, or a missing file, is ignored and the log stays unsigned. |
+| `--audit-anchor &lt;path&gt;`    | Logs the file's bytes (e.g. a TSA token) once per run as an `ANCHOR` record. |
+| `--audit-worm-dir &lt;dir&gt;`   | Also writes each record to `&lt;dir&gt;/&lt;ts&gt;-&lt;hash prefix&gt;.json` and clears the owner-write bit. Not write-once: the owner can undo it. |
 | `--tpm-counter &lt;path&gt;`     | Bind the replay DB counter to a TPM-backed counter.     |
 | `--hsm-pass-file &lt;file&gt;`   | Passphrase for `NCHSM2`-encrypted FileHSM secret keys: the first line of the file; `-` reads stdin. |
 | `--hsm-pass &lt;string&gt;`      | Deprecated. The same passphrase from argv, which other local users can read; prints a warning. |

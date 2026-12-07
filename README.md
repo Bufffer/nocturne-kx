@@ -19,7 +19,7 @@ The library ships as a single static binary with no runtime dependencies beyond 
 
 **Bidirectional replay protection.** Per-session monotonic counters stored in an on-disk encrypted database. The counter file is AEAD-authenticated and written atomically via `rename(2)`, so a crash mid-write doesn't silently roll back replay state. A second decrypt of the same packet returns `ReplayDetected` and exits 2.
 
-**Hash-chained audit log.** Every encrypt and decrypt writes a JSONL record whose BLAKE2b-256 hash is chained to the previous entry. Records can be Ed25519-signed per-entry. `audit-verify` checks the entire chain in a single pass.
+**Hash-chained audit log (limited).** With `--audit-log`, the CLI appends JSONL records whose BLAKE2b-256 hash is chained to the previous entry, optionally Ed25519-signed per record, and `audit-verify` checks the chain. Today it records only replay-DB rollback and counter-file failures plus an optional anchor record: encrypt and decrypt are not logged. Verification does not detect records cut from the end, and an unsigned log can be rewritten (NKX-AUD-020). See the [audit guide](https://bufffer.github.io/nocturne-kx/guide/audit).
 
 **SIGMA-style handshake and Double Ratchet (library only).** The handshake layer runs a 3-message SIGMA-I style exchange (Ed25519 identities bound into a BLAKE2b transcript, X25519 ephemerals, MAC key confirmation). The separate Signal-style Double Ratchet has a DH ratchet, per-direction chains and a skipped-key store capped at 1000 entries. Neither is wired to the packet layer or the CLI beyond `hs-demo` and `dr-demo`. Packets themselves have no forward secrecy: they are encrypted to the receiver's long-term key, and `--ratchet` does not change that (NKX-AUD-007).
 
@@ -129,10 +129,12 @@ cat plaintext
 **Audit chain verification**
 
 ```bash
-./build/nocturne-kx audit-verify ./audit.log \
+./build/nocturne-kx audit-verify ./logs/audit.jsonl \
   --expect-signer ./keys/auditor_pk.bin
-# ok: 247 records verified
-# chain head: 7f3a...c4d2
+# Audit chain verification
+#   file:             "./logs/audit.jsonl"
+#   records checked:  3
+#   ok:               yes
 ```
 
 

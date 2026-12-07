@@ -56,6 +56,7 @@ Claims that the code did not back were corrected (NKX-AUD-027). Entries in the 1
 - **No FIPS mode (NKX-AUD-023):** `-DENABLE_FIPS=ON` only defined `NOCTURNE_FIPS_MODE`, which no code read, while the build summary printed "FIPS mode: ON". The option is gone; passing it now prints a CMake warning, and the Dockerfile no longer sets it. PKCS11HSM's `require_fips` (and `NOCTURNE_HSM_FIPS`) is documented as what it is: a label that `get_status()` reports, never enforced. PKCS#11 v2.40 has no standard FIPS token flag to check.
 - **Hybrid KEM combiner (NKX-AUD-008):** the docs called it an "SP 800-56C R2" (HKDF-SHA-256) combiner. It is a project-specific keyed-BLAKE2b hash over both shared secrets that does not bind the KEM ciphertexts or public keys; packets bind the ciphertext through the AEAD associated data, stand-alone `HybridKEM` users must do it themselves. The docs now give the real construction and labels, the 1601-byte hybrid ciphertext, and the real CLI defaults (`--kem x25519`, no PQC signature; hybrid is recommended, not default). A hybrid PQC signature does not satisfy a receiver that pins only `--expect-signer`.
 - **`--ratchet` gives no forward secrecy (NKX-AUD-007):** the docs and `EncryptOptions::use_ratchet` promised forward secrecy, and the root SECURITY.md listed "forward secrecy via Double Ratchet". The extra DH is with the receiver's same long-term key, and the Double Ratchet is not wired to packets, so packets have no forward secrecy. The docs say so; the flag itself is unchanged.
+- **Audit log (NKX-AUD-020):** the README said every encrypt and decrypt writes a record and the docs promised "every CLI invocation" is logged, a WORM mirror, a `<seq>.json` mirror layout, sorted-key JSON canonicalisation and an output format `audit-verify` never had. The CLI logs only replay-DB rollback / counter-file failures and an optional anchor; the mirror only clears the owner-write bit; `audit-verify` prints line-numbered errors, exits 3 on failure, and does not detect tail truncation, an emptied log, or a rewritten unsigned log. The audit guide and the `audit-verify` page now describe the real format, behaviour and limits (including that a bare file name such as `--audit-log audit.jsonl` is silently not written, and that rotating a log needs its `.chain` file moved with it). PKCS11HSM's audit trail is in memory only; the CLI does not mirror it.
 
 ---
 
@@ -92,8 +93,8 @@ First tagged release. The codebase is feature-complete for the hybrid PQC use ca
 - TLS 1.3 transport (`TlsAcceptor` + `TcpTlsTransport`): OpenSSL, mTLS, SNI, 4-byte BE length prefix. CLI subcommands `tls-send` / `tls-recv`.
 
 **Audit and observability**
-- `AuditLogger`: JSONL records chained by BLAKE2b-256. Optional per-record Ed25519 signature. Optional WORM directory mirror.
-- `audit-verify` CLI subcommand: walks the entire log, recomputes every hash, verifies signatures, reports chain-break sequence number.
+- `AuditLogger`: JSONL records chained by BLAKE2b-256. Optional per-record Ed25519 signature. Optional mirror directory whose files have the owner-write bit cleared (corrected: this entry called it a WORM mirror; the owner can undo it).
+- `audit-verify` CLI subcommand: walks the entire log, recomputes every hash, verifies signatures, reports the failing line numbers. (Corrected: it cannot detect records cut from the end or an emptied log.)
 - `SIEMConnector`: wired sinks for SYSLOG_UDP (RFC 5424), SYSLOG_TCP (RFC 6587), SYSLOG_TLS (RFC 5425, TLS 1.3), CEF, LEEF. HTTP sinks (Splunk HEC, Elasticsearch, Kafka) are stubbed pending libcurl / librdkafka dependency decision.
 - `KeyRotationManager`: dual-control rotation with `generate_initial_key` / `rotate`; drives `HSMInterface::generate_key`.
 

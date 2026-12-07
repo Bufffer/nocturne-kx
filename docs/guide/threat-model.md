@@ -86,19 +86,22 @@ fences were removed too: a flush covered a single 64-byte line, was only a
 fence on ARM64, and cannot stop cache-timing attacks; only constant-time
 code does.
 
+## In scope: partially defended
+
 ### Audit-log tampering
 
-An insider deletes or rewrites the last 10 lines of `audit.log` to
-hide a transaction.
+An insider edits the audit log to hide an event.
 
-**Mitigation:** Every record carries a BLAKE2b hash of the previous
-record's canonical bytes. `audit-verify` walks the file and reports
-the first chained hash that doesn't match, single-line tampering
-breaks the chain at exactly that record. With `--audit-sign-key`,
-each record is also Ed25519-signed; the auditor's pinned PK pins the
-signer too.
+**What holds:** changing or deleting a record in the middle breaks the
+BLAKE2b chain, and `audit-verify` reports the line. With
+`--audit-sign-key` and `audit-verify --expect-signer`, a forger also
+needs the audit signing key.
 
-## In scope: partially defended
+**What does not:** the CLI logs almost nothing today (no encrypt or
+decrypt events, only replay-DB rollback events and an optional anchor).
+Records removed from the end, an emptied log and a rewritten unsigned
+log all pass `audit-verify`; without `--expect-signer`, so does a log
+re-signed with another key (NKX-AUD-020).
 
 ### Compromised HSM PIN
 

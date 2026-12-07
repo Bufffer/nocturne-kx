@@ -135,19 +135,10 @@ are not FIPS-validated modules.
 
 ## Audit trail
 
-Every PKCS#11 operation produces an `AuditRecord`:
-
-```
-{
-  "ts": "2026-06-13T11:00:24.123Z",
-  "operation": "SIGN",
-  "key_label": "rsa-key-01",
-  "operator_id": "nocturne-cli",
-  "result": "SUCCESS"
-}
-```
-
-`PKCS11HSM::get_audit_trail(start, end)` returns the records in-memory;
-the inline CLI mirrors them into the main JSONL audit log so an
-auditor sees one stream, not two. See the [audit guide](./audit) for
-the chain-verify recipe.
+`PKCS11HSM` keeps an in-memory `AuditRecord` (timestamp, operation,
+key label, result, error, `operator_id = "system"`) for initialise,
+finalise, sign, verify, login and logout. `get_audit_trail(start, end)`
+returns them; the oldest are dropped once the trail is full. Nothing
+writes them to disk, and the CLI does not copy them into its
+`--audit-log` file, so they are lost when the process exits. See the
+[audit guide](./audit) for what the CLI log does record.

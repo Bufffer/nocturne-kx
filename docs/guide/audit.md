@@ -1,123 +1,148 @@
 ---
 title: Audit log
-description: Hash-chained, Ed25519-signed JSONL with O(records) verification. Nocturne-KX writes one and verifies it on demand.
+description: What the CLI's hash-chained JSONL audit log records, how audit-verify checks it, and what it cannot detect.
 ---
 
 # Audit log
 
-Every CLI invocation that touches a key or modifies state writes a
-JSONL record. Records are chained by BLAKE2b-256; optionally signed
-per-record by an Ed25519 audit key; optionally written into a WORM
-directory for immutability.
+`--audit-log <path>` appends JSONL records chained by BLAKE2b-256,
+optionally signed per record with an Ed25519 key. Read the limits below
+before relying on it: the CLI records very few events, and
+`audit-verify` cannot detect every kind of tampering (NKX-AUD-020).
 
-## File layout
+## What gets logged
+
+Only these events produce records:
+
+| Event | `sev` / `cat` / `sub` |
+|-------|-----------------------|
+| `--audit-anchor <file>` given: the file's bytes (hex), once per run | `SECURITY` / `ANCHOR` / `TSA` |
+| Replay DB missing while the `--tpm-counter` file shows history, or the DB is older than the counter | `SECURITY` / `ReplayDB` / `rollback` |
+| The `--tpm-counter` file could not be written or replaced | `SECURITY` / `ReplayDB` / `counter` |
+
+`encrypt`, `decrypt`, replay rejections, signature failures, key
+generation and HSM operations are **not** logged.
+
+## Record format
 
 ```jsonl
-{"ts":"2026-06-13T11:00:24.123Z","seq":1,"op":"GEN_RECEIVER","detail":"kem=hybrid","prev_hash":"00..00","hash":"7f3a..c4d2"}
-{"ts":"2026-06-13T11:01:02.481Z","seq":2,"op":"ENCRYPT","detail":"rotation=0,session=7f3a","prev_hash":"7f3a..c4d2","hash":"a1b2..ef10"}
-{"ts":"2026-06-13T11:01:54.992Z","seq":3,"op":"DECRYPT","detail":"replay_db=ok","prev_hash":"a1b2..ef10","hash":"deca..f00d"}
+{"ts":1796680766877,"sev":"SECURITY","cat":"ANCHOR","sub":"TSA","msg":"7473612d...","prev":"0000...0000","hash":"16df...ae9d","sig":"3855...900a","pub":"f59e...c3a1"}
 ```
 
-- `prev_hash` is the BLAKE2b-256 of the previous record's *canonical*
-  bytes (the JSON keys are sorted; whitespace is fixed).
-- `hash` is the BLAKE2b-256 of this record's canonical bytes.
-- If `--audit-sign-key` was passed, each record also carries `sig`
-  (64 B base64 Ed25519 detached signature over canonical bytes).
+- `ts` is milliseconds since the Unix epoch.
+- `hash` = BLAKE2b-256(`prev` ‖ u64le(`ts`) ‖ u8(severity) ‖ 0x00 ‖ `cat`
+  ‖ 0x00 ‖ `sub` ‖ 0x00 ‖ `msg`), hex-encoded.
+- `prev` is the previous record's `hash`; 32 zero bytes for the first
+  record of a chain.
+- With `--audit-sign-key`, `sig` is an Ed25519 signature over the 32-byte
+  `hash` and `pub` is the signer's public key, both hex.
+- Only `"` is escaped in `msg`; `cat` and `sub` are not escaped.
 
-The first record's `prev_hash` is 32 zero bytes, the chain "head".
+The last hash is also written to `<path>.chain`, and the next run
+continues the chain from it.
 
 ## Enabling
 
 ```bash
-# Append to a chained, unsigned log
-./build/nocturne-kx encrypt \
-  --audit-log /var/log/nocturne/audit.log \
-  ...
+# Chained, unsigned log (give the path a directory component: a bare
+# file name such as audit.jsonl is silently not written)
+./build/nocturne-kx decrypt ... --audit-log ./logs/audit.jsonl
 
-# Add per-record Ed25519 signing
-./build/nocturne-kx encrypt \
-  --audit-log /var/log/nocturne/audit.log \
-  --audit-sign-key /etc/nocturne/auditor_sk.bin \
-  ...
+# Per-record Ed25519 signing: a raw 64-byte Ed25519 secret key. A file of
+# any other size, or a missing file, is ignored and the log stays unsigned.
+./build/nocturne-kx decrypt ... \
+  --audit-log ./logs/audit.jsonl \
+  --audit-sign-key /etc/nocturne/auditor_sk.bin
 
-# Mirror into a WORM directory (one file per record, append-only mount)
-./build/nocturne-kx encrypt \
-  --audit-log /var/log/nocturne/audit.log \
-  --audit-worm-dir /mnt/worm/nocturne \
-  ...
+# Mirror each record into a directory
+./build/nocturne-kx decrypt ... \
+  --audit-log ./logs/audit.jsonl \
+  --audit-worm-dir /mnt/audit-mirror
 ```
 
-`--audit-worm-dir` writes each record as `&lt;seq&gt;.json` so a
-write-once filesystem (e.g. AWS S3 Object Lock, GCS Bucket Lock,
-NetApp SnapLock) can refuse modifications at the storage layer.
+Global options go **after** the subcommand name.
+
+`--audit-worm-dir` writes each record to
+`&lt;dir&gt;/&lt;ts&gt;-&lt;first 16 hex of hash&gt;.json` and clears the
+file's owner-write bit. That is not write-once storage: the owner can set
+the bit again and change or delete the file. For immutability, point it
+at storage that enforces it (S3 Object Lock, an append-only mount) or
+forward the log off the host.
 
 ## Verifying
 
 ```bash
-./build/nocturne-kx audit-verify /var/log/nocturne/audit.log
-# ok: 247 records verified
-# chain head: deca...f00d
+./build/nocturne-kx audit-verify ./logs/audit.jsonl \
+  --expect-signer /etc/nocturne/auditor_pk.bin
+# Audit chain verification
+#   file:             "./logs/audit.jsonl"
+#   records checked:  3
+#   ok:               yes
 ```
 
-With a pinned signer:
+On failure the output adds the first failing line and up to 32 errors,
+and the exit status is 3:
+
+```
+  ok:               NO
+  first failure:    line 2
+  errors:
+    line 2: hash mismatch (record tampered)
+```
+
+## What verification does not catch
+
+- **Records cut from the end, or an emptied file.** Nothing signs the
+  chain head or the record count, so a truncated or empty log verifies
+  (`records checked: 0`, `ok: yes`).
+- **A rewritten unsigned log.** The chain is an unkeyed hash; anyone who
+  can write the file can recompute every hash.
+- **A log re-signed with another key** when `--expect-signer` is not
+  given: each record is checked against its own `pub` field.
+- **Concurrent writers.** Two processes appending to the same log read the
+  same `.chain` and fork the chain.
+
+## Rotating a log
+
+The next record continues from `<path>.chain`. Move the `.chain` file
+together with the log, or the new file's first record will not start
+from zero and `audit-verify` reports `first record prev != zero`:
 
 ```bash
-./build/nocturne-kx audit-verify /var/log/nocturne/audit.log \
-  --expect-signer /etc/nocturne/auditor_pk.bin
-# ok: 247 records verified, all Ed25519 signatures match
-# chain head: deca...f00d
+mv ./logs/audit.jsonl       ./logs/audit-$(date +%Y%m%d).jsonl
+mv ./logs/audit.jsonl.chain ./logs/audit-$(date +%Y%m%d).jsonl.chain
 ```
-
-The verifier walks the file once, recomputes the chain, and reports
-the first record whose `hash` doesn't match the expected value:
-
-```
-fail: chain break at seq=78
-expected prev_hash=a1b2..ef10
-actual   prev_hash=0000..0000
-```
-
-`seq` makes the tampered region findable in `O(log n)` once you know
-the failure point.
 
 ## Programmatic API
 
-The enterprise audit logger lives at
-`src/security/audit_logger.hpp`. The CLI uses a simpler legacy format
-inline in `nocturne-kx.cpp` for backward compatibility; bridging the
-two is a tracked cleanup item.
+`src/security/audit_logger.hpp` has a separate, richer logger
+(`nocturne::security::AuditLogger`: sequence numbers, ISO-8601
+timestamps, action / object / result fields). Its format and verifier
+differ from the CLI's, `audit-verify` does not read it, and only the
+tests use it today.
 
 ```cpp
 #include "src/security/audit_logger.hpp"
 
-nocturne::security::AuditLogger logger(
-    "/var/log/nocturne/audit.log",
-    /*sign_sk=*/audit_sk,
-    /*worm_dir=*/std::nullopt
-);
+nocturne::security::AuditLoggerConfig cfg;
+cfg.log_file         = "/var/log/nocturne/audit-enterprise.jsonl";
+cfg.enable_signing   = true;
+cfg.signing_key_path = "/etc/nocturne/auditor_sk.bin";
 
-logger.append("ENCRYPT", "rotation=0,session=7f3a");
+nocturne::security::AuditLogger logger(cfg);
+logger.log(nocturne::security::AuditSeverity::INFO,
+           "CRYPTO", "DECRYPT", "nocturne-cli", "SUCCESS");
 
 const auto result = logger.verify_chain();
-if (!result.ok) {
-    std::cerr << "chain broken at seq=" << result.first_failure_seq << "\n";
-    for (const auto& e : result.errors) std::cerr << "  " << e << "\n";
+if (!result.valid && result.first_failure_seq) {
+    std::cerr << "chain broken at seq=" << *result.first_failure_seq << "\n";
 }
 ```
 
-`verify_chain` returns at most 16 error strings to keep the report
-bounded; the first error is always the most informative.
-
 ## SIEM forwarding
 
-Audit records can be forwarded to a SIEM via the configured
-`SIEMConnector`. Currently wired sinks:
-
-- **SYSLOG_UDP**, RFC 5424
-- **SYSLOG_TCP**, RFC 6587 octet-counting
-- **SYSLOG_TLS**, RFC 5425 with TLS 1.3 + optional mTLS
-- **CEF / LEEF**, formatters wrap any of the above transports
-
-HTTP-based sinks (Splunk HEC, Elasticsearch, Kafka, generic webhook)
-are stubbed pending a libcurl + librdkafka dependency decision. See
-the roadmap for status.
+The CLI forwards nothing to a SIEM. `src/security/siem_connector.hpp`
+(used only by tests) can send syslog over UDP, TCP or TLS and format CEF
+and LEEF; without a CA bundle its TLS sender does not verify the server.
+The HTTP sinks (Splunk HEC, Elasticsearch, Kafka, webhook) throw "not yet
+wired".
