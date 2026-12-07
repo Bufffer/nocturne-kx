@@ -829,7 +829,7 @@ int main(int argc, char** argv) {
                 if (!fr) break; // peer closed
                 if (auto fb = sess.on_receive(*fr)) t.send(*fb);
                 if (static_cast<FrameType>(fr->header.type) == FrameType::DATA) {
-                    received = fr->data->ciphertext;
+                    received = std::move(fr->data->ciphertext);  // fr is not used again
                 } else if (static_cast<FrameType>(fr->header.type) == FrameType::CLOSE) {
                     break;
                 }
