@@ -30,6 +30,10 @@ nocturne-kx gen-signer <outdir> [--sig-type ed25519|hybrid|mldsa]
 | `hybrid`           | `sender_hybrid_sig_pk.bin`, `sender_hybrid_sig_sk.bin`   | 2624 B / 4960 B     |
 | `mldsa`            | `sender_mldsa87_pk.bin`, `sender_mldsa87_sk.bin`         | 2592 B / 4896 B     |
 
+The secret key file is owner-only from the moment it exists (mode `0600`
+on POSIX, an owner-only ACL on Windows), as with
+[`gen-receiver`](./gen-receiver).
+
 ## Examples
 
 ```bash

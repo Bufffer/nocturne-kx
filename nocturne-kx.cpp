@@ -143,6 +143,7 @@ constexpr size_t MAX_ALLOCATION_SIZE = 100 * 1024 * 1024; // 100MB maximum alloc
 using nocturne::read_all;
 using nocturne::write_all;
 using nocturne::write_all_raw;
+using nocturne::write_secret_file;
 
 // ReplayDB moved to src/security/inline/replay_db.{hpp,cpp} in P5.4.
 // The nocturne::ReplayDB class is available via the new header — call
@@ -304,6 +305,8 @@ Subcommands:
       -> Demonstrates authenticated handshake (initiator/responder) and derives session keys.
 
 Notes:
+ - Secret keys: gen-receiver and gen-signer create them readable by the
+   current user only (mode 0600; on Windows an owner-only ACL).
  - Replay DB: if provided, the DB path will be used and protected with a MAC key (preferably stored in HSM).
  - Ratchet: this implements a simple DH-based mixing step. Real Double Ratchet needed for full security guarantees.
  - HSM: use hsm:// in a real deployment and implement a PKCS#11 wrapper; a FileHSM is provided only for demos.
@@ -362,18 +365,19 @@ int main(int argc, char** argv) {
             }
             std::filesystem::create_directories(outdir);
 
+            // Secret keys are created owner-only (NKX-AUD-017).
             const auto kem_type = kem_str_to_type(kem_str);
             if (kem_type == nocturne::pqc::KEMType::CLASSIC_X25519) {
                 auto kp = nocturne::gen_x25519();
                 write_all_raw(outdir / "receiver_x25519_pk.bin", kp.pk.data(), kp.pk.size());
-                write_all_raw(outdir / "receiver_x25519_sk.bin", kp.sk.data(), kp.sk.size());
+                write_secret_file(outdir / "receiver_x25519_sk.bin", kp.sk);
                 std::cout << "Wrote X25519 receiver keys to " << outdir << "\n";
             } else {
                 auto kem = nocturne::pqc::KEMFactory{}.create(kem_type);
                 auto kp = kem->generate_keypair();
                 const std::string base = "receiver_" + std::string(kem_str);
                 write_all_raw(outdir / (base + "_pk.bin"), kp.public_key.data(), kp.public_key.size());
-                write_all_raw(outdir / (base + "_sk.bin"), kp.secret_key.data(), kp.secret_key.size());
+                write_secret_file(outdir / (base + "_sk.bin"), kp.secret_key);
                 std::cout << "Wrote " << kem->algorithm_name() << " receiver keys to " << outdir
                           << " (pk=" << kp.public_key.size() << "B, sk=" << kp.secret_key.size() << "B)\n";
             }
@@ -395,11 +399,12 @@ int main(int argc, char** argv) {
             }
             std::filesystem::create_directories(outdir);
 
+            // Secret keys are created owner-only (NKX-AUD-017).
             const auto sig_type = sig_str_to_type(sig_str);
             if (sig_type == nocturne::pqc::SigType::CLASSIC_ED25519) {
                 auto kp = nocturne::gen_ed25519();
                 write_all_raw(outdir / "sender_ed25519_pk.bin", kp.pk.data(), kp.pk.size());
-                write_all_raw(outdir / "sender_ed25519_sk.bin", kp.sk.data(), kp.sk.size());
+                write_secret_file(outdir / "sender_ed25519_sk.bin", kp.sk);
                 std::cout << "Wrote Ed25519 signer keys to " << outdir << "\n";
             } else {
                 auto scheme = nocturne::pqc::SignatureFactory{}.create(sig_type);
@@ -408,8 +413,7 @@ int main(int argc, char** argv) {
                     ? "sender_hybrid_sig" : "sender_mldsa87";
                 write_all_raw(outdir / (base + "_pk.bin"),
                               kp.public_key.data(), kp.public_key.size());
-                write_all_raw(outdir / (base + "_sk.bin"),
-                              kp.secret_key.data(), kp.secret_key.size());
+                write_secret_file(outdir / (base + "_sk.bin"), kp.secret_key);
                 std::cout << "Wrote " << scheme->algorithm_name() << " signer keys to "
                           << outdir << " (pk=" << kp.public_key.size()
                           << "B, sk=" << kp.secret_key.size() << "B)\n";
@@ -509,11 +513,15 @@ int main(int argc, char** argv) {
                             throw std::runtime_error("HSM key file does not exist: " + file_path);
                         }
                         
-                        // Check file permissions (basic security check)
+                        // Check file permissions (basic security check). Not on
+                        // Windows: std::filesystem cannot see ACLs there and
+                        // reports every readable file as world-readable.
+#ifndef _WIN32
                         auto perms = std::filesystem::status(hsm_path).permissions();
                         if ((perms & std::filesystem::perms::others_read) != std::filesystem::perms::none) {
                             std::cerr << "WARNING: HSM key file has world-readable permissions\n";
                         }
+#endif
                         
                         signer = std::make_unique<FileHSM>(hsm_path);
                     } else if (signer_uri.rfind("hsm://",0)==0) {
@@ -889,14 +897,11 @@ int main(int argc, char** argv) {
             std::filesystem::path test_db = "test_replaydb.bin";
             std::filesystem::path test_key = "test_mac_key.bin";
             
-            // Create test MAC key
+            // Create test MAC key (owner-only, like every key file the CLI writes)
             std::array<uint8_t, crypto_generichash_KEYBYTES> mac_key{};
             randombytes_buf(mac_key.data(), mac_key.size());
-            {
-                std::ofstream f(test_key, std::ios::binary);
-                f.write(reinterpret_cast<const char*>(mac_key.data()), mac_key.size());
-            }
-            
+            write_secret_file(test_key, mac_key);
+
             std::filesystem::remove(test_db);
             ReplayDB test_rdb(test_db, test_key, std::nullopt, nocturne::ReplayDbOpen::CreateNew);
             test_rdb.set("test_key", 42);

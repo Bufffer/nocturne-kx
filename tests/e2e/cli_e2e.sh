@@ -66,6 +66,34 @@ chmod 600 keys/*_sk.bin mallory/*_sk.bin
 head -c 32 /dev/urandom >mac.key
 printf 'The quick brown fox jumps over the lazy dog\n' >msg.txt
 
+# ---------------------------------------------------------------- secret key files
+# Secret keys are owner-only from the moment they exist (NKX-AUD-017): mode
+# 0600 on POSIX, a protected DACL for the current user alone on Windows.
+owner_only() {
+    case "$(uname -s)" in
+        MINGW*|MSYS*|CYGWIN*)
+            local acl
+            acl="$(icacls "$(cygpath -w "$1")")" || return 1
+            [ "$(grep -c ':(' <<<"$acl")" -eq 1 ] && ! grep -q '(I)' <<<"$acl" ;;
+        *)  [ "$(stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1")" = "600" ] ;;
+    esac
+}
+(umask 022 && "$BIN" gen-receiver perm >/dev/null && "$BIN" gen-signer perm >/dev/null) \
+    || fail "key generation under umask 022"
+for f in perm/receiver_x25519_sk.bin perm/sender_ed25519_sk.bin; do
+    owner_only "$f" || fail "$f is readable by other users"
+done
+! owner_only perm/receiver_x25519_pk.bin || fail "public key unexpectedly restricted"
+pass "secret key files are created owner-only, public keys are not"
+
+# Regenerating over an old, world-readable key replaces the file instead of
+# writing into it, and leaves no temporary file behind.
+chmod 644 perm/receiver_x25519_sk.bin
+(umask 022 && "$BIN" gen-receiver perm >/dev/null) || fail "key regeneration"
+owner_only perm/receiver_x25519_sk.bin || fail "regenerated secret key is readable by other users"
+[ "$(ls perm | wc -l)" -eq 4 ] || fail "unexpected files in perm/: $(ls perm)"
+pass "regenerating a key replaces a world-readable secret key file"
+
 # ---------------------------------------------------------------- basic round trip
 "$BIN" encrypt --rx-pk keys/receiver_x25519_pk.bin --aad "ctx" --in msg.txt --out c1.bin >/dev/null
 "$BIN" decrypt --rx-pk keys/receiver_x25519_pk.bin --rx-sk keys/receiver_x25519_sk.bin \
@@ -195,6 +223,7 @@ expect_fail "replay after deleting the receiver DB is refused" "not found" dec_r
 # ---------------------------------------------------------------- post-quantum path
 if [ "$PQC" = "--pqc" ]; then
     "$BIN" gen-receiver pq --kem hybrid >/dev/null
+    owner_only pq/receiver_hybrid_sk.bin || fail "hybrid secret key is readable by other users"
     "$BIN" encrypt --rx-pk pq/receiver_hybrid_pk.bin --kem hybrid --in msg.txt --out k1.bin >/dev/null
     "$BIN" decrypt --rx-pk pq/receiver_hybrid_pk.bin --rx-sk pq/receiver_hybrid_sk.bin \
         --in k1.bin --out pk1.txt >/dev/null
@@ -212,6 +241,7 @@ if [ "$PQC" = "--pqc" ]; then
     # PQC signer: the public key is required and is bound into the packet.
     "$BIN" gen-signer pqs --sig-type mldsa >/dev/null
     "$BIN" gen-signer pqm --sig-type mldsa >/dev/null
+    owner_only pqs/sender_mldsa87_sk.bin || fail "ML-DSA secret key is readable by other users"
     chmod 600 pqs/*_sk.bin pqm/*_sk.bin
     "$BIN" encrypt --rx-pk pq/receiver_hybrid_pk.bin --kem hybrid \
         --pqc-sign-key pqs/sender_mldsa87_sk.bin --pqc-sign-pk pqs/sender_mldsa87_pk.bin \

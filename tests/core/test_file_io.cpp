@@ -1,0 +1,220 @@
+/// @file test_file_io.cpp
+/// @brief write_secret_file(): owner-only, atomic key files (NKX-AUD-017).
+
+#include <catch2/catch_test_macros.hpp>
+
+#include "core/file_io.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <string>
+#include <string_view>
+#include <system_error>
+#include <vector>
+
+#include <sodium.h>
+
+#ifdef _WIN32
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  ifndef NOMINMAX
+#    define NOMINMAX
+#  endif
+#  include <windows.h>
+#  include <aclapi.h>
+#else
+#  include <sys/stat.h>
+#  include <sys/types.h>
+#endif
+
+namespace fs = std::filesystem;
+using nocturne::Bytes;
+
+namespace {
+
+/// A fresh directory under the system temp directory, removed with its
+/// contents at the end of the test.
+class ScratchDir {
+  public:
+    ScratchDir() {
+        nocturne::check_sodium();
+        std::array<std::uint8_t, 8> rnd{};
+        randombytes_buf(rnd.data(), rnd.size());
+        static constexpr std::string_view kHex = "0123456789abcdef";
+        std::string name = "nkx-file-io-";
+        for (const std::uint8_t b : rnd) {
+            name += kHex[b >> 4];
+            name += kHex[b & 0x0F];
+        }
+        path_ = fs::temp_directory_path() / name;
+        fs::create_directories(path_);
+    }
+    ~ScratchDir() {
+        std::error_code ec;
+        fs::remove_all(path_, ec);
+    }
+    ScratchDir(const ScratchDir&)            = delete;
+    ScratchDir& operator=(const ScratchDir&) = delete;
+
+    [[nodiscard]] const fs::path& path() const noexcept { return path_; }
+
+  private:
+    fs::path path_;
+};
+
+void write_plain_file(const fs::path& p, const Bytes& data) {
+    std::ofstream f{p, std::ios::binary | std::ios::trunc};
+    f.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
+    REQUIRE(f.good());
+}
+
+Bytes file_bytes(const fs::path& p) {
+    std::ifstream f{p, std::ios::binary};
+    return Bytes{std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>()};
+}
+
+std::vector<std::string> entries_of(const fs::path& dir) {
+    std::vector<std::string> names;
+    for (const auto& e : fs::directory_iterator(dir)) names.push_back(e.path().filename().string());
+    std::sort(names.begin(), names.end());
+    return names;
+}
+
+#ifdef _WIN32
+
+/// The SID of the user this process runs as.
+std::vector<std::byte> current_user() {
+    HANDLE token = nullptr;
+    REQUIRE(::OpenProcessToken(::GetCurrentProcess(), TOKEN_QUERY, &token));
+    DWORD len = 0;
+    ::GetTokenInformation(token, TokenUser, nullptr, 0, &len);
+    std::vector<std::byte> buf(len);
+    const BOOL ok = ::GetTokenInformation(token, TokenUser, buf.data(), len, &len);
+    ::CloseHandle(token);
+    REQUIRE(ok);
+    return buf;
+}
+
+/// Windows' 0600: a protected DACL (nothing inherited) with exactly one
+/// entry, which allows the current user.
+bool owner_only(const fs::path& p) {
+    PACL                 dacl = nullptr;
+    PSECURITY_DESCRIPTOR sd   = nullptr;
+    if (::GetNamedSecurityInfoW(p.c_str(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+                                nullptr, nullptr, &dacl, nullptr, &sd) != ERROR_SUCCESS) {
+        return false;
+    }
+    struct Freer {
+        PSECURITY_DESCRIPTOR sd;
+        ~Freer() { ::LocalFree(sd); }
+    } const freer{sd};
+
+    SECURITY_DESCRIPTOR_CONTROL control  = 0;
+    DWORD                       revision = 0;
+    if (!::GetSecurityDescriptorControl(sd, &control, &revision) ||
+        (control & SE_DACL_PROTECTED) == 0 || dacl == nullptr || dacl->AceCount != 1) {
+        return false;
+    }
+    void* ace = nullptr;
+    if (!::GetAce(dacl, 0, &ace)) return false;
+    auto* const allowed = static_cast<ACCESS_ALLOWED_ACE*>(ace);
+    if (allowed->Header.AceType != ACCESS_ALLOWED_ACE_TYPE) return false;
+
+    auto user = current_user();
+    const PSID user_sid = reinterpret_cast<TOKEN_USER*>(user.data())->User.Sid;
+    return ::EqualSid(&allowed->SidStart, user_sid) != FALSE;
+}
+
+#else
+
+/// POSIX: exactly mode 0600.
+bool owner_only(const fs::path& p) {
+    struct stat st{};
+    REQUIRE(::lstat(p.c_str(), &st) == 0);
+    return (st.st_mode & 07777) == 0600;
+}
+
+/// Pins the usual default umask (022) for a scope. The old writer created
+/// secret keys 0644 under it.
+class Umask022 {
+  public:
+    Umask022() noexcept : old_{::umask(022)} {}
+    ~Umask022() { ::umask(old_); }
+    Umask022(const Umask022&)            = delete;
+    Umask022& operator=(const Umask022&) = delete;
+
+  private:
+    mode_t old_;
+};
+
+#endif
+
+}  // namespace
+
+TEST_CASE("write_secret_file creates a key file that only its owner can read",
+          "[file_io][secrets]") {
+    ScratchDir     dir;
+    const fs::path target = dir.path() / "receiver_x25519_sk.bin";
+    const Bytes    secret{0x01, 0x02, 0x03, 0xFE, 0xFF};
+    {
+#ifndef _WIN32
+        const Umask022 usual_umask;
+#endif
+        nocturne::write_secret_file(target, secret);
+    }
+
+    CHECK(owner_only(target));
+    CHECK(file_bytes(target) == secret);
+    // The temporary file it wrote first was renamed, not left behind.
+    CHECK(entries_of(dir.path()) == std::vector<std::string>{"receiver_x25519_sk.bin"});
+}
+
+TEST_CASE("write_secret_file replaces a readable key file instead of writing into it",
+          "[file_io][secrets]") {
+    ScratchDir     dir;
+    const fs::path target = dir.path() / "sender_ed25519_sk.bin";
+    write_plain_file(target, Bytes(64, 0xAA));  // An old key, default permissions.
+#ifndef _WIN32
+    REQUIRE(::chmod(target.c_str(), 0644) == 0);
+#endif
+    REQUIRE_FALSE(owner_only(target));
+
+    const Bytes secret(64, 0x5C);
+    nocturne::write_secret_file(target, secret);
+
+    CHECK(owner_only(target));
+    CHECK(file_bytes(target) == secret);
+    CHECK(entries_of(dir.path()) == std::vector<std::string>{"sender_ed25519_sk.bin"});
+}
+
+#ifndef _WIN32
+TEST_CASE("write_secret_file replaces a symlink and leaves the file it points to alone",
+          "[file_io][secrets]") {
+    ScratchDir     dir;
+    const fs::path victim = dir.path() / "victim.txt";
+    const Bytes    original{'k', 'e', 'e', 'p'};
+    write_plain_file(victim, original);
+    const fs::path link = dir.path() / "sk.bin";
+    fs::create_symlink(victim, link);
+
+    nocturne::write_secret_file(link, Bytes(32, 0x11));
+
+    CHECK(file_bytes(victim) == original);
+    CHECK_FALSE(fs::is_symlink(link));
+    CHECK(owner_only(link));
+}
+#endif
+
+TEST_CASE("write_secret_file fails without leaving anything behind",
+          "[file_io][secrets]") {
+    ScratchDir     dir;
+    const fs::path target = dir.path() / "missing-dir" / "sk.bin";
+
+    CHECK_THROWS_AS(nocturne::write_secret_file(target, Bytes(32, 0x22)), nocturne::IOError);
+    CHECK(fs::is_empty(dir.path()));
+}

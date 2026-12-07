@@ -392,6 +392,22 @@ if(BUILD_TESTS)
         )
         add_test(NAME core-foundation-test COMMAND core-foundation-test)
 
+        # CLI secret hygiene: owner-only, atomically written key files
+        # (NKX-AUD-017).
+        add_executable(cli-secrets-test
+            tests/core/test_file_io.cpp
+            src/core/file_io.cpp
+        )
+        target_link_libraries(cli-secrets-test PRIVATE
+            Catch2::Catch2WithMain
+            ${SODIUM_LIBRARIES}
+        )
+        target_include_directories(cli-secrets-test PRIVATE
+            ${SODIUM_INCLUDE_DIRS}
+            ${CMAKE_CURRENT_SOURCE_DIR}/src
+        )
+        add_test(NAME cli-secrets-test COMMAND cli-secrets-test)
+
         # Protocol integration tests
         add_executable(protocol-integration-test
             tests/protocol/test_integration.cpp

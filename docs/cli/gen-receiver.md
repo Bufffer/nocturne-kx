@@ -48,9 +48,12 @@ nocturne-kx gen-receiver ./keys --kem mlkem
 
 ## Security notes
 
-- The secret key is written with `0600` permissions where the
-  filesystem honours them. `security-check` reports world-readable
-  permissions as a warning.
+- The secret key file is owner-only from the moment it exists: mode
+  `0600` on POSIX, and on Windows a protected ACL that grants only the
+  current user. It is written to a temporary file and renamed into place,
+  replacing any older file. File systems without permissions (FAT, exFAT,
+  some network shares) cannot enforce either. `security-check` reports
+  world-readable permissions as a warning.
 - For production, generate the keypair on the eventual receiver box
   and never transfer the secret key, or generate inside an HSM and
   export only the public key.
