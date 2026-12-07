@@ -43,8 +43,8 @@ decapsulation.
 | `--min-rotation`        | Reject packets with `rotation_id` below this floor. |
 | `--expect-pqc-signer`   | Pin a PQ signer PK. Pairs with `--pqc-sig-type`. |
 | `--pqc-sig-type`        | Required when `--expect-pqc-signer` is set. |
-| `--replay-db`           | Reject packets whose counter ≤ last seen for `(receiver, session)`. |
-| `--mac-key`             | MAC key for `--replay-db`. |
+| `--replay-db`           | Reject packets whose counter ≤ last seen for `(receiver, session)`. The DB must exist: create it once with `replay-db-init`. A missing DB is refused, so deleting it cannot reset the counters. |
+| `--mac-key`             | MAC key for `--replay-db`. Required whenever `--replay-db` is used. |
 
 ## Examples
 

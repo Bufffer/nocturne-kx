@@ -208,8 +208,8 @@ TEST_CASE("ReplayDB functionality", "[replay]") {
             f.write(reinterpret_cast<const char*>(mac_key.data()), mac_key.size());
         }
         
-        ReplayDB db(test_db, test_key);
-        
+        ReplayDB db(test_db, test_key, std::nullopt, nocturne::ReplayDbOpen::CreateNew);
+
         // Test get/set
         REQUIRE(db.get("test_key") == 0);
         db.set("test_key", 42);

@@ -89,7 +89,7 @@ struct TempReplayDB {
             std::ofstream f(key, std::ios::binary);
             f.write(reinterpret_cast<const char*>(k.data()), static_cast<std::streamsize>(k.size()));
         }
-        db.emplace(path, key);
+        db.emplace(path, key, std::nullopt, ReplayDbOpen::CreateNew);
     }
     ~TempReplayDB() {
         db.reset();
@@ -750,6 +750,61 @@ TEST_CASE("ReplayDB: a legacy length field that wraps 32-bit arithmetic is rejec
         INFO("json_len " << json_len);
         REQUIRE_THROWS_WITH(ReplayDB(t.path, t.key), Catch::Matchers::ContainsSubstring("truncated"));
     }
+}
+
+TEST_CASE("ReplayDB: a missing store is refused, never silently recreated",
+          "[replay][security][regression]") {
+    // NKX-AUD-004: deleting the DB file used to reset every counter to zero,
+    // so all previously processed packets were accepted again.
+    init_once();
+    TempReplayDB t;
+    REQUIRE(t.get()->advance_scoped("rx", std::string("snd"), std::nullopt, 7));
+    t.db.reset();
+    std::filesystem::remove(t.path);
+    REQUIRE_THROWS_WITH(ReplayDB(t.path, t.key), Catch::Matchers::ContainsSubstring("not found"));
+}
+
+TEST_CASE("ReplayDB: CreateNew refuses to overwrite; a missing MAC key file is an error",
+          "[replay][security]") {
+    init_once();
+    TempReplayDB t;  // Created by the fixture.
+    t.db.reset();
+    REQUIRE_THROWS_WITH(ReplayDB(t.path, t.key, std::nullopt, ReplayDbOpen::CreateNew),
+                        Catch::Matchers::ContainsSubstring("already exists"));
+    REQUIRE_NOTHROW(ReplayDB(t.path, t.key));  // ExistingOnly still opens it.
+    REQUIRE_THROWS_WITH(ReplayDB(t.path, std::filesystem::path(t.key.string() + ".missing")),
+                        Catch::Matchers::ContainsSubstring("MAC key file not found"));
+}
+
+TEST_CASE("ReplayDB: with an external counter a deleted store cannot be recreated",
+          "[replay][security][regression]") {
+    init_once();
+    TempReplayDB t;
+    t.db.reset();
+    std::filesystem::remove(t.path);
+    const std::filesystem::path ctr = t.path.string() + ".ctr";
+    {
+        ReplayDB db(t.path, t.key, ctr, ReplayDbOpen::CreateNew);
+        REQUIRE(db.advance_scoped("rx", std::string("snd"), std::nullopt, 3));
+    }
+    std::filesystem::remove(t.path);  // The attacker deletes the store and keeps the counter.
+    CHECK_THROWS_WITH(ReplayDB(t.path, t.key, ctr), Catch::Matchers::ContainsSubstring("not found"));
+    CHECK_THROWS_WITH(ReplayDB(t.path, t.key, ctr, ReplayDbOpen::CreateNew),
+                      Catch::Matchers::ContainsSubstring("rollback"));
+    std::filesystem::remove(ctr);
+}
+
+TEST_CASE("ReplayDB: a failed external-counter write fails the operation",
+          "[replay][security]") {
+    // The counter update used to be wrapped in catch(...) and only logged, so
+    // rollback detection silently stopped working.
+    init_once();
+    TempReplayDB t;
+    t.db.reset();
+    std::filesystem::remove(t.path);
+    const auto unwritable = std::filesystem::path(t.path.string() + ".nodir") / "ctr.bin";
+    REQUIRE_THROWS_WITH(ReplayDB(t.path, t.key, unwritable, ReplayDbOpen::CreateNew),
+                        Catch::Matchers::ContainsSubstring("counter"));
 }
 
 TEST_CASE("encrypt refuses what decrypt would reject: payload and AAD caps",

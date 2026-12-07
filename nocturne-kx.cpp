@@ -189,6 +189,24 @@ static bool is_global_opt(std::string_view a) {
     return false;
 }
 
+// Open the replay DB named by --replay-db for encrypt/decrypt. The DB must
+// already exist (NKX-AUD-004): a missing file is refused with a hint instead
+// of silently starting from empty counters.
+static void open_replay_db(std::optional<ReplayDB>& rdb, const std::filesystem::path& path,
+                           const std::optional<std::filesystem::path>& mac_key,
+                           const std::optional<std::filesystem::path>& tpm_counter) {
+    if (path.empty()) return;
+    if (!mac_key) {
+        throw std::runtime_error("--replay-db requires --mac-key (a transient key cannot reopen the DB)");
+    }
+    if (!std::filesystem::exists(path)) {
+        const std::string p = path.string();
+        throw std::runtime_error("replay DB '" + p + "' not found; create it once with: "
+                                 "nocturne-kx replay-db-init --replay-db " + p + " --mac-key <file>");
+    }
+    rdb.emplace(path, mac_key, tpm_counter);
+}
+
 // Map CLI KEM string to KEMType; throws on unrecognised value.
 static nocturne::pqc::KEMType kem_str_to_type(std::string_view s) {
     if (s == "x25519") return nocturne::pqc::KEMType::CLASSIC_X25519;
@@ -267,6 +285,12 @@ Subcommands:
          BLAKE2b hash chain, and (if records are signed) verifies the
          per-record Ed25519 signatures. Exits 0 on full integrity,
          non-zero with line numbers + reasons on the first failure.
+
+  replay-db-init --replay-db <path> --mac-key <file>
+      -> Creates an empty replay DB. Required once before --replay-db is used:
+         encrypt/decrypt refuse a missing DB rather than restart every replay
+         counter at zero. Refuses to overwrite an existing DB, and with
+         --tpm-counter refuses while the counter shows earlier history.
 
   memory-stats
       -> Shows secure memory allocation statistics.
@@ -563,8 +587,9 @@ int main(int argc, char** argv) {
             }
 
             std::optional<std::filesystem::path> mac_key = mac_key_path.empty()?std::nullopt:std::optional<std::filesystem::path>(mac_key_path);
-            ReplayDB rdb(replaydb_path.empty()?std::filesystem::path(std::string(std::getenv("HOME")?std::getenv("HOME"):".")) / ".nocturne" / "replaydb.bin": replaydb_path, mac_key, opt_tpm_counter);
-            ReplayDB* rdbp = replaydb_path.empty()?nullptr:&rdb;
+            std::optional<ReplayDB> rdb;
+            open_replay_db(rdb, replaydb_path, mac_key, opt_tpm_counter);
+            ReplayDB* rdbp = rdb ? &*rdb : nullptr;
 
             const nocturne::PqcSignerConfig* pqc_ptr =
                 pqc_signer_cfg.has_value() ? &*pqc_signer_cfg : nullptr;
@@ -658,8 +683,9 @@ int main(int argc, char** argv) {
                 pqc_verifier_cfg.has_value() ? &*pqc_verifier_cfg : nullptr;
 
             std::optional<std::filesystem::path> mac_key = mac_key_path.empty()?std::nullopt:std::optional<std::filesystem::path>(mac_key_path);
-            ReplayDB rdb(replaydb_path.empty()?std::filesystem::path(std::string(std::getenv("HOME")?std::getenv("HOME"):".")) / ".nocturne" / "replaydb.bin": replaydb_path, mac_key, opt_tpm_counter);
-            ReplayDB* rdbp = replaydb_path.empty()?nullptr:&rdb;
+            std::optional<ReplayDB> rdb;
+            open_replay_db(rdb, replaydb_path, mac_key, opt_tpm_counter);
+            ReplayDB* rdbp = rdb ? &*rdb : nullptr;
 
             auto pkt = read_all(in);
 
@@ -869,7 +895,8 @@ int main(int argc, char** argv) {
                 f.write(reinterpret_cast<const char*>(mac_key.data()), mac_key.size());
             }
             
-            ReplayDB test_rdb(test_db, test_key);
+            std::filesystem::remove(test_db);
+            ReplayDB test_rdb(test_db, test_key, std::nullopt, nocturne::ReplayDbOpen::CreateNew);
             test_rdb.set("test_key", 42);
             if (test_rdb.get("test_key") == 42) {
                 std::cout << "    ✓ Replay protection\n";
@@ -1127,6 +1154,24 @@ int main(int argc, char** argv) {
                 for (const auto& e : res.errors) std::cout << "    " << e << "\n";
                 return 3;
             }
+            return 0;
+        }
+
+        if (cmd == "replay-db-init") {
+            std::string db_path, key_path;
+            for (int i = 2; i < argc; ++i) {
+                const std::string a = argv[i];
+                if (is_global_opt(a)) { cli_next_arg(i, argc, argv, a); continue; }
+                if      (a == "--replay-db") db_path  = cli_next_arg(i, argc, argv, a);
+                else if (a == "--mac-key")   key_path = cli_next_arg(i, argc, argv, a);
+                else throw std::runtime_error("unknown argument: " + a);
+            }
+            if (db_path.empty() || key_path.empty()) {
+                throw std::runtime_error("replay-db-init requires --replay-db <path> and --mac-key <file>");
+            }
+            const ReplayDB created(db_path, std::filesystem::path(key_path), opt_tpm_counter,
+                                   nocturne::ReplayDbOpen::CreateNew);
+            std::cout << "Initialised empty replay DB at " << db_path << "\n";
             return 0;
         }
 

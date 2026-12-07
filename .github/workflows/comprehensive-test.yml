@@ -294,6 +294,10 @@ jobs:
         # Generate MAC key
         dd if=/dev/urandom of=replay-test/mac.key bs=32 count=1 2>/dev/null
 
+        # Replay DBs must be created explicitly; a missing DB is refused.
+        "$BINARY" replay-db-init --replay-db replay-test/tx.db --mac-key replay-test/mac.key
+        "$BINARY" replay-db-init --replay-db replay-test/rx.db --mac-key replay-test/mac.key
+
         # Replay tracking requires an authenticated sender (wire v4): the
         # packet is signed and the receiver pins the signer.
         "$BINARY" encrypt           --rx-pk test-keys/receiver_x25519_pk.bin           --sign-hsm-uri "file://$(pwd)/test-keys/sender_ed25519_sk.bin"           --replay-db replay-test/tx.db           --mac-key replay-test/mac.key           --in replay-message.txt           --out replay-encrypted.bin

@@ -31,6 +31,7 @@ in a prescan before subcommand dispatch.
 | `self-test`         | Run libsodium + KEM + signer sanity checks.                          |
 | `security-check`    | Inspect file permissions, env vars, entropy.                          |
 | `audit-log`         | Print the audit log header + last N records.                         |
+| `replay-db-init`    | Create an empty replay DB (required once before `--replay-db`).     |
 | `memory-stats`      | Print secure-memory allocator statistics.                            |
 | `hs-demo`           | SIGMA handshake demo over `MemoryTransport`.                          |
 | `dr-demo`           | Double-ratchet encrypt/decrypt over `MemoryTransport`.               |

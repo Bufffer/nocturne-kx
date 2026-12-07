@@ -16,7 +16,8 @@ namespace nocturne {
 
 ReplayDB::ReplayDB(std::filesystem::path                       p,
                    const std::optional<std::filesystem::path>& keyfile,
-                   const std::optional<std::filesystem::path>& tpm_counter_path)
+                   const std::optional<std::filesystem::path>& tpm_counter_path,
+                   ReplayDbOpen                                mode)
     : path_{std::move(p)}, tpm_counter_path_{tpm_counter_path}
 {
     try {
@@ -26,7 +27,13 @@ ReplayDB::ReplayDB(std::filesystem::path                       p,
         // surface a real I/O failure with a useful message.
     }
 
-    if (keyfile && std::filesystem::exists(*keyfile)) {
+    if (keyfile) {
+        // A named key file that is missing is an error. Falling back to a
+        // transient key would create or "validate" a store that can never be
+        // opened again.
+        if (!std::filesystem::exists(*keyfile)) {
+            throw std::runtime_error{"replay db MAC key file not found: " + keyfile->string()};
+        }
         const auto k = read_all(*keyfile);
         if (k.size() == mac_key_.size()) {
             std::memcpy(mac_key_.data(), k.data(), mac_key_.size());
@@ -49,7 +56,17 @@ ReplayDB::ReplayDB(std::filesystem::path                       p,
         throw std::runtime_error{"enc key derivation failed"};
     }
 
-    load();
+    load(mode);
+}
+
+std::optional<std::uint64_t> ReplayDB::read_external_counter() const {
+    if (!tpm_counter_path_ || !std::filesystem::exists(*tpm_counter_path_)) return std::nullopt;
+    const auto cbuf = read_all(*tpm_counter_path_);
+    if (cbuf.size() < 8) {
+        // A truncated counter would silently switch the rollback check off.
+        throw std::runtime_error{"external monotonic counter is corrupted"};
+    }
+    return read_u64_le(cbuf.data());
 }
 
 ReplayDB::~ReplayDB() {
@@ -57,10 +74,30 @@ ReplayDB::~ReplayDB() {
     side_channel::secure_zero_memory(enc_key_.data(), enc_key_.size());
 }
 
-void ReplayDB::load() {
+void ReplayDB::load(ReplayDbOpen mode) {
     std::lock_guard<std::mutex> lk{mu_};
     m_.clear();
-    if (!std::filesystem::exists(path_)) return;
+    const bool file_exists = std::filesystem::exists(path_);
+
+    if (mode == ReplayDbOpen::CreateNew) {
+        if (file_exists) {
+            throw std::runtime_error{"replay db already exists: refusing to overwrite it"};
+        }
+        if (const auto ctr = read_external_counter(); ctr && *ctr > 0) {
+            audit_log::security("ReplayDB", "rollback",
+                                "Replay DB missing while the external counter shows earlier history");
+            throw std::runtime_error{"replaydb rollback detected by external counter: the db was deleted"};
+        }
+        version_ = 0;
+        persist_unlocked();  // Initialisation is durable: the file exists from now on.
+        return;
+    }
+
+    if (!file_exists) {
+        // Never restart from empty state implicitly (NKX-AUD-004).
+        throw std::runtime_error{"replay db not found: refusing to start with empty replay state "
+                                 "(deleted, moved, or never initialised)"};
+    }
 
     const auto raw = read_all(path_);
     if (raw.size() < 16) throw std::runtime_error{"db too small or corrupted"};
@@ -69,16 +106,12 @@ void ReplayDB::load() {
     p += 8;
     const bool is_encrypted = (file_version & (1ULL << 63)) != 0;
 
-    if (tpm_counter_path_ && std::filesystem::exists(*tpm_counter_path_)) {
-        const auto cbuf = read_all(*tpm_counter_path_);
-        if (cbuf.size() >= 8) {
-            const std::uint64_t tpm_v  = read_u64_le(cbuf.data());
-            const std::uint64_t fv_plain = file_version & ~(1ULL << 63);
-            if (fv_plain < tpm_v) {
-                audit_log::security("ReplayDB", "rollback",
-                                    "External monotonic counter indicates rollback");
-                throw std::runtime_error{"replaydb rollback detected by external counter"};
-            }
+    if (const auto tpm_v = read_external_counter()) {
+        const std::uint64_t fv_plain = file_version & ~(1ULL << 63);
+        if (fv_plain < *tpm_v) {
+            audit_log::security("ReplayDB", "rollback",
+                                "External monotonic counter indicates rollback");
+            throw std::runtime_error{"replaydb rollback detected by external counter"};
         }
     }
 
@@ -211,29 +244,36 @@ void ReplayDB::persist_unlocked() {
         if (ec) throw std::runtime_error{"atomic rename failed: " + ec.message()};
     }
 
+    // The DB is committed first: a counter left behind the DB still opens,
+    // whereas a counter ahead of it would lock the store out. A failed
+    // counter update is an error, not a warning. It used to be swallowed,
+    // which silently disabled rollback detection from then on.
     if (tpm_counter_path_) {
-        try {
-            const std::string ctmp = tpm_counter_path_->string() + ".tmp";
-            Bytes              cbuf;
-            cbuf.reserve(8);
-            write_u64_le(cbuf, v);
-            {
-                std::ofstream f{ctmp, std::ios::binary | std::ios::trunc};
-                if (f) {
-                    f.write(reinterpret_cast<const char*>(cbuf.data()),
-                            static_cast<std::streamsize>(cbuf.size()));
-                    f.flush();
-                }
+        const std::string ctmp = tpm_counter_path_->string() + ".tmp";
+        Bytes              cbuf;
+        cbuf.reserve(8);
+        write_u64_le(cbuf, v);
+        {
+            std::ofstream f{ctmp, std::ios::binary | std::ios::trunc};
+            f.write(reinterpret_cast<const char*>(cbuf.data()),
+                    static_cast<std::streamsize>(cbuf.size()));
+            f.flush();
+            if (!f) {
+                audit_log::security("ReplayDB", "counter",
+                                    "Failed to write external monotonic counter");
+                throw std::runtime_error{"external monotonic counter write failed"};
             }
-            std::error_code ec2;
+        }
+        std::error_code ec2;
+        std::filesystem::rename(ctmp, *tpm_counter_path_, ec2);
+        if (ec2) {
+            std::filesystem::remove(*tpm_counter_path_, ec2);
             std::filesystem::rename(ctmp, *tpm_counter_path_, ec2);
             if (ec2) {
-                std::filesystem::remove(*tpm_counter_path_, ec2);
-                std::filesystem::rename(ctmp, *tpm_counter_path_, ec2);
+                audit_log::security("ReplayDB", "counter",
+                                    "Failed to replace external monotonic counter");
+                throw std::runtime_error{"external monotonic counter update failed: " + ec2.message()};
             }
-        } catch (...) {
-            audit_log::warn("ReplayDB", "counter",
-                            "Failed to update external monotonic counter");
         }
     }
 }
