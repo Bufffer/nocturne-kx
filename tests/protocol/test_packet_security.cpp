@@ -3,7 +3,7 @@
 //   * replay counters advance only after authentication,
 //   * replay tracking fails closed without an authenticated sender,
 //   * counters are scoped per pinned sender,
-//   * sender counters taken from a replay DB never repeat.
+//   * sender counters never repeat and strictly increase, with or without a DB.
 //
 // These call the production entry points in src/protocol/messaging.cpp.
 
@@ -25,6 +25,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -109,6 +110,12 @@ struct TempReplayDB {
 /// True when every element is greater than the one before it.
 bool strictly_increasing(const std::vector<std::uint64_t>& v) {
     return std::ranges::adjacent_find(v, std::greater_equal<>{}) == v.end();
+}
+
+/// Microseconds since the Unix epoch, the unit of the sender's clock counter.
+std::uint64_t unix_micros() {
+    return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count());
 }
 
 /// Runs @p rounds rounds of @p senders threads that start together, each
@@ -730,6 +737,56 @@ TEST_CASE("packet v4: concurrent senders never reuse a counter",
         });
         REQUIRE(all == one_to(kRounds * kSenders * kPerSender));
     }
+    SECTION("without a replay DB: the process-wide clock counter") {
+        const auto all = counters_from_concurrent_senders(1, kSenders, kPerSender, [&] {
+            return encrypt_packet(rx.pk, kPlain, EncryptOptions{});
+        });
+        REQUIRE(all.size() == kSenders * kPerSender);
+    }
+}
+
+TEST_CASE("packet v4: without a replay DB the sender's counters strictly increase",
+          "[packet][replay][regression]") {
+    // The sender drew a random 64-bit counter, so a receiver that enforces
+    // increasing counters accepted only about ln(n) of n packets.
+    init_once();
+    auto rx = gen_x25519();
+    constexpr int kPackets = 64;
+
+    SECTION("unsigned packets: microseconds since the Unix epoch, increasing") {
+        const std::uint64_t before = unix_micros();
+        std::vector<std::uint64_t> counters;
+        for (int i = 0; i < kPackets; ++i) {
+            auto wire = encrypt_packet(rx.pk, kPlain, EncryptOptions{.aad = kAad});
+            REQUIRE(wire.has_value());
+            REQUIRE(decrypt_packet(rx.pk, rx.sk, *wire).value() == kPlain);
+            counters.push_back(parse(*wire).counter);
+        }
+        REQUIRE(strictly_increasing(counters));
+        // A receiver's high-water mark takes every one of them.
+        TempReplayDB receiver;
+        for (const std::uint64_t c : counters) {
+            REQUIRE(receiver.get()->advance_scoped("rx", std::string("snd"), std::nullopt, c));
+        }
+        // Never behind the clock, so a restarted sender starts above the
+        // counters its previous run sent (if the clock did not go back).
+        REQUIRE(counters.front() >= before);
+        REQUIRE(counters.back() < unix_micros() + 60'000'000);
+    }
+    SECTION("signed packets to a receiver that tracks replays: all accepted") {
+        MemSigner signer;
+        TempReplayDB rx_db;
+        const DecryptOptions dec{.expected_signer_ed25519_pk = signer.pk(), .replay_db = rx_db.get()};
+        for (int i = 0; i < kPackets; ++i) {
+            CAPTURE(i);
+            const Bytes msg{static_cast<std::uint8_t>(i)};
+            auto wire = encrypt_packet(rx.pk, msg, EncryptOptions{.signer = &signer});
+            REQUIRE(wire.has_value());
+            auto r = decrypt_packet(rx.pk, rx.sk, *wire, dec);
+            REQUIRE(r.has_value());
+            REQUIRE(*r == msg);
+        }
+    }
 }
 
 TEST_CASE("ReplayDB: a failed persist rolls the counter back", "[replay]") {
@@ -1030,8 +1087,8 @@ TEST_CASE("packet v4: KEM path replay requires sender authentication and commits
 
 TEST_CASE("packet v4: KEM path sender counters never repeat and strictly increase",
           "[packet][replay][pqc][regression]") {
-    // Same sender-counter fix as the X25519 path: an atomic take-next with
-    // a replay DB.
+    // Same sender-counter fixes as the X25519 path: an atomic take-next with
+    // a replay DB, the clock counter without one.
     init_once();
     auto kem = pqc::KEMFactory{}.create(pqc::KEMType::HYBRID_X25519_MLKEM1024);
     auto kp  = kem->generate_keypair();
@@ -1046,6 +1103,21 @@ TEST_CASE("packet v4: KEM path sender counters never repeat and strictly increas
                                       EncryptOptions{.replay_db = tx_db.get()});
         });
         REQUIRE(all == one_to(kRounds * kSenders * kPerSender));
+    }
+    SECTION("without a replay DB: increasing, and accepted by a tracking receiver") {
+        MemSigner signer;
+        TempReplayDB rx_db;
+        const DecryptOptions dec{.expected_signer_ed25519_pk = signer.pk(), .replay_db = rx_db.get()};
+        std::vector<std::uint64_t> counters;
+        for (int i = 0; i < 16; ++i) {
+            CAPTURE(i);
+            auto wire = encrypt_packet_kem(pqc::KEMType::HYBRID_X25519_MLKEM1024, kp.public_key, kPlain,
+                                           EncryptOptions{.signer = &signer});
+            REQUIRE(wire.has_value());
+            counters.push_back(parse(*wire).counter);
+            REQUIRE(decrypt_packet_kem(kp.public_key, kp.secret_key, *wire, dec).has_value());
+        }
+        REQUIRE(strictly_increasing(counters));
     }
 }
 

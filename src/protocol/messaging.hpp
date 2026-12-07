@@ -18,9 +18,10 @@
 /// designated initializer instead of relying on positional defaults.
 ///
 /// @par Thread safety
-///   The functions hold no global state of their own; thread safety
-///   is delegated to whatever @c ReplayDB / @c HSMInterface instance
-///   the caller passes through @c EncryptOptions::replay_db /
+///   The only global state is the atomic clock counter senders use
+///   without a replay DB (see @c EncryptOptions::replay_db). Otherwise
+///   thread safety is delegated to whatever @c ReplayDB / @c HSMInterface
+///   instance the caller passes through @c EncryptOptions::replay_db /
 ///   @c EncryptOptions::signer.
 /// @par Error contract (P6.1b)
 ///   All four entry points return `Result<Bytes>`. Every adversarial or
@@ -82,6 +83,19 @@ struct EncryptOptions {
     /// receiver key (1, 2, 3, ...; shared by all sessions and signers).
     /// The read, the increment and the write happen under the DB's lock,
     /// so threads sharing the DB never send the same counter.
+    ///
+    /// When null, the counter is the wall-clock time in microseconds
+    /// since the Unix epoch (@c std::chrono::system_clock), raised to the
+    /// previous value + 1 when needed, so it strictly increases within
+    /// the process. Assumption: the system clock never goes back across
+    /// restarts (no backward NTP step, manual change or RTC reset). If it
+    /// does, or if a process restarts while its counter is still ahead of
+    /// the clock (possible only after bursts above one packet per
+    /// microsecond), receivers reject the new packets as replays until
+    /// the clock passes the last counter they accepted. The counter also
+    /// reveals the sender's clock at encryption time. Do not move a sender
+    /// from clock counters to a DB for a receiver that already saw them:
+    /// DB counters start at 1 and would be rejected.
     ReplayDB* replay_db{nullptr};
 
     /// Discriminator bound into signature transcripts and replay-counter

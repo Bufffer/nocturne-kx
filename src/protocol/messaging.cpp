@@ -23,6 +23,8 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <exception>
@@ -73,6 +75,29 @@ class SecretGuard {
     std::uint8_t* ptr_;
     std::size_t   len_;
 };
+
+/// Packet counter for a sender that keeps no replay DB: microseconds since
+/// the Unix epoch (system_clock), raised to the previous value + 1 when the
+/// clock has not moved on. The compare-exchange loop is an atomic max, so
+/// the counters strictly increase across all threads of the process. A
+/// random counter (the old behaviour) let a receiver that enforces
+/// increasing counters accept only about ln(n) of n packets. Across
+/// restarts this relies on the clock never going back; see
+/// EncryptOptions::replay_db.
+[[nodiscard]] std::uint64_t next_clock_counter() noexcept {
+    static std::atomic<std::uint64_t> last{0};
+    const auto since_epoch = std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    const std::uint64_t now = since_epoch > 0 ? static_cast<std::uint64_t>(since_epoch) : 0;
+    // Relaxed suffices: only the value matters, and all read-modify-writes
+    // of one atomic are totally ordered, so no two callers get one value.
+    std::uint64_t prev = last.load(std::memory_order_relaxed);
+    std::uint64_t next = 0;
+    do {
+        next = std::max(now, prev + 1);
+    } while (!last.compare_exchange_weak(prev, next, std::memory_order_relaxed));
+    return next;
+}
 
 /// True when the receiver pinned at least one signer for this call.
 ///
@@ -305,9 +330,7 @@ Result<Bytes> encrypt_packet(
         p.counter = opts.replay_db->next_scoped("tx:" + hexify(receiver_x25519_pk),
                                                 std::nullopt, std::nullopt);
     } else {
-        std::uint64_t c{0};
-        randombytes_buf(&c, sizeof(c));
-        p.counter = c;
+        p.counter = next_clock_counter();
     }
 
     if (opts.use_ratchet) {
@@ -498,9 +521,7 @@ Result<Bytes> encrypt_packet_kem(
         p.counter = opts.replay_db->next_scoped("tx-kem:" + hexify(pk_prefix),
                                                 std::nullopt, std::nullopt);
     } else {
-        std::uint64_t c{0};
-        randombytes_buf(&c, sizeof(c));
-        p.counter = c;
+        p.counter = next_clock_counter();
     }
 
     p.aad = opts.aad;
