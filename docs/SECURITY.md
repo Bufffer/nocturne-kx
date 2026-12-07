@@ -15,14 +15,14 @@ Nocturne-KX's security rests on these hardness assumptions holding simultaneousl
 |---|---|---|
 | Classical KEM | X25519 | CDH in Curve25519 |
 | PQ KEM | ML-KEM-1024 (NIST FIPS 203) | Module-LWE |
-| KEM combiner | SP 800-56C R2 HKDF-SHA-256 | Hybrid-safe: one component breaking does not break the combined secret |
+| KEM combiner | Keyed BLAKE2b-256 over both shared secrets (project-specific, not SP 800-56C) | Keyed BLAKE2b is a PRF: the combined secret stays secret while either input does. It does not bind the KEM ciphertexts or public keys (NKX-AUD-008); packets bind the ciphertext through the AEAD associated data |
 | AEAD | XChaCha20-Poly1305 | Indistinguishable under chosen ciphertext, 256-bit key, 192-bit nonce |
 | Classical signatures | Ed25519 (RFC 8032, deterministic) | ECDLP in Edwards25519 |
 | PQ signatures | ML-DSA-87 (NIST FIPS 204) | Module-LWE, security level 5 |
 | Hash / MAC | BLAKE2b-256 | Collision resistance |
-| KDF | HKDF-SHA-256 | PRF security of HMAC-SHA-256 |
+| KDF | Keyed BLAKE2b-256 with a label per purpose | PRF security of keyed BLAKE2b |
 
-Every operation goes through libsodium or liboqs. No hand-rolled primitive exists anywhere in `src/`. If a code review surfaces one, open an issue immediately.
+Every primitive is a libsodium or liboqs call. The constructions built from them (KEM combiner, packet key schedule and format, replay DB, handshake) are this project's own and have not had an independent review.
 
 ## Production hardening checklist
 
@@ -55,7 +55,7 @@ Every operation goes through libsodium or liboqs. No hand-rolled primitive exist
 - **Network metadata.** Packet sizes and timing are observable. Traffic analysis is not addressed.
 - **Denial of service.** The library does not rate-limit. Callers must enforce limits at the transport or service layer, per connection or per authenticated peer. `MAX_PACKET_SIZE` bounds the work done for a single packet.
 - **Compromised HSM PIN.** If an attacker obtains the HSM PIN and physical/network access to the token, they can sign arbitrary messages. Dual-control rotation requires two operators, which raises the bar but does not eliminate the risk.
-- **Quantum breaks on classical components.** In hybrid mode, breaking ML-KEM-1024 alone does not recover the combined secret, but the classical X25519 component is not quantum-safe. Pure `--kem mlkem1024` mode removes the classical dependency at the cost of interoperability with non-PQC peers.
+- **Quantum breaks on classical components.** In hybrid mode, breaking ML-KEM-1024 alone does not recover the combined secret, but the classical X25519 component is not quantum-safe. Pure `--kem mlkem` mode removes the classical dependency at the cost of interoperability with non-PQC peers.
 
 ## Reporting vulnerabilities
 

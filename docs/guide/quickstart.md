@@ -65,8 +65,10 @@ cleanly.
 
 ## Generate hybrid PQC keys
 
-Hybrid mode runs X25519 *and* ML-KEM-1024 in parallel, combining the
-shared secrets via NIST SP 800-56C R2. An attacker has to break both.
+Hybrid mode runs X25519 *and* ML-KEM-1024, then hashes both shared
+secrets together with keyed BLAKE2b, so recovering a packet key needs
+both. (The combiner is project-specific, not an SP 800-56C KDF; see
+[KEM modes](../pqc/kem#hybrid-combiner).)
 
 ```bash
 ./build/nocturne-kx gen-receiver ./keys --kem hybrid
@@ -103,12 +105,13 @@ echo "meet at midnight" | ./build/nocturne-kx encrypt \
 What just happened, in plain English:
 
 1. The CLI loaded the receiver's hybrid public key (1600 B).
-2. It ran `pqc::HybridKEM::encapsulate` to produce a 1600 B ciphertext
-   and a 32 B combined shared secret, mixing X25519 ECDH and
-   ML-KEM-1024 encapsulation outputs through SP 800-56C R2 with
-   `NOCTURNE_PROTOCOL_VERSION=4` as domain separator.
-3. The combined secret keyed an XChaCha20-Poly1305 AEAD over the
-   plaintext + `--aad`.
+2. It ran `pqc::HybridKEM::encapsulate` to produce a 1601 B ciphertext
+   and a 32 B combined shared secret: keyed BLAKE2b over the X25519 and
+   ML-KEM-1024 shared secrets, with `pqc::PROTOCOL_VERSION = 4` in the
+   hashed input.
+3. A key derived from the combined secret keyed XChaCha20-Poly1305 over
+   the plaintext; the header, the KEM ciphertext and `--aad` are
+   authenticated as associated data.
 4. A hybrid Ed25519 ⊕ ML-DSA-87 signature was computed over the
    serialised packet head (everything before the signature block).
 5. A monotonic counter was written to `./replay.db` for the

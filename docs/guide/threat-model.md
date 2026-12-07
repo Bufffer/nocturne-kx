@@ -26,8 +26,9 @@ in 2032. With hybrid X25519 ⊕ ML-KEM-1024 plus hybrid Ed25519 ⊕ ML-DSA-87,
 both the symmetric key and the signature stay confidential / unforgeable
 even when the classical layer falls, and vice versa.
 
-**Mitigation:** Hybrid KEM + hybrid signature modes, on by default in
-the docs' quickstart. NIST Level 5 post-quantum security parameter
+**Mitigation:** Hybrid KEM + hybrid signature modes, as used in the
+quickstart. They are opt-in: the CLI defaults to classical X25519 with
+no PQC signature. NIST Level 5 post-quantum security parameter
 (ML-KEM-1024, ML-DSA-87), the largest standard variants.
 
 ### Replay of a captured ciphertext

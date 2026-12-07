@@ -54,6 +54,7 @@ Internal sanitizer run (AddressSanitizer + UndefinedBehaviorSanitizer) on saniti
 Claims that the code did not back were corrected (NKX-AUD-027). Entries in the 1.0.0-alpha section below were corrected in place where they described behaviour the code never had.
 
 - **No FIPS mode (NKX-AUD-023):** `-DENABLE_FIPS=ON` only defined `NOCTURNE_FIPS_MODE`, which no code read, while the build summary printed "FIPS mode: ON". The option is gone; passing it now prints a CMake warning, and the Dockerfile no longer sets it. PKCS11HSM's `require_fips` (and `NOCTURNE_HSM_FIPS`) is documented as what it is: a label that `get_status()` reports, never enforced. PKCS#11 v2.40 has no standard FIPS token flag to check.
+- **Hybrid KEM combiner (NKX-AUD-008):** the docs called it an "SP 800-56C R2" (HKDF-SHA-256) combiner. It is a project-specific keyed-BLAKE2b hash over both shared secrets that does not bind the KEM ciphertexts or public keys; packets bind the ciphertext through the AEAD associated data, stand-alone `HybridKEM` users must do it themselves. The docs now give the real construction and labels, the 1601-byte hybrid ciphertext, and the real CLI defaults (`--kem x25519`, no PQC signature; hybrid is recommended, not default). A hybrid PQC signature does not satisfy a receiver that pins only `--expect-signer`.
 
 ---
 
@@ -66,7 +67,7 @@ First tagged release. The codebase is feature-complete for the hybrid PQC use ca
 **Post-quantum cryptography**
 - ML-KEM-1024 KEM wrapper over liboqs (NIST FIPS 203). Three modes: `x25519`, `hybrid` (X25519 + ML-KEM-1024), `mlkem1024`.
 - ML-DSA-87 signature wrapper over liboqs (NIST FIPS 204). Three modes: `ed25519`, `hybrid` (Ed25519 + ML-DSA-87), `mldsa`.
-- Hybrid KEM combiner following NIST SP 800-56C R2 HKDF-SHA-256. `NOCTURNE_PROTOCOL_VERSION=4` is the domain separator; bumping the combiner increments this constant without touching the wire format version.
+- Hybrid KEM combiner: keyed BLAKE2b-256 (key `"nocturne-hybrid-kem-v1"`) over both shared secrets and `NOCTURNE_PROTOCOL_VERSION=4`; bumping the combiner increments this constant without touching the wire format version. (Corrected: this entry used to call it an SP 800-56C R2 HKDF-SHA-256 combiner. It is project-specific and does not bind the KEM ciphertexts or public keys, NKX-AUD-008.)
 - `KEMInterface` / `KEMFactory` / `SignatureScheme` / `SignatureFactory` — polymorphic PQC interfaces. All methods `[[nodiscard]]`, all return `Result<T>`.
 - `FLAG_HAS_PQC_KEM` (0x04) and `FLAG_HAS_PQC_SIG` (0x08) wire flags. Receiver auto-detects mode from the flags byte.
 
@@ -121,7 +122,7 @@ First tagged release. The codebase is feature-complete for the hybrid PQC use ca
 
 ### Security
 
-All cryptographic operations use libsodium or liboqs. No hand-rolled cipher, hash, or constant-time comparison exists in `src/`. If a code review surfaces one, open an issue immediately.
+Every primitive is a libsodium or liboqs call. (Corrected: this entry used to say that no hand-rolled constant-time comparison exists in `src/`; `src/core/side_channel.cpp` has small hand-written constant-time helpers, and the hybrid KEM combiner and packet key schedule are project-specific constructions.) If a code review surfaces a hand-rolled cipher, hash or MAC, open an issue immediately.
 
 ---
 

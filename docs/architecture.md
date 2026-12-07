@@ -49,10 +49,10 @@ AEAD, signing, replay-DB write, and audit-log entry into a transaction.
 
 Sender side:
 
-1. `KEMFactory::create(HYBRID_X25519_MLKEM1024)` → `encapsulate(receiver_pk)` returns 1600 B ciphertext + 32 B shared secret.
-2. `combine_secrets(NOCTURNE_PROTOCOL_VERSION=4)` runs the SP 800-56C R2 KDF over `x25519_ss || mlkem_ss`.
-3. The combined secret keys `aead.hpp`'s XChaCha20-Poly1305 over plaintext + AAD; output carries a 16 B Poly1305 tag.
-4. `SignatureFactory` signs the canonical-bytes head; the resulting signature lives in the packet's trailing block.
+1. `KEMFactory::create(HYBRID_X25519_MLKEM1024)` → `encapsulate(receiver_pk)` returns a 1601 B ciphertext (1 B version, 32 B X25519 ephemeral key, 1568 B ML-KEM ciphertext) + 32 B shared secret.
+2. Inside `encapsulate`, `combine_secrets` computes `BLAKE2b-256(key = "nocturne-hybrid-kem-v1", x25519_ss || mlkem_ss || u32be(pqc::PROTOCOL_VERSION = 4) || "encapsulation")`. This is a project-specific combiner, not the SP 800-56C Rev. 2 KDF, and it does not bind the ciphertexts or public keys (NKX-AUD-008).
+3. The AEAD key is `BLAKE2b-256(key = "nocturne-kem-tx-v4", combined secret)`. XChaCha20-Poly1305 with a fresh random nonce encrypts the plaintext; the associated data covers the header fields, the signer binding, the KEM type and ciphertext, and the caller's AAD. Output carries a 16 B Poly1305 tag.
+4. `SignatureFactory` signs the serialised packet with the signature fields cleared; the resulting signature lives in the packet's trailing block.
 5. `packet.cpp::serialize` writes the v4 wire format. Every step returns `Result<T>`; the first typed error short-circuits the chain.
 
 The receiver runs the dual in reverse: `deserialize` first, then `peek`
@@ -99,19 +99,26 @@ CI against SoftHSM2, see `.github/workflows/cmake.yml` step
 
 ## libsodium boundary
 
-> Never roll your own crypto. Every cryptographic operation in
-> Nocturne-KX is either a libsodium call, a liboqs call, or a
-> combination computed by an OASIS/NIST-published combiner.
+> Never roll your own primitives. Every cipher, hash, MAC, signature,
+> KEM and RNG call in Nocturne-KX is a libsodium or liboqs call. The
+> constructions built from them (the hybrid KEM combiner, the packet key
+> schedule and format, the replay DB store, the handshake) are this
+> project's own and have not had an independent review.
 
 In practice that means:
 
 - AEAD: `crypto_aead_xchacha20poly1305_ietf_*`
 - DH: `crypto_kx_*` and `crypto_scalarmult_*`
 - Signatures: `crypto_sign_*` (Ed25519, RFC 8032 deterministic)
-- Hash: `crypto_generichash_*` (BLAKE2b)
-- KDF: `crypto_kdf_hkdf_sha256_*`
+- Hash and KDF: `crypto_generichash_*` (BLAKE2b, keyed with a label per
+  purpose); the handshake also uses `crypto_kdf_derive_from_key`
+- MAC: `crypto_auth` (HMAC-SHA-512-256, handshake key confirmation)
+- Password hashing: `crypto_pwhash` (Argon2id, `NCHSM2` key envelopes)
 - RNG: `randombytes_buf` (and `OQS_randombytes_*` inside liboqs)
-- Memory: `sodium_memzero`, `sodium_memcmp`, `sodium_mlock`
+- Memory: `sodium_memzero`, `sodium_memcmp`, `sodium_malloc`
 
-If a code review ever surfaces a hand-rolled cipher, hash, or constant-time
-comparison in `src/`, treat it as a bug, open an issue.
+If a code review surfaces a hand-rolled cipher, hash or MAC in `src/`,
+treat it as a bug and open an issue. `src/core/side_channel.cpp` does
+contain small hand-written constant-time helpers (`ct_select`,
+`constant_time_conditional_copy`, the deprecated
+`constant_time_string_compare`).

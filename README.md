@@ -8,7 +8,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![C++23](https://img.shields.io/badge/C%2B%2B-23-blue)](#build)
 
-Nocturne-KX is a C++23 cryptographic communication toolkit built around a hybrid post-quantum KEM. It combines classical X25519 ECDH with ML-KEM-1024 (CRYSTALS-Kyber, NIST FIPS 203) and Ed25519 signatures with ML-DSA-87 (CRYSTALS-Dilithium, NIST FIPS 204) through SP 800-56C R2 combiners, so an attacker has to break both the classical and post-quantum layers to recover plaintext. All cryptographic operations go through libsodium or liboqs — no hand-rolled primitives anywhere in the codebase.
+Nocturne-KX is a C++23 cryptographic communication toolkit built around a hybrid post-quantum KEM. It combines classical X25519 ECDH with ML-KEM-1024 (CRYSTALS-Kyber, NIST FIPS 203); the two shared secrets are hashed together with keyed BLAKE2b, so recovering a packet key needs both. Packets can be signed with Ed25519, ML-DSA-87 (CRYSTALS-Dilithium, NIST FIPS 204) or both concatenated, in which case both signatures must verify. Every primitive comes from libsodium or liboqs. The constructions built on top of them (the KEM combiner, the packet key schedule and format) are this project's own; they are not NIST SP 800-56C constructions and have not had an independent review.
 
 The library ships as a single static binary with no runtime dependencies beyond libsodium.
 
@@ -140,11 +140,11 @@ cat plaintext
 
 | Mode | Flag | Ciphertext | Shared secret | Post-quantum |
 |---|---|---|---|---|
-| `x25519` | `--kem x25519` | 32 B | 32 B | No |
-| `hybrid` | `--kem hybrid` | 1600 B | 32 B (combined) | Yes |
-| `mlkem1024` | `--kem mlkem1024` | 1568 B | 32 B | Yes (only) |
+| `x25519` | `--kem x25519` (default) | 32 B (ephemeral public key) | 32 B | No |
+| `hybrid` | `--kem hybrid` | 1601 B (1 B version + 32 B X25519 + 1568 B ML-KEM) | 32 B (combined) | Yes |
+| `mlkem` | `--kem mlkem` | 1568 B | 32 B | Yes (only) |
 
-Hybrid mode feeds both shared secrets through the SP 800-56C R2 KDF with `NOCTURNE_PROTOCOL_VERSION=4` as domain separator. This is the default and recommended mode.
+Hybrid mode combines the two shared secrets as `BLAKE2b-256(key = "nocturne-hybrid-kem-v1", ss_x25519 || ss_mlkem || u32be(4) || "encapsulation")`, where 4 is `pqc::PROTOCOL_VERSION`. This combiner is project-specific: it is not the NIST SP 800-56C Rev. 2 KDF, and it does not bind the KEM ciphertexts or public keys (NKX-AUD-008). Inside a packet the KEM type and ciphertext are covered by the AEAD associated data, so a modified ciphertext is rejected; code that uses `HybridKEM` on its own must bind the ciphertext itself. `hybrid` is the recommended mode, but the CLI default is `x25519`.
 
 
 ## HSM integration
@@ -217,7 +217,7 @@ CI runs four workflows on every push: sanitizer build (ASAN + UBSAN + MSAN), com
 
 ## Security
 
-All cryptographic operations are either libsodium calls, liboqs calls, or combinations through an OASIS/NIST-published combiner. If you find a hand-rolled cipher, hash, or constant-time comparison anywhere in `src/`, treat it as a bug.
+Every cipher, hash, MAC, signature, KEM and RNG call is a libsodium or liboqs call. The constructions that combine them (the hybrid KEM combiner, the packet key schedule and format, the replay DB store, the handshake) are this project's own and have not had an independent review. `src/core/side_channel.cpp` also has a few small hand-written constant-time helpers (`ct_select`, `constant_time_conditional_copy`, the deprecated `constant_time_string_compare`). Treat any hand-rolled cipher, hash or MAC in `src/` as a bug.
 
 To report a vulnerability, email **serdarogluibrahim@gmail.com**. Do not open a public issue.
 

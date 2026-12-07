@@ -10,7 +10,7 @@ C++23 cryptographic communication toolkit. libsodium + optional liboqs (ML-KEM-1
 - `src/tcp_tls_transport.hpp` — `TlsAcceptor` + `TcpTlsTransport` (OpenSSL, TLS 1.3 only, optional mTLS, 4B BE length-prefixed framing)
 - `src/hsm/{hsm_interface,pkcs11_hsm,hsm_errors}.hpp` — production HSM hierarchy
 - `src/security/{audit_logger,key_rotation,siem_connector}.hpp` — hash-chained signed audit, dual-control rotation, SIEM formatters
-- `src/pqc/pqc_config.hpp`, `src/pqc/kem/{kem_interface,kem_factory,mlkem_wrapper,hybrid_kem}` — ML-KEM-1024 + X25519 hybrid KEM (NIST SP 800-56Cr2 combiner)
+- `src/pqc/pqc_config.hpp`, `src/pqc/kem/{kem_interface,kem_factory,mlkem_wrapper,hybrid_kem}` — ML-KEM-1024 + X25519 hybrid KEM (project-specific keyed-BLAKE2b combiner; not SP 800-56C, does not bind ciphertexts/public keys — NKX-AUD-008; packets bind the KEM ct via the AEAD AD)
 - `src/core/side_channel.{hpp,cpp}` — `constant_time_compare` (sodium_memcmp) and `secure_zero_memory` (sodium_memzero), nothing else
 
 ## Build

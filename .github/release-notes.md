@@ -6,7 +6,7 @@ First tagged release of Nocturne-KX, a C++23 hybrid post-quantum cryptographic t
 
 ### What's included
 
-- **Hybrid PQC KEM** — X25519 + ML-KEM-1024 (NIST FIPS 203) via SP 800-56C R2 combiner. Also supports classical-only and pure ML-KEM modes.
+- **Hybrid PQC KEM** — X25519 + ML-KEM-1024 (NIST FIPS 203), the two secrets combined with keyed BLAKE2b (a project-specific combiner, not SP 800-56C). Also supports classical-only and pure ML-KEM modes.
 - **Hybrid PQC signatures** — Ed25519 + ML-DSA-87 (NIST FIPS 204). Both halves must verify.
 - **Bidirectional replay protection** — per-session monotonic counters, AEAD-encrypted and MAC-authenticated on disk, atomic `rename(2)` writes.
 - **PKCS#11 HSM integration** — full OASIS v2.40 `CK_FUNCTION_LIST`, validated against SoftHSM2 in CI. Compatible with Thales Luna, Utimaco, YubiHSM2, AWS CloudHSM.
@@ -44,7 +44,7 @@ cmake --build build -j
 
 ### Security notice
 
-This software has **not undergone independent security audit or penetration testing**. It is provided for research, evaluation, and prototyping. All cryptographic operations go through libsodium or liboqs — no hand-rolled primitives exist in `src/`.
+This software has **not undergone independent security audit or penetration testing**. It is provided for research, evaluation, and prototyping. Every primitive is a libsodium or liboqs call; the constructions that combine them (KEM combiner, packet format, replay DB, handshake) are this project's own and have not been reviewed independently.
 
 To report a vulnerability: **serdarogluibrahim@gmail.com**. Do not open a public issue.
 

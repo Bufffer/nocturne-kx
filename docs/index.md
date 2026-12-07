@@ -64,7 +64,7 @@ Nocturne-KX is the answer for teams that need to ship a single binary
 ::: tip Cryptographic stack
 **Classical:** X25519 ECDH (RFC 7748), Ed25519 (RFC 8032), XChaCha20-Poly1305 (RFC 8439), BLAKE2b, Argon2id.
 **Post-quantum:** ML-KEM-1024 (NIST FIPS 203, Level 5), ML-DSA-87 (NIST FIPS 204, Level 5) via liboqs.
-**Combiner:** NIST SP 800-56C Revision 2 KDF with explicit domain separation per protocol version.
+**Combiner:** keyed BLAKE2b over both shared secrets, labelled per protocol version. Project-specific, not an SP 800-56C KDF; packets authenticate the KEM ciphertext in the AEAD associated data.
 :::
 
 ::: warning Operational defaults
