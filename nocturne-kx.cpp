@@ -291,6 +291,8 @@ Subcommands:
          encrypt/decrypt refuse a missing DB rather than restart every replay
          counter at zero. Refuses to overwrite an existing DB, and with
          --tpm-counter refuses while the counter shows earlier history.
+         A DB written with --tpm-counter is bound to it: every later
+         encrypt/decrypt must pass the same --tpm-counter.
 
   memory-stats
       -> Shows secure memory allocation statistics.

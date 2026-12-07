@@ -15,6 +15,15 @@
 /// detected by an optional external monotonic counter (TPM-backed or
 /// file-bridged) the user supplies.
 ///
+/// **Counter binding.** A store written while an external counter is
+/// configured records that in its encrypted, authenticated content, as
+/// the metadata line `#counter-bound:1`. From then on it refuses to open
+/// without a counter path, or with the counter file missing, instead of
+/// silently dropping rollback detection. Metadata keys start with '#',
+/// which no counter key can, and an unknown one is refused rather than
+/// ignored. A store without metadata (every store written before
+/// binding existed) opens exactly as before.
+///
 /// **Legacy format.** Older deployments may still hold an unencrypted
 /// `[version|json_len|json|MAC]` file. The loader auto-detects via the
 /// MSB of the version field; the encrypted format sets that bit.
@@ -90,12 +99,16 @@ class ReplayDB {
     ///                         load() refuses to open a file whose
     ///                         version is less than the counter's
     ///                         value, and CreateNew refuses while the
-    ///                         counter shows earlier history.
+    ///                         counter shows earlier history. The first
+    ///                         write with a counter configured binds the
+    ///                         store to it for good (see "Counter
+    ///                         binding" above).
     /// @param mode             ExistingOnly (default) or CreateNew.
     /// @par Exception safety: Strong. Throws @ref IOError /
     ///                        std::runtime_error on a missing or already
     ///                        existing file (per @p mode), corrupt files,
-    ///                        size mismatches, MAC failures or rollback.
+    ///                        size mismatches, MAC failures, rollback, or a
+    ///                        counter-bound store opened without its counter.
     ReplayDB(std::filesystem::path                       p,
              const std::optional<std::filesystem::path>& keyfile          = std::nullopt,
              const std::optional<std::filesystem::path>& tpm_counter_path = std::nullopt,
@@ -162,6 +175,9 @@ class ReplayDB {
     [[nodiscard]] std::optional<std::uint64_t> read_external_counter() const;
     /// @pre tpm_counter_path_ is set.
     void write_external_counter(std::uint64_t value) const;
+    /// Create the counter file at version_ if a counter path is set but
+    /// the file does not exist yet.
+    void ensure_external_counter_unlocked() const;
 
     static std::string db_temp_path(const std::filesystem::path& p) {
         return p.string() + ".tmp";
@@ -188,6 +204,9 @@ class ReplayDB {
     /// Version of the store as last read from or written to disk.
     std::uint64_t                                                                     version_{1};
     std::optional<std::filesystem::path>                                              tpm_counter_path_{};
+    /// Written into the store; set when it was loaded bound or a counter
+    /// path is configured. Never cleared.
+    bool                                                                              counter_bound_{false};
 };
 
 }  // namespace nocturne

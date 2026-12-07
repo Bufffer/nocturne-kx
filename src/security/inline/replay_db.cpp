@@ -13,6 +13,7 @@
 #include <cstring>
 #include <limits>
 #include <stdexcept>
+#include <string_view>
 #include <system_error>
 #include <utility>
 
@@ -26,6 +27,12 @@
 
 namespace nocturne {
 namespace {
+
+/// Metadata lines use the "key:value" layout of the counter lines. Their
+/// keys start with '#', which no counter key can: make_scope_key() always
+/// starts with "rx=", and stores from before scoped keys used hex keys.
+constexpr char             kMetaPrefix      = '#';
+constexpr std::string_view kCounterBoundKey = "#counter-bound";
 
 /// A store file this process has just created with exclusive-create
 /// semantics (POSIX O_CREAT|O_EXCL; on Windows _O_EXCL, i.e. CreateFileW
@@ -197,6 +204,17 @@ void ReplayDB::write_external_counter(std::uint64_t value) const {
     }
 }
 
+void ReplayDB::ensure_external_counter_unlocked() const {
+    // A store written while a counter is configured is counter-bound and
+    // refuses to open without its counter file. Create that file before
+    // the store, at the version already on disk (never ahead of it), so a
+    // failure between the store write and the counter update cannot leave
+    // a bound store whose counter does not exist.
+    if (tpm_counter_path_ && !std::filesystem::exists(*tpm_counter_path_)) {
+        write_external_counter(version_);
+    }
+}
+
 ReplayDB::~ReplayDB() {
     side_channel::secure_zero_memory(mac_key_.data(), mac_key_.size());
     side_channel::secure_zero_memory(enc_key_.data(), enc_key_.size());
@@ -224,7 +242,8 @@ void ReplayDB::load(ReplayDbOpen mode) {
     p += 8;
     const bool is_encrypted = (file_version & (1ULL << 63)) != 0;
 
-    if (const auto tpm_v = read_external_counter()) {
+    const auto tpm_v = read_external_counter();
+    if (tpm_v) {
         const std::uint64_t fv_plain = file_version & ~(1ULL << 63);
         if (fv_plain < *tpm_v) {
             audit_log::security("ReplayDB", "rollback",
@@ -292,6 +311,7 @@ void ReplayDB::load(ReplayDbOpen mode) {
         json_s.assign(reinterpret_cast<const char*>(pt.data()), pt.size());
     }
 
+    bool stored_bound = false;
     std::istringstream iss{json_s};
     std::string        line;
     while (std::getline(iss, line)) {
@@ -301,6 +321,16 @@ void ReplayDB::load(ReplayDbOpen mode) {
         if (pos == std::string::npos) continue;
         const std::string k       = line.substr(0, pos);
         const std::string val_str = line.substr(pos + 1);
+        if (!k.empty() && k.front() == kMetaPrefix) {
+            // Metadata is authenticated like the counters and is never
+            // skipped: a flag this version does not know may carry a
+            // requirement it would otherwise silently drop.
+            if (k != kCounterBoundKey || val_str != "1") {
+                throw std::runtime_error{"replay db carries unsupported metadata: " + k};
+            }
+            stored_bound = true;
+            continue;
+        }
         if (val_str.empty()) continue;
         try {
             const std::uint64_t v = std::stoull(val_str);
@@ -310,6 +340,19 @@ void ReplayDB::load(ReplayDbOpen mode) {
             // audit-verify if they want to know about it.
         }
     }
+
+    // A counter-bound store without its counter would open with rollback
+    // detection silently switched off: no counter path configured, or the
+    // counter file deleted to get past the version check above.
+    if (stored_bound && !tpm_v) {
+        audit_log::security("ReplayDB", "rollback",
+                            "Counter-bound replay DB opened without its external counter");
+        throw std::runtime_error{tpm_counter_path_
+            ? "replay db is bound to an external monotonic counter, but the counter file is missing"
+            : "replay db is bound to an external monotonic counter: refusing to open it without one"};
+    }
+    counter_bound_ = stored_bound || tpm_counter_path_.has_value();
+
     // Keep the plain counter: the MSB is only the on-disk "encrypted"
     // marker. Storing it here made the next persist() authenticate the
     // wrong version, so the file became undecryptable on the open after.
@@ -326,8 +369,10 @@ void ReplayDB::create_unlocked() {
                             "Replay DB missing while the external counter shows earlier history");
         throw std::runtime_error{"replaydb rollback detected by external counter: the db was deleted"};
     }
-    version_ = 0;
+    version_       = 0;
+    counter_bound_ = tpm_counter_path_.has_value();
     const Bytes sealed = seal_unlocked(1);
+    ensure_external_counter_unlocked();
     file.commit(sealed);  // Initialisation is durable: the file exists from now on.
     version_ = 1;
     if (tpm_counter_path_) {
@@ -337,6 +382,7 @@ void ReplayDB::create_unlocked() {
 
 Bytes ReplayDB::seal_unlocked(std::uint64_t version) const {
     std::ostringstream oss;
+    if (counter_bound_) oss << kCounterBoundKey << ":1\n";
     for (const auto& [key, counter] : m_) oss << key << ':' << counter << '\n';
     const std::string js = oss.str();
 
@@ -367,9 +413,10 @@ Bytes ReplayDB::seal_unlocked(std::uint64_t version) const {
 
 void ReplayDB::persist_unlocked() {
     // version_ moves only once the new file is in place, so it always names
-    // what is on disk.
+    // what is on disk (ensure_external_counter_unlocked relies on that).
     const std::uint64_t v      = version_ + 1;
     const Bytes         sealed = seal_unlocked(v);
+    ensure_external_counter_unlocked();
 
     const std::string tmp = db_temp_path(path_);
     {

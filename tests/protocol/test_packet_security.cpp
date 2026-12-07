@@ -4,7 +4,7 @@
 //   * replay tracking fails closed without an authenticated sender,
 //   * counters are scoped per pinned sender,
 //   * sender counters never repeat and strictly increase, with or without a DB,
-//   * ReplayDB creation is exclusive.
+//   * ReplayDB creation is exclusive and a counter-bound store needs its counter.
 //
 // These call the production entry points in src/protocol/messaging.cpp.
 
@@ -38,6 +38,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -109,6 +110,15 @@ struct TempReplayDB {
     ReplayDB* get() { return &*db; }
 };
 
+/// Removes the listed files when the scope ends, also after a failed REQUIRE.
+struct RemoveOnExit {
+    std::vector<std::filesystem::path> paths;
+    ~RemoveOnExit() {
+        std::error_code ec;
+        for (const auto& p : paths) std::filesystem::remove(p, ec);
+    }
+};
+
 /// True when every element is greater than the one before it.
 bool strictly_increasing(const std::vector<std::uint64_t>& v) {
     return std::ranges::adjacent_find(v, std::greater_equal<>{}) == v.end();
@@ -170,6 +180,38 @@ std::vector<std::uint64_t> one_to(std::size_t n) {
     std::vector<std::uint64_t> v(n);
     std::iota(v.begin(), v.end(), std::uint64_t{1});
     return v;
+}
+
+/// Writes a ReplayDB file byte-for-byte as every version before counter
+/// binding did: [u64 version|MSB][24B nonce][u32 ct_len][ct], with
+/// ct = XChaCha20-Poly1305(content, AAD = version) under
+/// BLAKE2b(key = "replaydb-enc", msg = MAC key).
+void write_store_v1(const std::filesystem::path& path, const std::filesystem::path& mac_key_file,
+                    std::uint64_t version, std::string_view content) {
+    Bytes mac_key = read_all(mac_key_file);
+    REQUIRE(mac_key.size() == crypto_generichash_KEYBYTES);
+    std::array<std::uint8_t, crypto_aead_xchacha20poly1305_ietf_KEYBYTES> enc{};
+    static constexpr char kInfo[] = "replaydb-enc";
+    REQUIRE(crypto_generichash(enc.data(), enc.size(), mac_key.data(), mac_key.size(),
+                               reinterpret_cast<const unsigned char*>(kInfo), sizeof(kInfo) - 1) == 0);
+    sodium_memzero(mac_key.data(), mac_key.size());
+    std::array<std::uint8_t, crypto_aead_xchacha20poly1305_ietf_NPUBBYTES> nonce{};
+    randombytes_buf(nonce.data(), nonce.size());
+    Bytes              ct(content.size() + crypto_aead_xchacha20poly1305_ietf_ABYTES);
+    unsigned long long ct_len = 0;
+    const int rc = crypto_aead_xchacha20poly1305_ietf_encrypt(
+        ct.data(), &ct_len, reinterpret_cast<const unsigned char*>(content.data()), content.size(),
+        reinterpret_cast<const unsigned char*>(&version), sizeof(version), nullptr,
+        nonce.data(), enc.data());
+    sodium_memzero(enc.data(), enc.size());
+    REQUIRE(rc == 0);
+    ct.resize(static_cast<std::size_t>(ct_len));
+    Bytes file;
+    write_u64_le(file, version | (1ULL << 63));
+    file.insert(file.end(), nonce.begin(), nonce.end());
+    write_u32_le(file, static_cast<std::uint32_t>(ct.size()));
+    file.insert(file.end(), ct.begin(), ct.end());
+    write_all(path, file);
 }
 
 Packet parse(const Bytes& wire) {
@@ -950,6 +992,9 @@ TEST_CASE("ReplayDB: a failed external-counter write fails the operation",
     const auto unwritable = std::filesystem::path(t.path.string() + ".nodir") / "ctr.bin";
     REQUIRE_THROWS_WITH(ReplayDB(t.path, t.key, unwritable, ReplayDbOpen::CreateNew),
                         Catch::Matchers::ContainsSubstring("counter"));
+    // The failed creation leaves no store behind. It used to leave one, so a
+    // retry after fixing the counter path failed with "already exists".
+    REQUIRE_FALSE(std::filesystem::exists(t.path));
 }
 
 TEST_CASE("ReplayDB: next_scoped hands out each value once and rolls back on failure",
@@ -982,6 +1027,93 @@ TEST_CASE("ReplayDB: next_scoped hands out each value once and rolls back on fai
     t.db.reset();
     t.db.emplace(t.path, t.key);
     REQUIRE(t.get()->next_scoped("tx", std::nullopt, std::nullopt) == 4);
+}
+
+TEST_CASE("ReplayDB: a counter-bound store refuses to open without its counter",
+          "[replay][security][regression]") {
+    // A store created with an external counter could be reopened without
+    // one, which silently switched rollback detection off: restore an older
+    // copy, leave out --tpm-counter, and old packets were accepted again.
+    init_once();
+    using Catch::Matchers::ContainsSubstring;
+    TempReplayDB t;
+    t.db.reset();
+    std::filesystem::remove(t.path);
+    const std::filesystem::path ctr    = t.path.string() + ".ctr";
+    const std::filesystem::path backup = t.path.string() + ".ctr.bak";
+    const RemoveOnExit cleanup{{ctr, backup}};
+    {
+        ReplayDB db(t.path, t.key, ctr, ReplayDbOpen::CreateNew);
+        REQUIRE(db.advance_scoped("rx", std::string("snd"), std::nullopt, 3));
+    }
+
+    SECTION("no counter path") {
+        REQUIRE_THROWS_WITH(ReplayDB(t.path, t.key),
+                            ContainsSubstring("bound to an external monotonic counter"));
+    }
+    SECTION("counter file deleted") {
+        std::filesystem::rename(ctr, backup);
+        REQUIRE_THROWS_WITH(ReplayDB(t.path, t.key, ctr), ContainsSubstring("counter file is missing"));
+        std::filesystem::rename(backup, ctr);
+        REQUIRE_NOTHROW(ReplayDB(t.path, t.key, ctr));
+    }
+    SECTION("an older copy restored: caught with the counter, refused without it") {
+        const Bytes older = read_all(t.path);
+        {
+            ReplayDB db(t.path, t.key, ctr);
+            REQUIRE(db.advance_scoped("rx", std::string("snd"), std::nullopt, 10));
+        }
+        write_all(t.path, older);
+        REQUIRE_THROWS_WITH(ReplayDB(t.path, t.key, ctr), ContainsSubstring("rollback"));
+        REQUIRE_THROWS_WITH(ReplayDB(t.path, t.key), ContainsSubstring("bound"));
+    }
+    SECTION("with its counter it opens, and stays bound across writes") {
+        {
+            ReplayDB db(t.path, t.key, ctr);
+            REQUIRE(db.get_scoped("rx", std::string("snd"), std::nullopt) == 3);
+            REQUIRE(db.advance_scoped("rx", std::string("snd"), std::nullopt, 4));
+        }
+        REQUIRE_THROWS_WITH(ReplayDB(t.path, t.key), ContainsSubstring("bound"));
+    }
+    SECTION("an unbound store is bound by its first write with a counter") {
+        TempReplayDB u;  // Created without a counter: opens without one, as before.
+        u.db.reset();
+        const std::filesystem::path uctr = u.path.string() + ".ctr";
+        const RemoveOnExit ucleanup{{uctr}};
+        REQUIRE_NOTHROW(ReplayDB(u.path, u.key));
+        REQUIRE_NOTHROW(ReplayDB(u.path, u.key, uctr));  // Opening alone writes nothing.
+        REQUIRE_NOTHROW(ReplayDB(u.path, u.key));
+        {
+            ReplayDB db(u.path, u.key, uctr);
+            REQUIRE(db.advance_scoped("rx", std::string("snd"), std::nullopt, 1));
+        }
+        REQUIRE(std::filesystem::exists(uctr));
+        REQUIRE_THROWS_WITH(ReplayDB(u.path, u.key), ContainsSubstring("bound"));
+        REQUIRE_NOTHROW(ReplayDB(u.path, u.key, uctr));
+    }
+}
+
+TEST_CASE("ReplayDB: stores without metadata open as before; unknown metadata is refused",
+          "[replay][compat]") {
+    init_once();
+    using Catch::Matchers::ContainsSubstring;
+    TempReplayDB t;
+    t.db.reset();
+    // A store as every earlier version wrote it: counter lines only.
+    write_store_v1(t.path, t.key, 5, "rx=peer&snd=-&sid=-:9\n");
+    {
+        ReplayDB db(t.path, t.key);  // No counter path needed.
+        REQUIRE(db.get("peer") == 9);
+    }
+    // The binding is a line of the authenticated content.
+    write_store_v1(t.path, t.key, 5, "#counter-bound:1\nrx=peer&snd=-&sid=-:9\n");
+    REQUIRE_THROWS_WITH(ReplayDB(t.path, t.key), ContainsSubstring("bound"));
+    // Metadata this version does not understand is refused, not skipped.
+    for (const std::string meta : {"#counter-bound:2\n", "#future-flag:1\n"}) {
+        CAPTURE(meta);
+        write_store_v1(t.path, t.key, 5, meta + "rx=peer&snd=-&sid=-:9\n");
+        REQUIRE_THROWS_WITH(ReplayDB(t.path, t.key), ContainsSubstring("unsupported metadata"));
+    }
 }
 
 TEST_CASE("ReplayDB: CreateNew loses cleanly against an existing file",

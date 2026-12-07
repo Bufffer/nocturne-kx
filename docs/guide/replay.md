@@ -128,6 +128,11 @@ The DB's logical counter is then bound to the TPM's hardware
 monotonic counter, any rollback that drops the DB below the TPM
 value is detected on the next read.
 
+The first write with `--tpm-counter` also records the binding inside
+the DB's encrypted, authenticated content. From then on the DB refuses
+to open without `--tpm-counter`, or when the counter file is missing,
+so rollback detection cannot be dropped by leaving the option out.
+
 ## CLI commands
 
 The replay DB is updated automatically by `encrypt` and `decrypt`. There
