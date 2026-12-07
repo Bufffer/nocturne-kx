@@ -754,7 +754,8 @@ int main(int argc, char** argv) {
 
                 Session sess(1, FeatureSet{});
                 TcpTlsTransport t(sess, host, port, cfg);
-                Frame df = sess.make_data(/*aad=*/{}, pkt);
+                const std::size_t pkt_size = pkt.size();
+                Frame df = sess.make_data(/*aad=*/{}, std::move(pkt));
                 t.send(df);
 
                 // Wait for the receiver's ACK before declaring success.
@@ -771,7 +772,7 @@ int main(int argc, char** argv) {
                 }
                 t.send(sess.make_close());
                 t.close();
-                std::cout << "Sent " << pkt.size() << " byte packet to " << host
+                std::cout << "Sent " << pkt_size << " byte packet to " << host
                           << ":" << port << " (TLS 1.3, ACK seq " << df.header.seq << ")\n";
                 return 0;
             }
@@ -970,12 +971,14 @@ int main(int argc, char** argv) {
                 std::vector<uint8_t> pa2 = {'A', round, 2};
                 for (const auto& p : {pa, pa2}) {
                     auto m = alice.encrypt_message(p, session_ad);
-                    ta.send(sa.make_data(pack_header(m), m.ciphertext));
+                    auto header = pack_header(m);
+                    ta.send(sa.make_data(std::move(header), std::move(m.ciphertext)));
                     sent_by_alice.push_back(p);
                 }
                 std::vector<uint8_t> pb = {'B', round};
                 auto m = bob.encrypt_message(pb, session_ad);
-                tb.send(sb.make_data(pack_header(m), m.ciphertext));
+                auto header = pack_header(m);
+                tb.send(sb.make_data(std::move(header), std::move(m.ciphertext)));
                 sent_by_bob.push_back(pb);
             }
 

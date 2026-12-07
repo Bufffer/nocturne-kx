@@ -474,7 +474,7 @@ public:
 
         write_all(hdr.data(), hdr.size());
         write_all(raw.data(), raw.size());
-        sess_->track_sent(f, raw);
+        sess_->track_sent(f, std::move(raw));  // Last use: hand the buffer over.
     }
 
     /**

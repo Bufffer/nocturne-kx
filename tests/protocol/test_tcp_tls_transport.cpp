@@ -202,6 +202,43 @@ TEST_CASE("TcpTlsTransport rejects missing cert files", "[transport][tls]") {
                       std::runtime_error);
 }
 
+TEST_CASE("Session::make_data takes moved buffers without copying them",
+          "[transport][moves]") {
+    Session s(7, FeatureSet{});
+    Bytes aad(64, 0xA1);
+    Bytes ct(64 * 1024, 0xC7);
+    const auto* aad_storage = aad.data();
+    const auto* ct_storage  = ct.data();
+
+    Frame f = s.make_data(std::move(aad), std::move(ct));
+
+    REQUIRE(f.data.has_value());
+    CHECK(f.data->aad.data() == aad_storage);        // Same heap buffer: moved, not copied.
+    CHECK(f.data->ciphertext.data() == ct_storage);
+    CHECK(f.data->aad.size() == 64);
+    CHECK(f.data->ciphertext.size() == 64 * 1024);
+}
+
+TEST_CASE("DATA frames round-trip through serialize_frame / parse_frame",
+          "[transport]") {
+    using nocturne::transport::parse_frame;
+    using nocturne::transport::serialize_frame;
+
+    Session s(9, FeatureSet{});
+    const Bytes aad = {0x01, 0x02, 0x03};
+    const Bytes ct(70000, 0x5A);
+    const Frame sent = s.make_data(aad, ct);
+
+    const Bytes wire = serialize_frame(sent);
+    CHECK(wire.size() == wire.capacity());  // Reserved exactly once, no regrowth.
+    const Frame got = parse_frame(wire);
+
+    REQUIRE(got.data.has_value());
+    CHECK(got.header.seq == sent.header.seq);
+    CHECK(got.data->aad == aad);
+    CHECK(got.data->ciphertext == ct);
+}
+
 TEST_CASE("TcpTlsTransport receive_blocking returns nullopt on clean close",
           "[transport][tls]") {
     EphemeralCert ec;
