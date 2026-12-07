@@ -742,6 +742,28 @@ TEST_CASE("ReplayDB: corrupted files are rejected without crashing", "[replay][s
     REQUIRE_NOTHROW(ReplayDB(t.path, t.key));
 }
 
+TEST_CASE("ReplayDB: a legacy length field that wraps 32-bit arithmetic is rejected",
+          "[replay][security][regression]") {
+    // NKX-AUD-033: the legacy-layout bounds check summed 8 + 4 + json_len + 32
+    // in 32-bit unsigned arithmetic. json_len = 0xFFFFFFD4 wraps the sum to 0,
+    // so the check passed and the MAC computation read ~4 GiB past a 16-byte
+    // buffer (segfault).
+    init_once();
+    TempReplayDB t;
+    t.db.reset();
+    for (const std::uint32_t json_len : {0xFFFFFFD4u, 0xFFFFFFE4u, 0xFFFFFFFFu}) {
+        std::vector<std::uint8_t> bad(16, 0);
+        bad[0] = 1;  // Version 1 with the MSB clear: legacy (unencrypted) layout.
+        for (int i = 0; i < 4; ++i) bad[8 + i] = static_cast<std::uint8_t>(json_len >> (8 * i));
+        {
+            std::ofstream f(t.path, std::ios::binary | std::ios::trunc);
+            f.write(reinterpret_cast<const char*>(bad.data()), static_cast<std::streamsize>(bad.size()));
+        }
+        INFO("json_len " << json_len);
+        REQUIRE_THROWS_WITH(ReplayDB(t.path, t.key), Catch::Matchers::ContainsSubstring("truncated"));
+    }
+}
+
 #ifdef NOCTURNE_ENABLE_PQC
 TEST_CASE("packet v4: hybrid KEM packet header tampering is detected", "[packet][security][pqc][e2e]") {
     init_once();

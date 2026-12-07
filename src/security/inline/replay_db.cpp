@@ -85,9 +85,14 @@ void ReplayDB::load() {
     std::string json_s;
     if (!is_encrypted) {
         // Legacy: [8B version][4B json_len][json][mac]
-        const std::uint32_t json_len = read_u32_le(p);
+        constexpr std::size_t kHeaderLen = 8 + 4;
+        const std::size_t     json_len   = read_u32_le(p);
         p += 4;
-        if (raw.size() < 8 + 4 + json_len + crypto_generichash_BYTES) {
+        // Written so that nothing can wrap (NKX-AUD-033). The old form summed
+        // 8 + 4 + json_len + MAC in 32-bit unsigned arithmetic, so a json_len
+        // near 2^32 passed the check and the MAC read ran gigabytes past raw.
+        if (raw.size() < kHeaderLen + crypto_generichash_BYTES ||
+            json_len > raw.size() - kHeaderLen - crypto_generichash_BYTES) {
             throw std::runtime_error{"db truncated"};
         }
         const std::uint8_t* json_ptr = p;
@@ -96,7 +101,7 @@ void ReplayDB::load() {
 
         std::array<std::uint8_t, crypto_generichash_BYTES> mac{};
         if (crypto_generichash(mac.data(), mac.size(),
-                               raw.data(), 8 + 4 + json_len,
+                               raw.data(), kHeaderLen + json_len,
                                mac_key_.data(), mac_key_.size()) != 0) {
             throw std::runtime_error{"mac calc failed"};
         }
@@ -108,12 +113,14 @@ void ReplayDB::load() {
     } else {
         // Encrypted: [8B version (MSB=1)][24B nonce][4B ct_len][ct]
         std::array<std::uint8_t, crypto_aead_xchacha20poly1305_ietf_NPUBBYTES> npub{};
-        if (raw.size() < 8 + npub.size() + 4) throw std::runtime_error{"db truncated"};
+        constexpr std::size_t kHeaderLen = 8 + crypto_aead_xchacha20poly1305_ietf_NPUBBYTES + 4;
+        if (raw.size() < kHeaderLen) throw std::runtime_error{"db truncated"};
         std::memcpy(npub.data(), p, npub.size());
         p += npub.size();
-        const std::uint32_t ct_len = read_u32_le(p);
+        const std::size_t ct_len = read_u32_le(p);
         p += 4;
-        if (raw.size() < 8 + npub.size() + 4 + ct_len) {
+        // Same wrap-free form: kHeaderLen + ct_len can wrap where size_t is 32-bit.
+        if (ct_len > raw.size() - kHeaderLen) {
             throw std::runtime_error{"db truncated"};
         }
         if (ct_len < crypto_aead_xchacha20poly1305_ietf_ABYTES) {
