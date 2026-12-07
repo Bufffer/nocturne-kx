@@ -806,6 +806,9 @@ class TcpTlsTransport;
 /**
  * @brief Listens on a TCP port and produces TcpTlsTransport instances per
  *        accepted connection. Owns the SSL_CTX shared across accepts.
+ *
+ * Threads: accept() may run on several threads at once (it only reads the
+ * acceptor's state); close() and destruction must not race with it.
  */
 class TlsAcceptor {
 public:
@@ -851,6 +854,13 @@ private:
     std::chrono::milliseconds io_timeout_;
 };
 
+/**
+ * @brief One TLS connection carrying length-prefixed frames.
+ *
+ * Threads: use each transport from one thread at a time; send() and
+ * receive_blocking() share one SSL object, which OpenSSL does not allow to
+ * be driven from two threads at once.
+ */
 class TcpTlsTransport {
 public:
     /**
