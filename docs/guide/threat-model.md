@@ -114,9 +114,11 @@ If your HSM has a known DPA / EMA / fault-injection vulnerability,
 Nocturne can't help, it never sees the secret key material.
 
 **Mitigation:** Use a FIPS 140-3 Level 3+ device with documented
-side-channel resistance. The `PKCS11HSM::get_status()` reports
-`fips_mode` so policy code can refuse to start against a non-FIPS
-provider.
+side-channel resistance. Nocturne-KX cannot tell you whether the token
+is one: `PKCS11HSM::get_status().fips_mode` only repeats the
+`require_fips` value the caller passed in (class default `true`; the CLI
+passes `false` unless `NOCTURNE_HSM_FIPS=1`), and nothing queries the
+token or refuses a slot.
 
 ## Out of scope: explicitly NOT defended
 

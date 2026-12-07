@@ -83,7 +83,9 @@ Include:
 
 2. **HSM Configuration**
    - Use hardware-backed HSMs in production
-   - Enable FIPS mode if required
+   - Nocturne-KX has no FIPS mode. If you need FIPS 140-3, run the HSM in its
+     FIPS mode with the vendor's tools; only the Ed25519 signing key can live
+     in an HSM
    - Regularly rotate HSM keys
 
 3. **Deployment**

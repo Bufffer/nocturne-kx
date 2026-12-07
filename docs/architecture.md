@@ -75,12 +75,13 @@ There are **two** `HSMInterface` types and that's not an accident:
   `sign`, `get_public_key`, `has_key`, `generate_random`, `is_healthy`.
 - **Enterprise `nocturne::hsm::HSMInterface`** (in `src/hsm/`).
   The full surface, `generate_key`, `rotate_key`, `delete_key`,
-  `get_audit_trail`, key policy, FIPS reporting.
+  `get_audit_trail` (in memory only), key policy, and a `fips_mode`
+  status field that only repeats what the caller asserted.
 
 The inline `PKCS11HSM` adapter is a thin shim that forwards to the
 enterprise one via env vars (`PKCS11_LIB`, `NOCTURNE_HSM_PIN`,
-`NOCTURNE_HSM_FIPS`). One side handles CLI ergonomics; the other handles
-HSM policy.
+`NOCTURNE_HSM_FIPS`; the last one is a label, not enforced). One side
+handles CLI ergonomics; the other handles HSM policy.
 
 After P7.1 the enterprise `nocturne::hsm::PKCS11HSM` is validated in
 CI against SoftHSM2, see `.github/workflows/cmake.yml` step

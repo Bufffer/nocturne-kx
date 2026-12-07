@@ -46,7 +46,7 @@ struct KeyMetadata {
 struct HSMStatus {
     bool initialized = false;                ///< HSM initialized
     bool authenticated = false;              ///< User authenticated
-    bool fips_mode = false;                  ///< FIPS 140-3 mode
+    bool fips_mode = false;                  ///< Caller-asserted label, not a measured mode (PKCS11HSM: its require_fips argument)
     std::string firmware_version;            ///< Firmware version
     std::string serial_number;               ///< HSM serial number
     uint32_t free_memory_kb = 0;             ///< Free memory (KB)
@@ -97,16 +97,19 @@ struct RotationPolicy {
 };
 
 /**
- * @brief Abstract HSM interface (PKCS#11, TPM, FileHSM)
+ * @brief Abstract HSM interface (implemented by PKCS11HSM and FileHSM)
  *
- * This interface provides a unified API for interacting with Hardware Security Modules,
- * Trusted Platform Modules, and file-based key storage (development only).
+ * This interface provides a unified API for Hardware Security Modules reached
+ * over PKCS#11 and for file-based key storage (development only). There is
+ * no TPM implementation.
  *
- * Security guarantees:
- * - Keys never leave HSM in plaintext (except FileHSM for development)
- * - All cryptographic operations performed inside HSM
- * - Comprehensive audit logging
- * - FIPS 140-3 Level 3+ compliance (where supported)
+ * What implementations provide:
+ * - PKCS11HSM signs on the token; keys it generates are sensitive and not
+ *   extractable unless KeyPolicy::sensitive / ::extractable say otherwise.
+ *   FileHSM keeps raw keys in files (development only).
+ * - An in-memory audit trail (get_audit_trail); nothing writes it to disk.
+ * - No FIPS 140-3 enforcement: HSMStatus::fips_mode only repeats what the
+ *   caller asserted (NKX-AUD-023).
  */
 class HSMInterface {
 public:

@@ -122,10 +122,16 @@ with `CKA_EC_PARAMS = id-Ed25519` OID DER.
 
 ## FIPS mode
 
-`nocturne::hsm::PKCS11HSM` reports `require_fips` in `get_status()`.
-The CLI's inline adapter respects `NOCTURNE_HSM_FIPS=1` to refuse a
-slot whose `CK_TOKEN_INFO` doesn't carry the FIPS flag. SoftHSM2 is
-not FIPS certified, use FIPS mode only with a real device.
+Nocturne-KX has no FIPS mode. `nocturne::hsm::PKCS11HSM` takes a
+`require_fips` constructor argument (the CLI sets it from
+`NOCTURNE_HSM_FIPS=1`), but the flag is only a label: `get_status()`
+copies it into `HSMStatus::fips_mode` and nothing else reads it. No slot
+and no mechanism is refused. PKCS#11 v2.40 has no standard token flag
+that reports FIPS 140 validation or an approved mode, so the adapter
+cannot check one. If you need FIPS 140-3, put the token into its FIPS
+mode with the vendor's tools. That covers only the Ed25519 signing key:
+KEM, AEAD and PQC operations always run in libsodium and liboqs, which
+are not FIPS-validated modules.
 
 ## Audit trail
 

@@ -13,11 +13,10 @@ option(BUILD_TESTS "Build tests" OFF)
 option(BUILD_FUZZER "Build fuzzer" OFF)
 option(BUILD_LIBOQS "Build the pinned liboqs release from source even if a system liboqs is installed" OFF)
 
-# Hardening / FIPS / LTO / sanitizers — all opt-in, used by the Dockerfile
+# Hardening / LTO / sanitizers — all opt-in, used by the Dockerfile
 # to produce the hardened distroless build. Off by default so casual `cmake
 # -B build && cmake --build build` keeps working on developer machines.
 option(ENABLE_HARDENING "Enable security hardening flags (RELRO, CET, stack-protector, _FORTIFY_SOURCE)" OFF)
-option(ENABLE_FIPS "Enable FIPS 140-3 mode (defines NOCTURNE_FIPS_MODE)" OFF)
 option(ENABLE_LTO "Enable Link-Time Optimization" OFF)
 option(ENABLE_SANITIZERS "Enable AddressSanitizer + UndefinedBehaviorSanitizer" OFF)
 
@@ -54,8 +53,13 @@ if(ENABLE_HARDENING)
     add_link_options(-pie ${NOCTURNE_HARDENING_FLAGS})
 endif()
 
+# There is no FIPS 140-3 mode (NKX-AUD-023). libsodium and liboqs are not
+# validated modules, and X25519 key agreement, XChaCha20-Poly1305, BLAKE2b
+# and Argon2id are not FIPS-approved algorithms. ENABLE_FIPS used to define a
+# macro that no code read; a build that still asks for it is told so instead.
 if(ENABLE_FIPS)
-    add_compile_definitions(NOCTURNE_FIPS_MODE)
+    message(WARNING "ENABLE_FIPS is ignored: Nocturne-KX has no FIPS 140-3 mode "
+                    "(libsodium and liboqs are not FIPS-validated modules).")
 endif()
 
 if(ENABLE_LTO AND NOT BUILD_FUZZER)
@@ -777,7 +781,6 @@ message(STATUS "  TLS Transport:   ${ENABLE_TLS_TRANSPORT}")
 message(STATUS "  Tests:           ${BUILD_TESTS}")
 message(STATUS "  Fuzzer:          ${BUILD_FUZZER}")
 message(STATUS "  Hardening:       ${ENABLE_HARDENING}")
-message(STATUS "  FIPS mode:       ${ENABLE_FIPS}")
 message(STATUS "  LTO:             ${ENABLE_LTO}")
 message(STATUS "  Sanitizers:      ${ENABLE_SANITIZERS}")
 message(STATUS "")

@@ -15,7 +15,7 @@ C++23 cryptographic communication toolkit. libsodium + optional liboqs (ML-KEM-1
 
 ## Build
 - Single canonical `CMakeLists.txt` (v4.0.0). Defaults: ENABLE_PQC=ON, ENABLE_TLS_TRANSPORT=ON, BUILD_TESTS=OFF. liboqs falls back to FetchContent 0.16.0 (URL + SHA-256 pin, `OQS_MINIMAL_BUILD` = ML-KEM-1024 + ML-DSA-87, `OQS_DIST_BUILD=ON`) when not system-installed or with `-DBUILD_LIBOQS=ON`. Configure refuses liboqs < 0.12.0 and libsodium < 1.0.18, and warns on liboqs < 0.16.0.
-- Hardened build (used by `Dockerfile`): opt in via `-DENABLE_HARDENING=ON -DENABLE_FIPS=ON -DENABLE_LTO=ON` (and optionally `-DENABLE_SANITIZERS=ON` for dev).
+- Hardened build (used by `Dockerfile`): opt in via `-DENABLE_HARDENING=ON -DENABLE_LTO=ON` (and optionally `-DENABLE_SANITIZERS=ON` for dev). There is no FIPS mode: `ENABLE_FIPS` is ignored with a warning, and PKCS11HSM's `require_fips` / `NOCTURNE_HSM_FIPS` is a reported label, never enforced (NKX-AUD-023).
 - Tests: `-DBUILD_TESTS=ON`, gated on Catch2 v3.
 - 4 GH workflows: cmake.yml (sanitizers + fuzz + cppcheck), comprehensive-test, security-{audit,scan}.
 

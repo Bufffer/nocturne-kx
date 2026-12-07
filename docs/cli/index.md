@@ -80,7 +80,7 @@ The "replay" string in `stderr` is grep-stable for CI assertions. The
 | `PKCS11_LIB`            | Path to the PKCS#11 provider shared library.            |
 | `SOFTHSM2_CONF`         | SoftHSM2's config file (when using SoftHSM as provider).|
 | `NOCTURNE_HSM_PIN`      | PIN for the PKCS#11 token.                              |
-| `NOCTURNE_HSM_FIPS`     | `1` → refuse non-FIPS slots.                            |
+| `NOCTURNE_HSM_FIPS`     | `1` sets a label that `get_status()` reports. Nothing is enforced: no slot is refused. |
 | `NOCTURNE_HSM_PASSPHRASE` | Passphrase for `NCHSM2` FileHSM secret keys.          |
 
 ## Error code reference

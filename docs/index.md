@@ -71,7 +71,7 @@ Nocturne-KX is the answer for teams that need to ship a single binary
 **Replay:** strict monotonic counter; same-counter packets rejected.
 **Rotation:** `--min-rotation` floor on receiver; stale keys are not silently accepted.
 **Audit:** every CLI invocation writes a JSONL record; chain head is computable in O(records).
-**HSM:** keys never leave the device in plaintext (FIPS 140-3 path); FileHSM exists only for dev.
+**HSM:** only the Ed25519 signing key can live in a PKCS#11 token, and it signs there; FileHSM exists only for dev. There is no FIPS mode.
 :::
 
 </section>

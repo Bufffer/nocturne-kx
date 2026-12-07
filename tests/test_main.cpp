@@ -628,9 +628,9 @@ TEST_CASE("PKCS11HSM round-trips against SoftHSM2", "[softhsm]") {
     const char* pin_env = std::getenv("NOCTURNE_HSM_PIN");
     const std::string pin_value = pin_env && pin_env[0] ? pin_env : "1234";
 
-    // require_fips=false: SoftHSM2 isn't FIPS-certified. The check would
-    // otherwise reject the slot up front. Production PKCS#11 deployments
-    // keep the default require_fips=true.
+    // require_fips=false: SoftHSM2 isn't FIPS-certified. The flag is only a
+    // label reported by get_status(); PKCS11HSM never checks it, so true
+    // would not reject the slot either (NKX-AUD-023).
     nocturne::hsm::PKCS11HSM hsm(lib, token_label, "nocturne-it-key", false);
     REQUIRE(hsm.is_healthy());
 

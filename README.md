@@ -164,7 +164,7 @@ Environment variables:
 |---|---|
 | `PKCS11_LIB` | Path to the PKCS#11 shared library |
 | `NOCTURNE_HSM_PIN` | HSM user PIN |
-| `NOCTURNE_HSM_FIPS` | Set to `1` to enforce FIPS-only mechanisms |
+| `NOCTURNE_HSM_FIPS` | `1` sets a label that `get_status()` reports as `fips_mode`. Nothing is enforced: no slot or mechanism is refused |
 | `NOCTURNE_HSM_PASSPHRASE` | Passphrase for FileHSM-encrypted keys (dev only) |
 
 The CI pipeline runs the PKCS#11 adapter against SoftHSM2. See [`.github/workflows/cmake.yml`](.github/workflows/cmake.yml) for the "SoftHSM PKCS#11 integration" step.

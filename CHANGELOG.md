@@ -49,6 +49,12 @@ Error code integer values (src/core/error.hpp) are a SIEM-stable contract and ar
 
 Internal sanitizer run (AddressSanitizer + UndefinedBehaviorSanitizer) on sanitizer build. 5 findings, all resolved. **9/9 tests pass** under `-fsanitize=address,undefined` with `-DENABLE_HARDENING=ON`. No independent external audit has been conducted.
 
+### Documentation
+
+Claims that the code did not back were corrected (NKX-AUD-027). Entries in the 1.0.0-alpha section below were corrected in place where they described behaviour the code never had.
+
+- **No FIPS mode (NKX-AUD-023):** `-DENABLE_FIPS=ON` only defined `NOCTURNE_FIPS_MODE`, which no code read, while the build summary printed "FIPS mode: ON". The option is gone; passing it now prints a CMake warning, and the Dockerfile no longer sets it. PKCS11HSM's `require_fips` (and `NOCTURNE_HSM_FIPS`) is documented as what it is: a label that `get_status()` reports, never enforced. PKCS#11 v2.40 has no standard FIPS token flag to check.
+
 ---
 
 ## [1.0.0-alpha] - 2026-06-13
@@ -70,7 +76,7 @@ First tagged release. The codebase is feature-complete for the hybrid PQC use ca
 - Optional TPM-backed monotonic counter binding for rollback-resistant deployments.
 
 **HSM integration**
-- `nocturne::hsm::HSMInterface` — enterprise HSM abstract interface with `generate_key`, `rotate_key`, `delete_key`, `get_audit_trail`, key policy, FIPS reporting.
+- `nocturne::hsm::HSMInterface` — enterprise HSM abstract interface with `generate_key`, `rotate_key`, `delete_key`, `get_audit_trail` (in memory), key policy, and a `fips_mode` status label that is reported, never enforced.
 - `nocturne::hsm::PKCS11HSM` — full OASIS PKCS#11 v2.40 implementation. `CK_FUNCTION_LIST` has the correct `CK_VERSION` prefix + 68 function pointer slots in spec order (P7.1). Validated in CI against SoftHSM2.
 - `nocturne::hsm::FileHSM` — dev HSM storing Ed25519 keys in `NCHSM2`-encrypted files (Argon2id-derived XChaCha20-Poly1305, passphrase via `NOCTURNE_HSM_PASSPHRASE`).
 - Inline CLI adapter (`PKCS11HSM` in `nocturne-kx.cpp`) forwards to the production `nocturne::hsm::PKCS11HSM` via `PKCS11_LIB` + `NOCTURNE_HSM_PIN` env vars.

@@ -170,8 +170,8 @@ onUnmounted(() => {
           <div class="nx-metric__label">hybrid KEM ciphertext</div>
         </div>
         <div class="nx-metric">
-          <div class="nx-metric__value">FIPS 140-3</div>
-          <div class="nx-metric__label">PKCS#11 HSM ready</div>
+          <div class="nx-metric__value">PKCS#11</div>
+          <div class="nx-metric__label">HSM signing (Ed25519)</div>
         </div>
         <div class="nx-metric">
           <div class="nx-metric__value">Single binary</div>
