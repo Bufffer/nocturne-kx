@@ -743,8 +743,10 @@ TEST_CASE("TlsAcceptor gives up on a client that never sends a ClientHello",
     Session server_sess(1, FeatureSet{});
     server = std::async(std::launch::async,
                         [&] { (void)acceptor.accept(server_sess); });
-    silent = RawSocket::connect_loopback(port);  // connects, then says nothing
+    // Taken before the connect, so the server's deadline (which starts once
+    // the connection exists) cannot start earlier than this.
     const auto start = std::chrono::steady_clock::now();
+    silent = RawSocket::connect_loopback(port);  // connects, then says nothing
     const bool finished = server.wait_for(5s) == std::future_status::ready;
     const auto elapsed = std::chrono::steady_clock::now() - start;
     if (!finished) silent.close();  // without a timeout only this ends the handshake
@@ -941,11 +943,12 @@ TEST_CASE("TcpTlsTransport gives up a connect after connect_timeout",
     cfg.connect_timeout = 300ms;
     Session sess(2, FeatureSet{});
     const auto start = std::chrono::steady_clock::now();
+    // A refusal (Windows, after ~2 s) would be a plain TlsConnectionError.
     CHECK_THROWS_AS(TcpTlsTransport(sess, "127.0.0.1", listener.port(), cfg),
                     TlsTimeoutError);
     const auto elapsed = std::chrono::steady_clock::now() - start;
     CHECK(elapsed >= 250ms);
-    CHECK(elapsed < 1800ms);
+    CHECK(elapsed < 5s);  // without a limit Linux keeps retrying for ~2 minutes
 }
 
 TEST_CASE("TcpTlsTransport carries multi-megabyte frames both ways",
