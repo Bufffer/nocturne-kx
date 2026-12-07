@@ -28,7 +28,7 @@ nocturne-kx decrypt \
 |------------|-------------|
 | `--rx-pk`  | Receiver KEM public key (used as authenticated context). |
 | `--rx-sk`  | Receiver KEM secret key. |
-| `--in`     | Packet to decrypt. |
+| `--in`     | Packet to decrypt, at most 2 MiB. |
 | `--out`    | Destination for plaintext. |
 
 The CLI checks `--rx-pk` / `--rx-sk` sizes against the detected KEM

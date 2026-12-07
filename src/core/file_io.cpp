@@ -8,6 +8,7 @@
 #include <cerrno>
 #include <cstdio>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -35,6 +36,11 @@
 namespace nocturne {
 
 namespace {
+
+[[noreturn]] void throw_too_large(const std::filesystem::path& p, std::size_t max_bytes) {
+    throw IOError{"input '" + p.string() + "' exceeds the " +
+                  std::to_string(max_bytes) + "-byte limit"};
+}
 
 /// The error the last failed OS call reported. Call it straight after the
 /// failing call, before anything else can overwrite errno / GetLastError().
@@ -180,17 +186,48 @@ class UniqueFd {
 }  // namespace
 
 Bytes read_all(const std::filesystem::path& p) {
+    return read_all(p, std::numeric_limits<std::size_t>::max());
+}
+
+Bytes read_all(const std::filesystem::path& p, std::size_t max_bytes) {
     std::ifstream f{p, std::ios::binary};
     if (!f) throw IOError{"open failed: " + p.string()};
-    f.seekg(0, std::ios::end);
-    const std::streamsize len = f.tellg();
-    f.seekg(0, std::ios::beg);
-    Bytes out(static_cast<std::size_t>(len));
-    if (len > 0) {
-        f.read(reinterpret_cast<char*>(out.data()), len);
-        if (!f) throw IOError{"read failed: " + p.string()};
+    const auto read_into = [&](std::uint8_t* dst, std::size_t n) {
+        f.read(reinterpret_cast<char*>(dst), static_cast<std::streamsize>(n));
+        if (f.bad()) throw IOError{"read failed: " + p.string()};
+        return static_cast<std::size_t>(f.gcount());
+    };
+
+    std::error_code ec;
+    const std::uintmax_t size = std::filesystem::file_size(p, ec);
+    if (!ec) {
+        // Regular file: refused on its size before anything is allocated,
+        // then read with one allocation of exactly that size, so key
+        // material is never copied by a reallocation.
+        if (size > max_bytes) throw_too_large(p, max_bytes);
+        Bytes        out(static_cast<std::size_t>(size));
+        std::uint8_t probe = 0;
+        if ((!out.empty() && read_into(out.data(), out.size()) != out.size()) ||
+            read_into(&probe, 1) != 0) {
+            throw IOError{"file changed while it was read: " + p.string()};
+        }
+        return out;
     }
-    return out;
+
+    // Pipe or device: there is no size up front. Read in chunks and stop as
+    // soon as the input passes the limit, so at most max_bytes + 1 bytes are
+    // ever held.
+    constexpr std::size_t kChunk = 64 * 1024;
+    Bytes out;
+    for (;;) {
+        const std::size_t room = max_bytes - out.size();
+        const std::size_t want = room < kChunk ? room + 1 : kChunk;
+        const std::size_t old  = out.size();
+        out.resize(old + want);
+        out.resize(old + read_into(out.data() + old, want));
+        if (out.size() > max_bytes) throw_too_large(p, max_bytes);
+        if (out.size() < old + want) return out;  // End of input.
+    }
 }
 
 void write_all(const std::filesystem::path& p, const Bytes& data) {

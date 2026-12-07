@@ -50,6 +50,12 @@ in a prescan before subcommand dispatch.
 The prescan also routes `--audit-worm-dir` into its own option slot
 (P6.6 bug fix); prior versions silently aliased it onto `--audit-anchor`.
 
+## Input limits
+
+A file larger than its use allows is refused before it is read into
+memory: plaintext up to 1 048 560 bytes (1 MiB minus the 16-byte tag, the
+most a packet can carry), packet files up to 2 MiB, key files up to 8 KiB.
+
 ## Exit codes
 
 | Code | Meaning                                                       |

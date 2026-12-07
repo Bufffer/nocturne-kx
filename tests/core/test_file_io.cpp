@@ -1,7 +1,10 @@
 /// @file test_file_io.cpp
 /// @brief write_secret_file(): owner-only, atomic key files (NKX-AUD-017).
+///        read_all(path, max_bytes): inputs refused before they are buffered
+///        (NKX-AUD-031).
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/matchers/catch_matchers_string.hpp>
 
 #include "core/file_io.hpp"
 
@@ -33,6 +36,7 @@
 #endif
 
 namespace fs = std::filesystem;
+using Catch::Matchers::ContainsSubstring;
 using nocturne::Bytes;
 
 namespace {
@@ -218,3 +222,43 @@ TEST_CASE("write_secret_file fails without leaving anything behind",
     CHECK_THROWS_AS(nocturne::write_secret_file(target, Bytes(32, 0x22)), nocturne::IOError);
     CHECK(fs::is_empty(dir.path()));
 }
+
+TEST_CASE("read_all with a cap reads up to the cap and refuses one byte more",
+          "[file_io][limits]") {
+    ScratchDir     dir;
+    const fs::path p = dir.path() / "input.bin";
+    write_plain_file(p, Bytes(100, 0x42));
+
+    CHECK(nocturne::read_all(p, 100) == Bytes(100, 0x42));
+    CHECK_THROWS_WITH(nocturne::read_all(p, 99), ContainsSubstring("exceeds the 99-byte limit"));
+    CHECK_THROWS_AS(nocturne::read_all(p, 99), nocturne::IOError);
+    CHECK(nocturne::read_all(p) == Bytes(100, 0x42));  // The uncapped overload is unchanged.
+
+    const fs::path empty = dir.path() / "empty.bin";
+    write_plain_file(empty, Bytes{});
+    CHECK(nocturne::read_all(empty, 0).empty());
+
+    CHECK_THROWS_AS(nocturne::read_all(dir.path() / "absent.bin", 100), nocturne::IOError);
+}
+
+#ifndef _WIN32
+TEST_CASE("read_all refuses a huge file before allocating for it", "[file_io][limits]") {
+    ScratchDir     dir;
+    const fs::path p = dir.path() / "huge.bin";
+    { std::ofstream create{p, std::ios::binary}; }
+    std::error_code ec;
+    fs::resize_file(p, std::uintmax_t{64} << 30, ec);  // 64 GiB, sparse: no disk space used.
+    if (ec) SKIP("this file system cannot hold a sparse 64 GiB file: " << ec.message());
+
+    // Reading this whole used to mean a 64 GiB allocation.
+    CHECK_THROWS_WITH(nocturne::read_all(p, 1024 * 1024),
+                      ContainsSubstring("exceeds the 1048576-byte limit"));
+}
+
+TEST_CASE("read_all bounds a stream that reports no size", "[file_io][limits]") {
+    // /dev/zero never ends, so only the bounded read stops it.
+    CHECK_THROWS_WITH(nocturne::read_all("/dev/zero", 4096),
+                      ContainsSubstring("exceeds the 4096-byte limit"));
+    CHECK(nocturne::read_all("/dev/null", 4096).empty());
+}
+#endif

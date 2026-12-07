@@ -392,8 +392,8 @@ if(BUILD_TESTS)
         )
         add_test(NAME core-foundation-test COMMAND core-foundation-test)
 
-        # CLI secret hygiene: owner-only, atomically written key files
-        # (NKX-AUD-017).
+        # CLI secret hygiene and input limits: owner-only, atomically
+        # written key files (NKX-AUD-017), capped reads (NKX-AUD-031).
         add_executable(cli-secrets-test
             tests/core/test_file_io.cpp
             src/core/file_io.cpp

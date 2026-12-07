@@ -54,7 +54,7 @@ class FileHSM : public HSMInterface {
     {
         std::vector<std::uint8_t> blob;
         try {
-            blob = nocturne::read_all(path);
+            blob = nocturne::read_all(path, kMaxKeyFileBytes);
         } catch (const std::exception& e) {
             throw nocturne::IOError{
                 std::string{"FileHSM: failed to read key file: "} + e.what()};
@@ -121,6 +121,10 @@ class FileHSM : public HSMInterface {
     ~FileHSM() override = default;
 
   private:
+    // A raw SK is 64 bytes and an NCHSM2 envelope 126; anything far larger
+    // is refused before it is read (NKX-AUD-031).
+    static constexpr std::size_t kMaxKeyFileBytes = 4096;
+
     memory_protection::SecureMemory<std::uint8_t> secure_sk_;
     memory_protection::SecureMemory<std::uint8_t> secure_pk_;
     bool                                          initialized_ = false;

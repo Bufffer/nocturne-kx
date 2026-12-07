@@ -29,11 +29,22 @@
 namespace nocturne {
 
 /// @brief Read the whole contents of @p p as a byte vector.
-/// @par Pre  @p p refers to a regular file readable by the caller.
-/// @par Post Returned vector has @c std::filesystem::file_size(p) bytes.
+/// @par Pre  @p p refers to a file readable by the caller.
 /// @par Exception safety: Throws @ref IOError when the file cannot be
-///                        opened.
+///                        opened or read.
+/// @note Unbounded: input that a user or a peer controls goes through the
+///       capped overload below.
 [[nodiscard]] Bytes read_all(const std::filesystem::path& p);
+
+/// @brief Read the whole of @p p, refusing it before anything is allocated
+///        when it holds more than @p max_bytes (NKX-AUD-031).
+///
+/// A regular file is refused on its size alone. A pipe or a device, whose
+/// size is not known up front, is read until it passes the limit, so no
+/// more than @p max_bytes + 1 bytes are ever buffered.
+/// @par Exception safety: Throws @ref IOError when @p p cannot be opened or
+///                        read, or holds more than @p max_bytes bytes.
+[[nodiscard]] Bytes read_all(const std::filesystem::path& p, std::size_t max_bytes);
 
 /// @brief Write @p data to @p p, truncating any existing contents.
 /// @par Exception safety: Throws @ref IOError on open / write failure.

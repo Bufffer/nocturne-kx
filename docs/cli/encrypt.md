@@ -30,7 +30,7 @@ nocturne-kx encrypt \
 | Flag       | Description |
 |------------|-------------|
 | `--rx-pk`  | Receiver's KEM public key file. Size must match `--kem`. |
-| `--in`     | Plaintext file. Use `/dev/stdin` to read from stdin. |
+| `--in`     | Plaintext file, at most 1 048 560 bytes (1 MiB minus the 16-byte tag). Use `/dev/stdin` to read from stdin. |
 | `--out`    | Destination for the serialised packet. |
 
 ## Optional flags

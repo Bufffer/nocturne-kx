@@ -96,6 +96,18 @@ constexpr size_t MAX_AAD_SIZE = 64 * 1024;           // 64KB maximum AAD size
 constexpr size_t MAX_CIPHERTEXT_SIZE = 1024 * 1024;  // 1MB maximum ciphertext size
 constexpr size_t MAX_ALLOCATION_SIZE = 100 * 1024 * 1024; // 100MB maximum allocation
 
+// CLI input caps (NKX-AUD-031): a file larger than its use allows is refused
+// before it is read into memory.
+// Packets: the ciphertext (at most MAX_CIPHERTEXT_SIZE) plus AAD, header and
+// signatures stays well under twice MAX_PACKET_SIZE.
+constexpr size_t MAX_PACKET_FILE_SIZE = 2 * MAX_PACKET_SIZE;
+// Plaintexts: the largest whose ciphertext, with its 16-byte tag, still fits.
+constexpr size_t MAX_PLAINTEXT_FILE_SIZE =
+    MAX_CIPHERTEXT_SIZE - crypto_aead_xchacha20poly1305_ietf_ABYTES;
+// Key files: the largest is the 4960-byte hybrid Ed25519+ML-DSA-87 secret
+// key. Exact sizes are checked once the file is read.
+constexpr size_t MAX_KEY_FILE_SIZE = 8 * 1024;
+
 /*
  Nocturne-KX - hardened / near-military prototype v3
  ----------------------------------------------------
@@ -304,6 +316,10 @@ Subcommands:
   hs-demo
       -> Demonstrates authenticated handshake (initiator/responder) and derives session keys.
 
+Limits: plaintext input up to 1048560 bytes (1 MiB minus the 16-byte tag),
+packet files up to 2 MiB, key files up to 8 KiB. Larger files are refused
+before they are read.
+
 Notes:
  - Secret keys: gen-receiver and gen-signer create them readable by the
    current user only (mode 0600; on Windows an owner-only ACL).
@@ -483,7 +499,7 @@ int main(int argc, char** argv) {
                 std::cerr << "Use 'nocturne-kx help' for usage information.\n";
                 return 1;
             }
-            auto rxpk_bytes = read_all(rxpk);
+            auto rxpk_bytes = read_all(rxpk, MAX_KEY_FILE_SIZE);
 
             // Resolve --kem mode and validate the rx-pk file size against the chosen KEM.
             const auto kem_type = kem_str_to_type(kem_str);
@@ -560,7 +576,7 @@ int main(int argc, char** argv) {
                 }
             }
 
-            auto pt = read_all(in);
+            auto pt = read_all(in, MAX_PLAINTEXT_FILE_SIZE);
             nocturne::Bytes aad(aad_str.begin(), aad_str.end());
 
             // Optional PQC signer: --pqc-sign-key + --pqc-sig-type. Reads the
@@ -574,7 +590,7 @@ int main(int argc, char** argv) {
                     return 1;
                 }
                 const auto st = sig_str_to_type(pqc_sig_str);
-                auto sk_bytes = read_all(pqc_sign_key_path);
+                auto sk_bytes = read_all(pqc_sign_key_path, MAX_KEY_FILE_SIZE);
                 auto scheme = nocturne::pqc::SignatureFactory{}.create(st);
                 if (sk_bytes.size() != scheme->secret_key_size()) {
                     std::cerr << "ERR: --pqc-sign-key size mismatch (expected "
@@ -583,7 +599,7 @@ int main(int argc, char** argv) {
                               << sk_bytes.size() << ")\n";
                     return 1;
                 }
-                auto pk_bytes = read_all(pqc_sign_pk_path);
+                auto pk_bytes = read_all(pqc_sign_pk_path, MAX_KEY_FILE_SIZE);
                 if (pk_bytes.size() != scheme->public_key_size()) {
                     std::cerr << "ERR: --pqc-sign-pk size mismatch (expected "
                               << scheme->public_key_size() << " for "
@@ -659,11 +675,11 @@ int main(int argc, char** argv) {
                 else throw std::runtime_error("unknown arg: " + a);
             }
             if (rxpk.empty() || rxsk.empty() || in.empty() || out.empty()) throw std::runtime_error("missing required args");
-            auto rxpk_b = read_all(rxpk); auto rxsk_b = read_all(rxsk);
+            auto rxpk_b = read_all(rxpk, MAX_KEY_FILE_SIZE); auto rxsk_b = read_all(rxsk, MAX_KEY_FILE_SIZE);
 
             std::optional<std::array<uint8_t, crypto_sign_PUBLICKEYBYTES>> expectpk_arr = std::nullopt;
             if (!expectpk_path.empty()) {
-                auto e = read_all(expectpk_path);
+                auto e = read_all(expectpk_path, MAX_KEY_FILE_SIZE);
                 if (e.size()!=crypto_sign_PUBLICKEYBYTES) throw std::runtime_error("expected signer pk size mismatch");
                 std::array<uint8_t, crypto_sign_PUBLICKEYBYTES> tmp{}; std::memcpy(tmp.data(), e.data(), tmp.size()); expectpk_arr = tmp;
             }
@@ -678,7 +694,7 @@ int main(int argc, char** argv) {
                 }
                 const auto st = sig_str_to_type(expect_pqc_sig_str);
 
-                auto pk_bytes = read_all(expect_pqc_pk_path);
+                auto pk_bytes = read_all(expect_pqc_pk_path, MAX_KEY_FILE_SIZE);
                 auto scheme = nocturne::pqc::SignatureFactory{}.create(st);
                 if (pk_bytes.size() != scheme->public_key_size()) {
                     throw std::runtime_error(
@@ -697,7 +713,7 @@ int main(int argc, char** argv) {
             open_replay_db(rdb, replaydb_path, mac_key, opt_tpm_counter);
             ReplayDB* rdbp = rdb ? &*rdb : nullptr;
 
-            auto pkt = read_all(in);
+            auto pkt = read_all(in, MAX_PACKET_FILE_SIZE);
 
             // Auto-detect KEM mode from the packet header. Peek at the flags byte
             // (offset 1, immediately after the version byte) without doing a full
@@ -786,7 +802,7 @@ int main(int argc, char** argv) {
 
             if (cmd == "tls-send") {
                 if (host.empty() || in.empty()) throw std::runtime_error("tls-send requires --host and --in");
-                auto pkt = read_all(in);
+                auto pkt = read_all(in, MAX_PACKET_FILE_SIZE);
 
                 Session sess(1, FeatureSet{});
                 TcpTlsTransport t(sess, host, port, cfg);
@@ -1133,9 +1149,7 @@ int main(int argc, char** argv) {
                 std::string a = argv[i];
                 if (a == "--expect-signer" && i + 1 < argc) {
                     std::filesystem::path pkp = argv[++i];
-                    std::ifstream kf(pkp, std::ios::binary);
-                    if (!kf) { std::cerr << "ERR: cannot open " << pkp << "\n"; return 2; }
-                    std::vector<uint8_t> kb((std::istreambuf_iterator<char>(kf)), std::istreambuf_iterator<char>());
+                    const auto kb = read_all(pkp, MAX_KEY_FILE_SIZE);
                     if (kb.size() != crypto_sign_PUBLICKEYBYTES) {
                         std::cerr << "ERR: --expect-signer pk has wrong size (" << kb.size()
                                   << ", expected " << crypto_sign_PUBLICKEYBYTES << ")\n";

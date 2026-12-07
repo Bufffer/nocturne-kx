@@ -220,6 +220,28 @@ expect_fail "packet of one signer rejected under the other's pin" "signature" de
 rm -f rx.db
 expect_fail "replay after deleting the receiver DB is refused" "not found" dec_replay r1.bin t.txt
 
+# ---------------------------------------------------------------- input size limits
+# A file larger than its use allows is refused before it is read into memory
+# (NKX-AUD-031). The largest plaintext a packet carries is 1 MiB minus the
+# 16-byte tag; it still round trips.
+head -c 1048560 /dev/zero >max.txt
+"$BIN" encrypt --rx-pk keys/receiver_x25519_pk.bin --in max.txt --out max.bin >/dev/null \
+    || fail "the largest plaintext must encrypt"
+"$BIN" decrypt --rx-pk keys/receiver_x25519_pk.bin --rx-sk keys/receiver_x25519_sk.bin \
+    --in max.bin --out max.out >/dev/null || fail "the largest plaintext must decrypt"
+cmp -s max.txt max.out || fail "largest plaintext round trip mismatch"
+pass "the largest plaintext (1 MiB - 16 B) round trips"
+head -c 1048561 /dev/zero >over.txt
+expect_fail "plaintext one byte over the limit is refused" "exceeds the 1048560-byte limit" \
+    "$BIN" encrypt --rx-pk keys/receiver_x25519_pk.bin --in over.txt --out t.bin
+head -c $((2 * 1024 * 1024 + 1)) /dev/zero >big.pkt
+expect_fail "packet file over 2 MiB is refused" "exceeds the 2097152-byte limit" \
+    "$BIN" decrypt --rx-pk keys/receiver_x25519_pk.bin --rx-sk keys/receiver_x25519_sk.bin \
+    --in big.pkt --out t.txt
+head -c 8193 /dev/zero >big.key
+expect_fail "key file over 8 KiB is refused" "exceeds the 8192-byte limit" \
+    "$BIN" decrypt --rx-pk keys/receiver_x25519_pk.bin --rx-sk big.key --in c1.bin --out t.txt
+
 # ---------------------------------------------------------------- post-quantum path
 if [ "$PQC" = "--pqc" ]; then
     "$BIN" gen-receiver pq --kem hybrid >/dev/null
