@@ -383,26 +383,30 @@ private:
             return std::hash<const void*>{}(k.first) ^ (std::hash<CK_SLOT_ID>{}(k.second) * 31u);
         }
     };
-    static std::unordered_map<std::pair<const CK_FUNCTION_LIST*, CK_SLOT_ID>, std::size_t, TokenKeyHash>&
+    struct TokenLogins {
+        std::size_t users           = 0;
+        bool        logged_in_by_us = false;  // False: someone outside PKCS11HSM logged in.
+    };
+    static std::unordered_map<std::pair<const CK_FUNCTION_LIST*, CK_SLOT_ID>, TokenLogins, TokenKeyHash>&
     token_logins() {
         static auto* logins =
-            new std::unordered_map<std::pair<const CK_FUNCTION_LIST*, CK_SLOT_ID>, std::size_t, TokenKeyHash>;
+            new std::unordered_map<std::pair<const CK_FUNCTION_LIST*, CK_SLOT_ID>, TokenLogins, TokenKeyHash>;
         return *logins;
     }
 
-    void count_login() {
-        std::lock_guard<std::mutex> lock(cryptoki_mutex());
-        ++token_logins()[{functions_, slot_id_}];
-    }
-
-    /// @return true when this was the last authenticated instance on the token.
-    bool release_login() noexcept {
+    /// Drop this instance's login, holding cryptoki_mutex for the whole step.
+    /// No other instance can log in between the count reaching zero and the
+    /// C_Logout. C_Logout runs only for the last instance, and only if the
+    /// login was made by a PKCS11HSM, so a login made elsewhere in the process
+    /// is left alone.
+    void release_login(std::optional<CK_SESSION_HANDLE> session) noexcept {
         std::lock_guard<std::mutex> lock(cryptoki_mutex());
         const auto it = token_logins().find({functions_, slot_id_});
-        if (it == token_logins().end()) return true;
-        if (--it->second > 0) return false;
+        if (it == token_logins().end()) return;
+        if (--it->second.users > 0) return;
+        const bool ours = it->second.logged_in_by_us;
         token_logins().erase(it);
-        return true;
+        if (ours && session) functions_->C_Logout(*session);
     }
 
     // Session pool for high throughput
@@ -791,15 +795,12 @@ public:
         // Log out only if no other instance is still logged in to this token.
         // Closing our own sessions never logs the token out under another
         // instance that still has sessions open.
-        const bool last_login = authenticated_.exchange(false) && release_login();
-
         std::lock_guard<std::mutex> lock(session_pool_.mutex_);
-        if (last_login) {
-            if (!session_pool_.available_.empty()) {
-                functions_->C_Logout(session_pool_.available_.front());
-            } else if (!session_pool_.in_use_.empty()) {
-                functions_->C_Logout(session_pool_.in_use_.front());
-            }
+        if (authenticated_.exchange(false)) {
+            std::optional<CK_SESSION_HANDLE> any;
+            if (!session_pool_.available_.empty())   any = session_pool_.available_.front();
+            else if (!session_pool_.in_use_.empty()) any = session_pool_.in_use_.front();
+            release_login(any);
         }
         for (auto session : session_pool_.available_) {
             functions_->C_CloseSession(session);
@@ -1122,17 +1123,26 @@ public:
         CK_SESSION_HANDLE session = acquire_session();
 
         try {
-            CK_RV rv = functions_->C_Login(session, CKU_USER,
-                                          reinterpret_cast<CK_BYTE*>(pin.data()),
-                                          static_cast<CK_ULONG>(pin.size()));
+            CK_RV rv = CKR_GENERAL_ERROR;
+            {
+                // The token's login state and its count change together.
+                std::lock_guard<std::mutex> lock(cryptoki_mutex());
+                rv = functions_->C_Login(session, CKU_USER,
+                                         reinterpret_cast<CK_BYTE*>(pin.data()),
+                                         static_cast<CK_ULONG>(pin.size()));
+                // Count each instance once, however often it authenticates.
+                if ((rv == CKR_OK || rv == CKR_USER_ALREADY_LOGGED_IN) && !authenticated_.exchange(true)) {
+                    TokenLogins& entry = token_logins()[{functions_, slot_id_}];
+                    if (entry.users == 0) entry.logged_in_by_us = (rv == CKR_OK);
+                    ++entry.users;
+                }
+            }
 
             // Zero PIN immediately
             side_channel::secure_zero_memory(pin.data(), pin.size());
             pin.clear();
 
             if (rv == CKR_OK || rv == CKR_USER_ALREADY_LOGGED_IN) {
-                // Count each instance once, however often it authenticates.
-                if (!authenticated_.exchange(true)) count_login();
                 log_audit("AUTHENTICATE", "SUCCESS");
                 release_session(session);
                 return true;
@@ -1154,12 +1164,11 @@ public:
         if (!initialized_) return;
         if (!authenticated_.exchange(false)) return;  // Not logged in through this instance.
 
-        // Another instance may still rely on the shared token login.
-        if (release_login()) {
-            CK_SESSION_HANDLE session = acquire_session();
-            functions_->C_Logout(session);
-            release_session(session);
-        }
+        // Another instance may still rely on the shared token login. The
+        // session is taken before cryptoki_mutex, never while holding it.
+        CK_SESSION_HANDLE session = acquire_session();
+        release_login(session);
+        release_session(session);
         log_audit("LOGOUT", "SUCCESS");
     }
 };
