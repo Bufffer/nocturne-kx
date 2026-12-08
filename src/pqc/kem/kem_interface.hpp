@@ -111,9 +111,12 @@ struct KEMSharedSecret {
     KEMSharedSecret(const KEMSharedSecret&) = delete;
     KEMSharedSecret& operator=(const KEMSharedSecret&) = delete;
 
-    // Allow move
-    KEMSharedSecret(KEMSharedSecret&&) noexcept = default;
-    KEMSharedSecret& operator=(KEMSharedSecret&&) noexcept = default;
+    /// Moves hand the secret over and wipe the source's copy, as
+    /// nocturne::Secret does: a moved-from KEMSharedSecret holds zero bytes
+    /// (a defaulted move would only copy the array). A move-assignment
+    /// overwrites the old secret in place.
+    KEMSharedSecret(KEMSharedSecret&& other) noexcept;
+    KEMSharedSecret& operator=(KEMSharedSecret&& other) noexcept;
 
     // Default constructor
     KEMSharedSecret() : type(KEMType::CLASSIC_X25519) { secret.fill(0); }

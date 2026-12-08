@@ -391,6 +391,31 @@ TEST_CASE("KEMKeyPair / SigKeyPair: moves hand the secret over and leave none be
     }
 }
 
+TEST_CASE("KEMSharedSecret: a move hands the secret over and wipes the source", "[secret][pqc]") {
+    // NKX-AUD-030-R7: the defaulted moves copied the array and left the
+    // shared secret in the source until the source's destructor ran.
+    init_sodium();
+    using nocturne::pqc::KEMSharedSecret;
+    using nocturne::pqc::KEMType;
+    KEMSharedSecret a;
+    randombytes_buf(a.secret.data(), a.secret.size());
+    a.type = KEMType::HYBRID_X25519_MLKEM1024;
+    const Bytes before = bytes_of(a.secret);
+    REQUIRE_FALSE(all_zero(a.secret));
+
+    KEMSharedSecret b{std::move(a)};
+    CHECK(all_zero(a.secret));
+    CHECK(bytes_of(b.secret) == before);
+    CHECK(b.type == KEMType::HYBRID_X25519_MLKEM1024);
+
+    KEMSharedSecret c;
+    randombytes_buf(c.secret.data(), c.secret.size());
+    c = std::move(b);  // c's old secret is overwritten in place
+    CHECK(all_zero(b.secret));
+    CHECK(bytes_of(c.secret) == before);
+    CHECK(c.type == KEMType::HYBRID_X25519_MLKEM1024);
+}
+
 TEST_CASE("PqcSignerConfig: adopts the secret key buffer and is move-only", "[secret][packet]") {
     Bytes sk(64, 0x5A);
     const std::uint8_t* const storage = sk.data();

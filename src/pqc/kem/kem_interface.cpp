@@ -39,6 +39,20 @@ KEMKeyPair::~KEMKeyPair() {
     secure_clear(secret_key);
 }
 
+KEMSharedSecret::KEMSharedSecret(KEMSharedSecret&& other) noexcept
+    : secret(other.secret), type(other.type) {
+    sodium_memzero(other.secret.data(), other.secret.size());
+}
+
+KEMSharedSecret& KEMSharedSecret::operator=(KEMSharedSecret&& other) noexcept {
+    if (this != &other) {
+        secret = other.secret;  // Overwrites the old secret in place.
+        type   = other.type;
+        sodium_memzero(other.secret.data(), other.secret.size());
+    }
+    return *this;
+}
+
 // KEMSharedSecret destructor - securely wipe shared secret
 KEMSharedSecret::~KEMSharedSecret() {
     side_channel::secure_zero_memory(
