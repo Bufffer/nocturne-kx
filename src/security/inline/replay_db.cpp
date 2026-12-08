@@ -525,15 +525,11 @@ void ReplayDB::write_external_counter(std::uint64_t value) const {
     }
 }
 
-void ReplayDB::ensure_external_counter_unlocked() const {
-    // A store written while a counter is configured is counter-bound and
-    // refuses to open without its counter file. Create that file before
-    // the store, at the version already on disk (never ahead of it), so a
-    // failure between the store write and the counter update cannot leave
-    // a bound store whose counter does not exist.
-    if (tpm_counter_path_ && !std::filesystem::exists(*tpm_counter_path_)) {
-        write_external_counter(version_);
-    }
+void ReplayDB::refuse_missing_counter(std::string_view refused) const {
+    audit_log::security("ReplayDB", "rollback", "External monotonic counter file missing");
+    throw std::runtime_error{"replay db: external monotonic counter file is missing: " +
+                             tpm_counter_path_->string() + "; refusing to " + std::string{refused} +
+                             " without it"};
 }
 
 ReplayDB::~ReplayDB() {
@@ -564,6 +560,14 @@ void ReplayDB::load(ReplayDbOpen mode) {
     const bool is_encrypted = (file_version & (1ULL << 63)) != 0;
 
     const auto tpm_v = read_external_counter();
+    if (tpm_counter_path_ && !tpm_v) {
+        // Bound or not: without its file the version check below would be
+        // skipped, and the next write used to re-create the counter at this
+        // store's own version, so a restored older copy (and every packet it
+        // had not seen yet) was accepted for good. Only CreateNew creates a
+        // counter file.
+        refuse_missing_counter("open the store");
+    }
     if (tpm_v) {
         const std::uint64_t fv_plain = file_version & ~(1ULL << 63);
         if (fv_plain < *tpm_v) {
@@ -662,15 +666,14 @@ void ReplayDB::load(ReplayDbOpen mode) {
         }
     }
 
-    // A counter-bound store without its counter would open with rollback
-    // detection silently switched off: no counter path configured, or the
-    // counter file deleted to get past the version check above.
-    if (stored_bound && !tpm_v) {
+    // A counter-bound store without a counter path would open with rollback
+    // detection silently switched off. (A configured counter whose file is
+    // missing was refused above.)
+    if (stored_bound && !tpm_counter_path_) {
         audit_log::security("ReplayDB", "rollback",
                             "Counter-bound replay DB opened without its external counter");
-        throw std::runtime_error{tpm_counter_path_
-            ? "replay db is bound to an external monotonic counter, but the counter file is missing"
-            : "replay db is bound to an external monotonic counter: refusing to open it without one"};
+        throw std::runtime_error{
+            "replay db is bound to an external monotonic counter: refusing to open it without one"};
     }
     counter_bound_ = stored_bound || tpm_counter_path_.has_value();
 
@@ -690,7 +693,8 @@ void ReplayDB::create_unlocked() {
     if (std::filesystem::exists(std::filesystem::symlink_status(path_))) {
         throw std::runtime_error{kExists};
     }
-    if (const auto ctr = read_external_counter(); ctr && *ctr > 0) {
+    const auto ctr = read_external_counter();
+    if (ctr && *ctr > 0) {
         audit_log::security("ReplayDB", "rollback",
                             "Replay DB missing while the external counter shows earlier history");
         throw std::runtime_error{"replaydb rollback detected by external counter: the db was deleted"};
@@ -703,7 +707,12 @@ void ReplayDB::create_unlocked() {
     // then blocked both opening and re-initialising.
     TempSibling tmp{path_};
     tmp.write_durably(seal_unlocked(1));
-    ensure_external_counter_unlocked();
+    if (tpm_counter_path_ && !ctr) {
+        // The only place a counter file is created. A bound store must
+        // never exist without it, so it comes first, at the version already
+        // on disk (none yet), never ahead of the store.
+        write_external_counter(0);
+    }
     if (!tmp.publish_new(path_)) {
         throw std::runtime_error{kExists};
     }
@@ -747,10 +756,15 @@ Bytes ReplayDB::seal_unlocked(std::uint64_t version) const {
 
 void ReplayDB::persist_unlocked() {
     // version_ moves only once the new file is in place, so it always names
-    // what is on disk (ensure_external_counter_unlocked relies on that).
-    const std::uint64_t v      = version_ + 1;
-    const Bytes         sealed = seal_unlocked(v);
-    if (const auto ctr = read_external_counter(); ctr && *ctr > version_) {
+    // what is on disk.
+    const std::uint64_t v   = version_ + 1;
+    const auto          ctr = read_external_counter();
+    if (tpm_counter_path_ && !ctr) {
+        // Deleted while the store was open: never re-created behind the
+        // operator's back (see load()).
+        refuse_missing_counter("write the store");
+    }
+    if (ctr && *ctr > version_) {
         // While this object holds the lock only it writes the counter, and
         // never past the store, so someone else raised it: a second store
         // sharing the counter file, or a hand edit. This store fails its
@@ -762,7 +776,7 @@ void ReplayDB::persist_unlocked() {
                                  ") is ahead of the replay db (" + std::to_string(version_) +
                                  "): is the counter file shared with another store?"};
     }
-    ensure_external_counter_unlocked();
+    const Bytes sealed = seal_unlocked(v);
     {
         TempSibling tmp{path_};
         tmp.write_durably(sealed);

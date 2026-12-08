@@ -12,18 +12,26 @@
 /// key derived from the MAC key (`crypto_generichash(mac_key,
 /// "replaydb-enc")`). Each persist cycle increments the file's version
 /// counter; rollback by an attacker with file-system access is
-/// detected only by the optional external counter, which is a plain
-/// file the user supplies (CLI: --tpm-counter). Nothing here talks to a
-/// TPM.
+/// detected by an optional external monotonic counter the user
+/// supplies: a plain 8-byte file, replaced by rename on every write. It
+/// helps only on storage that such an attacker cannot write. Nothing here
+/// talks to a TPM.
 ///
 /// **Counter binding.** A store written while an external counter is
 /// configured records that in its encrypted, authenticated content, as
 /// the metadata line `#counter-bound:1`. From then on it refuses to open
-/// without a counter path, or with the counter file missing, instead of
-/// silently dropping rollback detection. Metadata keys start with '#',
-/// which no counter key can, and an unknown one is refused rather than
-/// ignored. A store without metadata (every store written before
-/// binding existed) opens exactly as before.
+/// without a counter path. Whenever a counter path is configured, the
+/// counter file must exist, bound store or not: only
+/// ReplayDbOpen::CreateNew creates one, so a missing file is refused,
+/// never silently re-created. The binding protects only copies written
+/// after it: a copy written before the store's first write with a
+/// counter (every backup from before the counter was introduced) carries
+/// no binding and still opens when the counter path is left out. Nor
+/// does the binding name its counter: any existing counter file at or
+/// below the store's version is accepted, and the next write raises it.
+/// Metadata keys start with '#', which no counter key can, and an
+/// unknown one is refused rather than ignored. A store without metadata
+/// (every store written before binding existed) opens exactly as before.
 ///
 /// **Processes.** The constructor takes an exclusive lock on the sibling
 /// file `<db>.lock` (flock() on POSIX, LockFileEx() on Windows) before it
@@ -71,6 +79,7 @@
 #include <optional>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -105,9 +114,11 @@ enum class ReplayDbOpen {
 ///   (ReplayDbOpen::CreateNew). Without the MAC key nobody can forge a valid
 ///   store, so an attacker who can only write to the directory cannot reset
 ///   the counters. Restoring an *older* copy of a valid store is caught only
-///   when an external monotonic counter is configured. That counter's file
-///   lives in the same trust domain unless it is backed by a TPM, an HSM or
-///   a remote witness.
+///   when an external monotonic counter is configured, and only if that
+///   attacker cannot also write the counter file: it is 8 unauthenticated
+///   bytes, so whoever can delete it can also rewrite it. Keep it on
+///   storage outside their reach (another volume, a remote witness);
+///   nothing here talks to a TPM or an HSM.
 class ReplayDB {
   public:
     /// How long the constructor waits for another holder of the store's
@@ -122,22 +133,24 @@ class ReplayDB {
     ///                         generated — useful for tests, never for
     ///                         production.
     /// @param tpm_counter_path Optional path to an external monotonic
-    ///                         counter file (a plain file). When set,
-    ///                         load() refuses to open a file whose
-    ///                         version is less than the counter's
-    ///                         value, and CreateNew refuses while the
-    ///                         counter shows earlier history. The first
-    ///                         write with a counter configured binds the
-    ///                         store to it for good (see "Counter
-    ///                         binding" above).
+    ///                         counter file. When set, the file must
+    ///                         exist (CreateNew creates it, nothing else
+    ///                         does), load() refuses to open a store whose
+    ///                         version is less than the counter's value,
+    ///                         and CreateNew refuses while the counter
+    ///                         shows earlier history. The first write
+    ///                         with a counter configured binds the store
+    ///                         to it for good (see "Counter binding"
+    ///                         above).
     /// @param mode             ExistingOnly (default) or CreateNew.
     /// @par Exception safety: Strong. Throws @ref IOError /
     ///                        std::runtime_error on a missing or already
     ///                        existing file (per @p mode), corrupt files,
     ///                        size mismatches, MAC failures, rollback, a
-    ///                        counter-bound store opened without its
-    ///                        counter, or a store that another holder keeps
-    ///                        locked (see "Processes" above).
+    ///                        missing counter file, a counter-bound store
+    ///                        opened without its counter, or a store that
+    ///                        another holder keeps locked (see "Processes"
+    ///                        above).
     ReplayDB(std::filesystem::path                       p,
              const std::optional<std::filesystem::path>& keyfile          = std::nullopt,
              const std::optional<std::filesystem::path>& tpm_counter_path = std::nullopt,
@@ -213,9 +226,9 @@ class ReplayDB {
     /// already stored there.
     /// @pre tpm_counter_path_ is set.
     void write_external_counter(std::uint64_t value) const;
-    /// Create the counter file at version_ if a counter path is set but
-    /// the file does not exist yet.
-    void ensure_external_counter_unlocked() const;
+    /// Throw the error for a configured counter whose file is missing.
+    /// @pre tpm_counter_path_ is set.
+    [[noreturn]] void refuse_missing_counter(std::string_view refused) const;
 
     static std::string make_scope_key(const std::string&                rx_hex,
                                       const std::optional<std::string>& sender_pk_hex,

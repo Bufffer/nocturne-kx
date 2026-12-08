@@ -1268,15 +1268,62 @@ TEST_CASE("ReplayDB: a counter-bound store refuses to open without its counter",
         const std::filesystem::path uctr = u.path.string() + ".ctr";
         const RemoveOnExit ucleanup{{uctr}};
         REQUIRE_NOTHROW(ReplayDB(u.path, u.key));
+        write_counter(uctr, 0);  // An existing store never gets its counter file made for it.
         REQUIRE_NOTHROW(ReplayDB(u.path, u.key, uctr));  // Opening alone writes nothing.
         REQUIRE_NOTHROW(ReplayDB(u.path, u.key));
         {
             ReplayDB db(u.path, u.key, uctr);
             REQUIRE(db.advance_scoped("rx", std::string("snd"), std::nullopt, 1));
         }
-        REQUIRE(std::filesystem::exists(uctr));
+        REQUIRE(read_counter(uctr) == 2);  // Created as version 1, written once.
         REQUIRE_THROWS_WITH(ReplayDB(u.path, u.key), ContainsSubstring("bound"));
         REQUIRE_NOTHROW(ReplayDB(u.path, u.key, uctr));
+    }
+}
+
+TEST_CASE("ReplayDB: a configured counter whose file is missing is refused, never re-created",
+          "[replay][security][regression]") {
+    // Review RC-2 / XC-3: with a counter path set but its file missing, the
+    // version check was skipped, an unbound store opened, and its next
+    // write re-created the counter at the store's own version. So a copy
+    // from before the binding, restored with the counter file deleted,
+    // opened, accepted old packets again and reset the counter to its own
+    // older version.
+    init_once();
+    using Catch::Matchers::ContainsSubstring;
+    TempReplayDB t;  // Unbound, version 1.
+    REQUIRE(t.get()->advance_scoped("rx", std::string("snd"), std::nullopt, 5));
+    t.db.reset();
+    const Bytes                 unbound_copy = read_all(t.path);  // A backup from before the counter.
+    const std::filesystem::path ctr          = t.path.string() + ".ctr";
+    const RemoveOnExit          cleanup{{ctr}};
+
+    REQUIRE_THROWS_WITH(ReplayDB(t.path, t.key, ctr), ContainsSubstring("counter file is missing"));
+    REQUIRE_FALSE(std::filesystem::exists(ctr));
+
+    write_counter(ctr, 0);
+    {
+        ReplayDB db(t.path, t.key, ctr);
+        REQUIRE(db.advance_scoped("rx", std::string("snd"), std::nullopt, 9));  // Binds the store.
+    }
+    REQUIRE(read_counter(ctr) == 3);
+    const Bytes bound_copy = read_all(t.path);
+
+    SECTION("a pre-binding copy restored, the counter file deleted") {
+        write_all(t.path, unbound_copy);
+        std::filesystem::remove(ctr);
+        REQUIRE_THROWS_WITH(ReplayDB(t.path, t.key, ctr), ContainsSubstring("counter file is missing"));
+        REQUIRE_FALSE(std::filesystem::exists(ctr));
+        REQUIRE(read_all(t.path) == unbound_copy);
+    }
+    SECTION("the counter file deleted while the store is open") {
+        ReplayDB db(t.path, t.key, ctr);
+        std::filesystem::remove(ctr);
+        REQUIRE_THROWS_WITH(db.advance_scoped("rx", std::string("snd"), std::nullopt, 10),
+                            ContainsSubstring("counter file is missing"));
+        REQUIRE_FALSE(std::filesystem::exists(ctr));
+        REQUIRE(read_all(t.path) == bound_copy);
+        REQUIRE(db.get_scoped("rx", std::string("snd"), std::nullopt) == 9);
     }
 }
 
