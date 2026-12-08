@@ -595,6 +595,17 @@ if(BUILD_TESTS)
         endif()
         add_test(NAME security-siem-test COMMAND security-siem-test)
 
+        # Frame codec + Session reliability layer (header-only, no network):
+        # sequencing, retry-queue bounds, length checks (NKX-AUD-014).
+        add_executable(transport-session-test
+            tests/protocol/test_transport_session.cpp
+        )
+        target_link_libraries(transport-session-test PRIVATE Catch2::Catch2WithMain)
+        target_include_directories(transport-session-test PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/src
+        )
+        add_test(NAME transport-session-test COMMAND transport-session-test)
+
         # TCP/TLS transport adapter tests (P2.5) — self-signed cert loopback,
         # mTLS handshake, and clean-close detection.
         if(ENABLE_TLS_TRANSPORT)

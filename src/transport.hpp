@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstdint>
@@ -71,7 +72,16 @@ inline void write_u64(Bytes& out, uint64_t v){ for(int i=0;i<8;i++) out.push_bac
 // @p headroom zero bytes come first, for a transport header the caller fills
 // in (TcpTlsTransport's length prefix), so the wire buffer is allocated and
 // the payload copied exactly once.
+//
+// @throws std::invalid_argument for a NEGOTIATE, DATA, ACK or NAK frame that
+//         lacks the payload its type requires.
 [[nodiscard]] inline Bytes serialize_frame(const Frame& f, std::size_t headroom = 0) {
+    // A frame without the payload its type requires is a caller bug: refuse
+    // it rather than read through an empty optional.
+    auto payload = [](const auto& p, const char* type) -> const auto& {
+        if (!p) throw std::invalid_argument(std::string("serialize_frame: ") + type + " frame without its payload");
+        return *p;
+    };
     // Reserve the exact size up front: a DATA frame carries up to a whole
     // packet, and growing from 32 bytes re-copied it on every reallocation.
     std::size_t capacity = 1 + 1 + 4 + 8 + 16;
@@ -83,20 +93,20 @@ inline void write_u64(Bytes& out, uint64_t v){ for(int i=0;i<8;i++) out.push_bac
     write_u32(out, f.header.session_id); write_u64(out, f.header.seq);
     switch ((FrameType)f.header.type) {
         case FrameType::NEGOTIATE: {
-            auto fb = serialize_features(f.negotiate->features);
+            auto fb = serialize_features(payload(f.negotiate, "NEGOTIATE").features);
             write_u32(out, (uint32_t)fb.size()); out.insert(out.end(), fb.begin(), fb.end());
             break;
         }
         case FrameType::DATA: {
-            const auto& dp = *f.data;
+            const auto& dp = payload(f.data, "DATA");
             write_u32(out, (uint32_t)dp.aad.size());
             write_u32(out, (uint32_t)dp.ciphertext.size());
             out.insert(out.end(), dp.aad.begin(), dp.aad.end());
             out.insert(out.end(), dp.ciphertext.begin(), dp.ciphertext.end());
             break;
         }
-        case FrameType::ACK: { write_u64(out, f.ack->ack_seq); break; }
-        case FrameType::NAK: { write_u64(out, f.nak->nak_seq); break; }
+        case FrameType::ACK: { write_u64(out, payload(f.ack, "ACK").ack_seq); break; }
+        case FrameType::NAK: { write_u64(out, payload(f.nak, "NAK").nak_seq); break; }
         case FrameType::CLOSE: { break; }
         default: throw std::runtime_error("unknown frame type");
     }
@@ -106,7 +116,10 @@ inline void write_u64(Bytes& out, uint64_t v){ for(int i=0;i<8;i++) out.push_bac
 [[nodiscard]] inline Frame parse_frame(const Bytes& b) {
     if (b.size() < 1+1+4+8) throw std::runtime_error("frame too short");
     Frame f{}; size_t off=0; f.header.type=b[off++]; f.header.flags=b[off++]; f.header.session_id=read_u32(&b[off]); off+=4; f.header.seq=read_u64(&b[off]); off+=8;
-    auto need=[&](size_t n){ if (off+n>b.size()) throw std::runtime_error("frame truncated"); };
+    // Throws unless n more bytes follow off. off never passes b.size(), so
+    // b.size() - off cannot wrap; off + n (or a sum of two lengths) can on a
+    // 32-bit size_t, which let a huge length pass the check.
+    auto need=[&](size_t n){ if (n > b.size() - off) throw std::runtime_error("frame truncated"); };
     switch ((FrameType)f.header.type) {
         case FrameType::NEGOTIATE: {
             need(4); uint32_t n = read_u32(&b[off]); off+=4; need(n);
@@ -114,12 +127,15 @@ inline void write_u64(Bytes& out, uint64_t v){ for(int i=0;i<8;i++) out.push_bac
             f.negotiate = NegotiatePayload{parse_features(fb)}; break;
         }
         case FrameType::DATA: {
-            need(4+4); uint32_t aad_n=read_u32(&b[off]); off+=4; uint32_t ct_n=read_u32(&b[off]); off+=4; need(static_cast<size_t>(aad_n)+static_cast<size_t>(ct_n));
+            need(4+4); uint32_t aad_n=read_u32(&b[off]); off+=4; uint32_t ct_n=read_u32(&b[off]); off+=4;
+            // Each length is checked on its own, before anything is allocated.
+            need(aad_n); const size_t aad_off = off; off += aad_n;
+            need(ct_n);  const size_t ct_off = off;  off += ct_n;
             // Build the payload in place; a local DataPayload copied into
             // f.data duplicated both buffers.
             DataPayload& dp = f.data.emplace();
-            dp.aad.assign(b.begin()+off, b.begin()+off+aad_n); off+=aad_n;
-            dp.ciphertext.assign(b.begin()+off, b.begin()+off+ct_n); off+=ct_n;
+            dp.aad.assign(b.begin()+aad_off, b.begin()+aad_off+aad_n);
+            dp.ciphertext.assign(b.begin()+ct_off, b.begin()+ct_off+ct_n);
             break;
         }
         case FrameType::ACK: { need(8); f.ack = AckPayload{read_u64(&b[off])}; off+=8; break; }
