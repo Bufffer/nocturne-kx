@@ -60,7 +60,9 @@ The prescan also routes `--audit-worm-dir` into its own option slot
 
 The FileHSM passphrase is handed to FileHSM in-process and never placed
 in the environment. Without `--hsm-pass-file` or `--hsm-pass`, FileHSM
-reads `NOCTURNE_HSM_PASSPHRASE`.
+reads `NOCTURNE_HSM_PASSPHRASE`. On POSIX, a passphrase file that its
+group or other users can read is still used, with a warning: keep it at
+mode 0600.
 
 The passphrase is used byte for byte. A passphrase file is read as UTF-8:
 a leading byte order mark is dropped, and UTF-16 text (what Windows

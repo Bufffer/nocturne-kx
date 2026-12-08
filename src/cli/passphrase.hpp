@@ -45,6 +45,8 @@
 #include <cstddef>
 #include <cstring>
 #include <filesystem>
+#include <ios>
+#include <ostream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -111,7 +113,12 @@ class SecretPassphrase {
     /// restored on every path out, a terminating signal or Ctrl+C included
     /// (Review CLI-3). On Windows the console line is read as UTF-16 and
     /// turned into UTF-8, whatever the console code page.
-    [[nodiscard]] static SecretPassphrase read_from_file(const std::filesystem::path& p) {
+    ///
+    /// On POSIX, a named file that its group or others can read is still
+    /// used, but a warning goes to @p warn when one is given (Review
+    /// CLI-11), as encrypt does for a readable key file.
+    [[nodiscard]] static SecretPassphrase read_from_file(const std::filesystem::path& p,
+                                                         [[maybe_unused]] std::ostream* warn = nullptr) {
         const bool from_stdin = p == "-";
         if (from_stdin) {
 #ifdef _WIN32
@@ -135,6 +142,13 @@ class SecretPassphrase {
 #ifdef _WIN32
         // Text mode would translate CR LF and read ahead past a lone CR.
         const BinaryMode binary{from_stdin ? fd : -1};
+#else
+        struct stat st{};
+        if (warn != nullptr && !from_stdin && ::fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
+            (st.st_mode & (S_IRGRP | S_IROTH)) != 0) {
+            *warn << "WARNING: --hsm-pass-file: " << name << " can be read by other users (mode "
+                  << std::oct << (st.st_mode & 0777) << std::dec << "); restrict it with chmod 600\n";
+        }
 #endif
         return read_line(fd, name, from_stdin);
     }

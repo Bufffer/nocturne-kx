@@ -112,7 +112,7 @@ struct GlobalOptions {
         else if (a == "--hsm-pass-file" || a.starts_with(kPassFileEq)) {
             give_once();
             const std::string_view source = a == "--hsm-pass-file" ? value(i, a) : a.substr(kPassFileEq.size());
-            g.hsm_pass            = SecretPassphrase::read_from_file(source);
+            g.hsm_pass            = SecretPassphrase::read_from_file(source, &warn);
             g.hsm_pass_from_stdin = source == "-";
         }
         else g.args.emplace_back(a);

@@ -36,6 +36,7 @@
 #ifdef _WIN32
 #  include <io.h>
 #else
+#  include <sys/stat.h>
 #  include <termios.h>
 #  include <unistd.h>
 #endif
@@ -684,6 +685,9 @@ TEST_CASE("the HSM passphrase may come from one option only", "[cli][options][pa
     ScratchDir     dir;
     const fs::path f = dir.path() / "hsm.pass";
     write_text(f, "from-file\n");
+#ifndef _WIN32
+    REQUIRE(::chmod(f.c_str(), 0600) == 0);  // Not readable by others: no warning.
+#endif
     const std::string  file_arg = f.string();
     std::ostringstream warn;
 
@@ -697,6 +701,34 @@ TEST_CASE("the HSM passphrase may come from one option only", "[cli][options][pa
     CHECK_THROWS_WITH(nocturne::cli::parse_global_options(both.argc(), both.argv(), warn),
                       ContainsSubstring("give the HSM passphrase once"));
 }
+
+#ifndef _WIN32
+TEST_CASE("a passphrase file that other users can read is used, with a warning",
+          "[cli][passphrase]") {
+    // It was used silently, while encrypt warns about a readable key file;
+    // either one opens the key (Review CLI-11).
+    ScratchDir     dir;
+    const fs::path f = dir.path() / "hsm.pass";
+    write_text(f, "pw\n");
+    REQUIRE(::chmod(f.c_str(), 0644) == 0);
+    std::ostringstream warn;
+    CHECK(SecretPassphrase::read_from_file(f, &warn).view() == "pw");
+    CHECK_THAT(warn.str(), ContainsSubstring("can be read by other users (mode 644)"));
+
+    REQUIRE(::chmod(f.c_str(), 0600) == 0);
+    std::ostringstream quiet;
+    CHECK(SecretPassphrase::read_from_file(f, &quiet).view() == "pw");
+    CHECK(quiet.str().empty());
+
+    Argv       argv{"nocturne-kx", "--hsm-pass-file", f.string(), "memory-stats"};
+    const auto g = nocturne::cli::parse_global_options(argv.argc(), argv.argv(), quiet);
+    REQUIRE(::chmod(f.c_str(), 0640) == 0);
+    Argv       group_readable{"nocturne-kx", "--hsm-pass-file", f.string(), "memory-stats"};
+    const auto g2 = nocturne::cli::parse_global_options(group_readable.argc(), group_readable.argv(), quiet);
+    CHECK(g.hsm_passphrase() == g2.hsm_passphrase());
+    CHECK_THAT(quiet.str(), ContainsSubstring("can be read by other users (mode 640)"));
+}
+#endif
 
 TEST_CASE("--hsm-pass=VALUE and --hsm-pass-file=PATH are taken, and argv is wiped",
           "[cli][options][passphrase]") {
