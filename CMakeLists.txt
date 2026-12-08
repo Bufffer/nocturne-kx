@@ -467,6 +467,24 @@ if(BUILD_TESTS)
         )
         add_test(NAME core-foundation-test COMMAND core-foundation-test)
 
+        # Secret-holding types (NKX-AUD-030): move-only, noexcept moves that
+        # wipe the source, wipe on destruction. Mostly static_asserts.
+        add_executable(secret-types-test
+            tests/core/test_secret_types.cpp
+            src/core/side_channel.cpp
+            src/pqc/kem/kem_interface.cpp
+            src/pqc/sig/sig_interface.cpp
+        )
+        target_link_libraries(secret-types-test PRIVATE
+            Catch2::Catch2WithMain
+            ${SODIUM_LIBRARIES}
+        )
+        target_include_directories(secret-types-test PRIVATE
+            ${SODIUM_INCLUDE_DIRS}
+            ${CMAKE_CURRENT_SOURCE_DIR}/src
+        )
+        add_test(NAME secret-types-test COMMAND secret-types-test)
+
         # CLI secret hygiene and input limits: owner-only, atomically
         # written key files (NKX-AUD-017), capped reads (NKX-AUD-031), the
         # in-process FileHSM passphrase, and global options on either side
