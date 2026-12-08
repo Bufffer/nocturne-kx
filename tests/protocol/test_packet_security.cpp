@@ -33,12 +33,14 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <iostream>
 #include <iterator>
 #include <latch>
 #include <limits>
 #include <numeric>
 #include <optional>
 #include <span>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -157,6 +159,20 @@ std::uint64_t read_counter(const std::filesystem::path& ctr) {
     REQUIRE(b.size() == 8);
     return read_u64_le(b.data());
 }
+
+/// Captures everything written to std::cerr while it exists.
+class CerrCapture {
+  public:
+    CerrCapture() : old_{std::cerr.rdbuf(captured_.rdbuf())} {}
+    ~CerrCapture() { std::cerr.rdbuf(old_); }
+    CerrCapture(const CerrCapture&)            = delete;
+    CerrCapture& operator=(const CerrCapture&) = delete;
+    [[nodiscard]] std::string text() const { return captured_.str(); }
+
+  private:
+    std::ostringstream captured_;  // Declared first: constructed before old_ is taken.
+    std::streambuf*    old_;
+};
 
 /// True when every element is greater than the one before it.
 bool strictly_increasing(const std::vector<std::uint64_t>& v) {
@@ -870,6 +886,30 @@ TEST_CASE("packet v4: without a replay DB the sender's counters strictly increas
             REQUIRE(*r == msg);
         }
     }
+}
+
+TEST_CASE("packet v4: a tracking receiver prints nothing for clock counters",
+          "[packet][replay][regression]") {
+    // Review RC-7 / XC-7: the receiver wrote "WARNING: Large counter gap
+    // detected" to std::cerr whenever a counter jumped by more than 1000.
+    // With clock counters (microseconds since the epoch: every sender
+    // without a DB) that was the first packet of every scope and every
+    // packet sent 1 ms or more after the previous one, so library code
+    // printed it on almost every packet and it flagged nothing.
+    init_once();
+    auto         rx = gen_x25519();
+    MemSigner    signer;
+    TempReplayDB rx_db;
+    const DecryptOptions dec{.expected_signer_ed25519_pk = signer.pk(), .replay_db = rx_db.get()};
+    const CerrCapture    cerr;
+    for (int i = 0; i < 3; ++i) {
+        CAPTURE(i);
+        auto wire = encrypt_packet(rx.pk, kPlain, EncryptOptions{.signer = &signer});
+        REQUIRE(wire.has_value());
+        REQUIRE(decrypt_packet(rx.pk, rx.sk, *wire, dec).has_value());
+        std::this_thread::sleep_for(std::chrono::milliseconds{2});  // A gap of over 1000 µs.
+    }
+    REQUIRE(cerr.text().empty());
 }
 
 TEST_CASE("ReplayDB: a failed persist rolls the counter back", "[replay]") {

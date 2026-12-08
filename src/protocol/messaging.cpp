@@ -28,7 +28,6 @@
 #include <cstdint>
 #include <cstring>
 #include <exception>
-#include <iostream>
 #include <optional>
 #include <span>
 #include <string>
@@ -258,14 +257,14 @@ class ReplayGuard {
             return err(ErrorCode::SignerBindingMismatch,
                        "packet carries no signer binding");
         }
+        // Any gap is accepted, and silently: with clock counters (every
+        // sender without a DB) almost every packet jumps by more than a
+        // millisecond's worth, so a gap warning fired on nearly every packet
+        // and could no longer flag anything.
         const std::uint64_t last = db_->get_scoped(rid_, sender_, session_);
         if (counter <= last) {
             return err(ErrorCode::ReplayDetected,
                        "replay detected: counter too small");
-        }
-        if (counter - last > 1000) {
-            std::cerr << "WARNING: Large counter gap detected: "
-                      << last << " -> " << counter << std::endl;
         }
         return ok();
     }
