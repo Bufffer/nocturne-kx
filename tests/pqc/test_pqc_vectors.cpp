@@ -69,6 +69,39 @@ KEMCiphertext hybrid_ciphertext(std::vector<std::uint8_t> bytes) {
     return ct;
 }
 
+// Low-order X25519 u-coordinates, little endian: the seven encodings on
+// libsodium's has_small_order() list. Every clamped scalar is a multiple
+// of 8, so X25519 with any of them, with or without bit 255 set, is the
+// all-zero secret. The orders and that result were cross-checked outside
+// this code base with an RFC 7748 ladder (Python).
+constexpr std::array<std::string_view, 7> kLowOrderX25519 = {
+    "0000000000000000000000000000000000000000000000000000000000000000",  // 0: order 2
+    "0100000000000000000000000000000000000000000000000000000000000000",  // 1: order 4
+    "e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800",  // order 8
+    "5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f1157",  // order 8
+    "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",  // p - 1: order 4
+    "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",  // p: 0, non-canonical
+    "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",  // p + 1: 1, non-canonical
+};
+
+/// Every entry of kLowOrderX25519, then the same with bit 255 set (X25519
+/// ignores that bit, RFC 7748 section 5).
+std::vector<Bytes32> low_order_x25519_encodings() {
+    std::vector<Bytes32> out;
+    out.reserve(2 * kLowOrderX25519.size());
+    for (const std::string_view h : kLowOrderX25519) {
+        Bytes32 u{};
+        std::size_t len = 0;
+        REQUIRE(sodium_hex2bin(u.data(), u.size(), h.data(), h.size(),
+                               nullptr, &len, nullptr) == 0);
+        REQUIRE(len == u.size());
+        out.push_back(u);
+        u[31] |= 0x80;
+        out.push_back(u);
+    }
+    return out;
+}
+
 }  // namespace
 
 TEST_CASE("ML-KEM-1024 Basic Functionality", "[pqc][mlkem]") {
@@ -377,6 +410,49 @@ TEST_CASE("Hybrid KEM: only ciphertext version 5 is accepted",
                                 std::to_string(version)));
     }
 
+    REQUIRE(same_secret(ss, hybrid.decapsulate(ct, kp.secret_key)));
+}
+
+// NKX-AUD-008-R4: a low-order X25519 point makes the X25519 secret all
+// zero, and the hybrid key would then rest on ML-KEM alone. libsodium's
+// crypto_scalarmult refuses such a point (it returns -1); HybridKEM must
+// turn that refusal into an exception, never into a key.
+
+TEST_CASE("Hybrid KEM: decapsulate rejects a low-order X25519 ephemeral key",
+          "[pqc][hybrid][combiner][low-order][regression]") {
+    REQUIRE(sodium_init() >= 0);
+    HybridKEM hybrid;
+    auto kp = hybrid.generate_keypair();
+    auto [ct, ss] = hybrid.encapsulate(kp.public_key);
+
+    for (const Bytes32& point : low_order_x25519_encodings()) {
+        CAPTURE(hex(point));
+        auto bad = hybrid_ciphertext(ct.ciphertext);  // [version][ct_X][ct_M], public
+        std::ranges::copy(point, bad.ciphertext.begin() + kCtX);
+        REQUIRE_THROWS_AS(hybrid.decapsulate(bad, kp.secret_key), std::runtime_error);
+        REQUIRE_THROWS_WITH(hybrid.decapsulate(bad, kp.secret_key),
+                            Catch::Matchers::ContainsSubstring("X25519 key exchange failed"));
+    }
+
+    REQUIRE(same_secret(ss, hybrid.decapsulate(ct, kp.secret_key)));
+}
+
+TEST_CASE("Hybrid KEM: encapsulate rejects a receiver key with a low-order X25519 half",
+          "[pqc][hybrid][combiner][low-order][regression]") {
+    REQUIRE(sodium_init() >= 0);
+    HybridKEM hybrid;
+    auto kp = hybrid.generate_keypair();
+
+    for (const Bytes32& point : low_order_x25519_encodings()) {
+        CAPTURE(hex(point));
+        auto bad_pk = kp.public_key;  // [pk_X][pk_M], public
+        std::ranges::copy(point, bad_pk.begin());
+        REQUIRE_THROWS_AS(hybrid.encapsulate(bad_pk), std::runtime_error);
+        REQUIRE_THROWS_WITH(hybrid.encapsulate(bad_pk),
+                            Catch::Matchers::ContainsSubstring("X25519 key exchange failed"));
+    }
+
+    auto [ct, ss] = hybrid.encapsulate(kp.public_key);
     REQUIRE(same_secret(ss, hybrid.decapsulate(ct, kp.secret_key)));
 }
 
