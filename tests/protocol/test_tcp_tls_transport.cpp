@@ -1188,6 +1188,51 @@ TEST_CASE("TcpTlsTransport::send puts a whole frame into one TLS record",
     CHECK(Bytes(record.begin() + 4, record.end()) == body);
 }
 
+TEST_CASE("frames kept for a retry parse back over TCP too", "[transport][tls]") {
+    // send() handed the retry queue the bytes as they went on the wire,
+    // length prefix included, so due_retries() output did not parse and
+    // MemoryTransport's retransmission, send(parse_frame(raw)), threw
+    // "unknown frame type" over TCP (Review TLS-5).
+    using nocturne::transport::parse_frame;
+    using nocturne::transport::serialize_frame;
+    EphemeralCert ec;
+    TlsAcceptor acceptor("127.0.0.1", 0, server_config(ec));
+    const uint16_t port = acceptor.local_port();
+
+    std::future<std::vector<Frame>> server;
+    AcceptUnblocker unblock(port);
+    server = std::async(std::launch::async, [&acceptor] {
+        std::vector<Frame> got;
+        Session sess(1, FeatureSet{});
+        TcpTlsTransport srv = acceptor.accept(sess);
+        while (auto f = srv.receive_blocking()) got.push_back(std::move(*f));
+        return got;
+    });
+
+    const Bytes aad{0xAA};
+    const Bytes ct{1, 2, 3};
+    Session sess(2, FeatureSet{});
+    TcpTlsTransport client(sess, "127.0.0.1", port, client_config(ec));
+    const Frame f = sess.make_data(aad, ct);
+    client.send(f);
+    const std::vector<Bytes> due = sess.due_retries(std::chrono::milliseconds(0));
+    REQUIRE(due.size() == 1);
+    CHECK(due[0] == serialize_frame(f));  // what MemoryTransport keeps
+    client.send(parse_frame(due[0]));     // what MemoryTransport::pump_retries() does
+    client.close();
+
+    REQUIRE(server.wait_for(10s) == std::future_status::ready);
+    unblock.dismiss();
+    const std::vector<Frame> got = server.get();
+    REQUIRE(got.size() == 2);  // the frame, then its retransmission
+    for (const Frame& g : got) {
+        CHECK(g.header.seq == f.header.seq);
+        REQUIRE(g.data.has_value());
+        CHECK(g.data->aad == aad);
+        CHECK(g.data->ciphertext == ct);
+    }
+}
+
 TEST_CASE("TcpTlsTransport disables Nagle on both ends", "[transport][tls]") {
     EphemeralCert ec;
     TlsAcceptor acceptor("127.0.0.1", 0, server_config(ec));

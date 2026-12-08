@@ -1059,8 +1059,9 @@ public:
      * The prefix is written into headroom that serialize_frame() reserves,
      * so the payload is copied once and the frame leaves in one SSL_write:
      * one TLS record (up to 16 KiB), not a 4-byte record followed by the
-     * rest. The retry queue gets that buffer, i.e. the bytes as they went
-     * on the wire.
+     * rest. The retry queue then gets that buffer without the prefix: the
+     * serialized frame, as MemoryTransport stores it, so due_retries()
+     * output parses with parse_frame() whatever the transport.
      *
      * @throws std::length_error for a DATA payload over kMaxPayload (see
      *         fits()), before anything is serialized or written (the peer
@@ -1094,6 +1095,11 @@ public:
         wire[3] = static_cast<uint8_t>(n & 0xFF);
 
         write_all(wire.data(), wire.size());
+        // The prefix belongs to this transport, not to the frame: the retry
+        // queue held wire bytes that parse_frame() rejected (Review TLS-5).
+        // Dropping it moves the frame forward within its own buffer: no
+        // second allocation.
+        wire.erase(wire.begin(), wire.begin() + static_cast<Bytes::difference_type>(kLengthPrefix));
         sess_->track_sent(f, std::move(wire));  // Last use: hand the buffer over.
     }
 
