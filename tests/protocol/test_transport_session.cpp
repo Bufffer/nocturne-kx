@@ -8,6 +8,8 @@
 //   2. Delivery follows the sequence check: a duplicate or a frame that
 //      skips ahead is never delivered, and a NEGOTIATE does not rewind the
 //      peer's sequence.
+//   3. The retry queue is bounded in frames, bytes and attempts, and the
+//      frames it lets go of without an ACK are counted.
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -20,12 +22,14 @@
 #include <utility>
 #include <vector>
 
+using nocturne::transport::AckPayload;
 using nocturne::transport::Bytes;
 using nocturne::transport::DataPayload;
 using nocturne::transport::FeatureSet;
 using nocturne::transport::Frame;
 using nocturne::transport::FrameType;
 using nocturne::transport::MemoryTransport;
+using nocturne::transport::NakPayload;
 using nocturne::transport::NegotiatePayload;
 using nocturne::transport::Session;
 using nocturne::transport::Verdict;
@@ -74,6 +78,21 @@ Frame negotiate_frame(uint64_t seq, FeatureSet features) {
     f.negotiate = NegotiatePayload{features};
     return f;
 }
+
+Frame ack_frame(uint64_t ack_seq) {
+    Frame f = bare_frame(FrameType::ACK);
+    f.ack = AckPayload{ack_seq};
+    return f;
+}
+
+Frame nak_frame(uint64_t nak_seq) {
+    Frame f = bare_frame(FrameType::NAK);
+    f.nak = NakPayload{nak_seq};
+    return f;
+}
+
+// Hands @p f to the retry queue the way a transport does after sending it.
+void track(Session& s, const Frame& f) { s.track_sent(f, serialize_frame(f)); }
 
 FeatureSet features_v(uint16_t version) {
     FeatureSet f{};
@@ -268,4 +287,98 @@ TEST_CASE("Loopback sessions ACK every frame, so nothing is left to retry",
     CHECK(delivered_to_a.size() == 3);
     CHECK(lb.sa.due_retries(0ms).empty());
     CHECK(lb.sb.due_retries(0ms).empty());
+}
+
+TEST_CASE("One million unacknowledged sends keep the retry queue bounded",
+          "[transport][session][retry]") {
+    Session s(1, FeatureSet{});
+    MemoryTransport t(s);  // no peer: nothing is ever ACKed
+    constexpr std::size_t kSends = 1'000'000;
+    for (std::size_t i = 0; i < kSends; ++i) {
+        t.send(s.make_data({}, Bytes{0xD0, 0xD1, 0xD2, 0xD3}));
+    }
+    CHECK(s.pending_retries() == Session::kMaxPendingFrames);
+    CHECK(s.pending_retry_bytes() <= Session::kMaxPendingBytes);
+    CHECK(s.dropped_retries() == kSends - Session::kMaxPendingFrames);
+    CHECK(s.due_retries(0ms).size() == Session::kMaxPendingFrames);
+}
+
+TEST_CASE("The retry queue caps the bytes it holds",
+          "[transport][session][retry]") {
+    Session s(1, FeatureSet{});
+    const Bytes quarter(Session::kMaxPendingBytes / 4, 0xC7);
+    std::size_t frame_size = 0;
+    for (int i = 0; i < 5; ++i) {
+        const Frame f = s.make_data({}, quarter);
+        const Bytes wire = serialize_frame(f);
+        frame_size = wire.size();
+        s.track_sent(f, wire);
+    }
+    // A quarter of the budget plus the frame header: three fit, not four.
+    CHECK(s.pending_retries() == 3);
+    CHECK(s.pending_retry_bytes() == 3 * frame_size);
+    CHECK(s.dropped_retries() == 2);
+
+    // A frame larger than the whole budget is sent but never kept.
+    Session big(2, FeatureSet{});
+    track(big, big.make_data({}, Bytes(Session::kMaxPendingBytes, 0x11)));
+    CHECK(big.pending_retries() == 0);
+    CHECK(big.pending_retry_bytes() == 0);
+    CHECK(big.dropped_retries() == 1);
+}
+
+TEST_CASE("A DATA frame goes out at most kMaxAttempts times, then leaves the queue",
+          "[transport][session][retry]") {
+    Session s(1, FeatureSet{});
+    const Frame f = s.make_data({}, Bytes{0xD1});
+    const Bytes wire = serialize_frame(f);
+    s.track_sent(f, wire);  // the first send
+    std::size_t sends = 1;
+    // Bounded loop: before the fix the frame was resent forever.
+    for (int round = 0; round < 100 && s.pending_retries() > 0; ++round) {
+        for (const Bytes& again : s.due_retries(0ms)) {
+            CHECK(again == wire);
+            ++sends;
+        }
+    }
+    CHECK(sends == Session::kMaxAttempts);
+    CHECK(s.pending_retries() == 0);
+    CHECK(s.pending_retry_bytes() == 0);
+    CHECK(s.dropped_retries() == 1);
+    CHECK(s.due_retries(0ms).empty());
+}
+
+TEST_CASE("NAKs cannot make a DATA frame go out more than kMaxAttempts times",
+          "[transport][session][retry]") {
+    Session s(1, FeatureSet{});
+    const Frame f = s.make_data({}, Bytes{0xD1});
+    track(s, f);  // the first send
+    std::size_t sends = 1;
+    for (int i = 0; i < 20; ++i) {
+        s.handle_feedback(nak_frame(f.header.seq));
+        sends += s.due_retries(5s).size();  // due only because of the NAK
+    }
+    CHECK(sends == Session::kMaxAttempts);
+    CHECK(s.pending_retries() == 0);
+    CHECK(s.dropped_retries() == 1);
+}
+
+TEST_CASE("An ACK clears the retry queue up to the acknowledged frame",
+          "[transport][session][retry]") {
+    Session s(1, FeatureSet{});
+    const Frame f1 = s.make_data({}, Bytes{0x01});
+    const Frame f2 = s.make_data({}, Bytes{0x02, 0x02});
+    const Frame f3 = s.make_data({}, Bytes{0x03, 0x03, 0x03});
+    for (const Frame* f : {&f1, &f2, &f3}) track(s, *f);
+
+    s.handle_feedback(ack_frame(f2.header.seq));
+    CHECK(s.pending_retries() == 1);
+    CHECK(s.pending_retry_bytes() == serialize_frame(f3).size());
+    CHECK(s.dropped_retries() == 0);  // acknowledged, not dropped
+
+    // ACK and NAK frames without their payload change nothing.
+    s.handle_feedback(bare_frame(FrameType::ACK));
+    s.handle_feedback(bare_frame(FrameType::NAK));
+    CHECK(s.pending_retries() == 1);
+    CHECK(s.due_retries(5s).empty());  // the bare NAK did not make f3 due
 }

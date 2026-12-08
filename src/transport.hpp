@@ -168,10 +168,26 @@ struct ReceiveResult {
 
 class Session {
 public:
+    /// Sends of one DATA frame, the first one included, before the retry
+    /// queue gives up on it.
+    static constexpr uint32_t kMaxAttempts = 5;
+    /// The retry queue holds at most this many unacknowledged DATA frames,
+    static constexpr std::size_t kMaxPendingFrames = 256;
+    /// and at most this many bytes of them. A frame that does not fit is
+    /// still sent, but never retried.
+    static constexpr std::size_t kMaxPendingBytes = std::size_t{32} * 1024 * 1024;
+
     explicit Session(uint32_t id, FeatureSet local): id_(id), local_(local) {}
 
     uint32_t id() const { return id_; }
     FeatureSet negotiated() const { return negotiated_.value_or(local_); }
+
+    /// DATA frames waiting for an ACK, and the bytes they hold.
+    [[nodiscard]] std::size_t pending_retries() const noexcept { return retries_.size(); }
+    [[nodiscard]] std::size_t pending_retry_bytes() const noexcept { return retry_bytes_; }
+    /// DATA frames the retry queue let go of without an ACK: refused
+    /// because it was full, or dropped after kMaxAttempts sends.
+    [[nodiscard]] uint64_t dropped_retries() const noexcept { return dropped_retries_; }
 
     // Build frames
     Frame make_negotiate() { Frame f{}; f.header={ (uint8_t)FrameType::NEGOTIATE, 0, id_, next_seq_++}; f.negotiate = NegotiatePayload{local_}; return f; }
@@ -209,35 +225,59 @@ public:
         }
     }
 
-    // Reliability: track sent frames for retry. @p raw is a sink: callers
-    // that no longer need the bytes should std::move them in.
+    // Reliability: track a sent DATA frame for retry. @p raw is a sink:
+    // callers that no longer need the bytes should std::move them in. A
+    // frame that does not fit in the queue is not kept; dropped_retries()
+    // counts it.
     void track_sent(const Frame& f, Bytes raw) {
-        if ((FrameType)f.header.type == FrameType::DATA) {
-            retries_.push_back(RetryEntry{f.header.seq, std::move(raw), std::chrono::steady_clock::now(), 1});
+        if ((FrameType)f.header.type != FrameType::DATA) return;
+        // retry_bytes_ never exceeds kMaxPendingBytes, so this cannot wrap.
+        if (retries_.size() >= kMaxPendingFrames || raw.size() > kMaxPendingBytes - retry_bytes_) {
+            ++dropped_retries_;
+            return;
         }
+        const std::size_t n = raw.size();
+        retries_.push_back(RetryEntry{f.header.seq, std::move(raw), std::chrono::steady_clock::now(), 1});
+        retry_bytes_ += n;
     }
 
     // On ACK/NAK
     void handle_feedback(const Frame& f) {
-        if ((FrameType)f.header.type == FrameType::ACK) {
-            auto ack = f.ack->ack_seq;
-            // drop all <= ack
+        if ((FrameType)f.header.type == FrameType::ACK && f.ack) {
+            const auto ack = f.ack->ack_seq;
+            // ACKs are cumulative: drop every frame up to ack.
+            for (const auto& e : retries_) if (e.seq <= ack) retry_bytes_ -= e.frame.size();
             retries_.erase(std::remove_if(retries_.begin(), retries_.end(), [&](const RetryEntry& e){ return e.seq <= ack; }), retries_.end());
-        } else if ((FrameType)f.header.type == FrameType::NAK) {
-            auto want = f.nak->nak_seq;
-            for (auto& e : retries_) if (e.seq == want) { e.last_send = std::chrono::steady_clock::now() - std::chrono::seconds(10); e.attempts++; }
+        } else if ((FrameType)f.header.type == FrameType::NAK && f.nak) {
+            const auto want = f.nak->nak_seq;
+            // Due at the next due_retries(), where the resend counts as an
+            // attempt like any other.
+            for (auto& e : retries_) if (e.seq == want) e.last_send = std::chrono::steady_clock::now() - std::chrono::seconds(10);
         }
     }
 
-    // Collect frames to retry (caller will resend)
+    // Collect frames to retry (caller will resend). A frame goes out at most
+    // kMaxAttempts times in all: its last resend hands the bytes over and
+    // drops it from the queue, and dropped_retries() counts it.
     std::vector<Bytes> due_retries(std::chrono::milliseconds interval = std::chrono::milliseconds(500)) {
         std::vector<Bytes> out;
-        auto now = std::chrono::steady_clock::now();
+        const auto now = std::chrono::steady_clock::now();
         for (auto& e : retries_) {
-            if (now - e.last_send >= interval && e.attempts < 5) {
-                e.last_send = now; out.push_back(e.frame);
+            if (e.attempts >= kMaxAttempts || now - e.last_send < interval) continue;
+            // The entry changes only once push_back has succeeded, so a
+            // bad_alloc leaves the counters consistent.
+            if (e.attempts + 1 < kMaxAttempts) {
+                out.push_back(e.frame);  // the queue keeps its copy for the next retry
+            } else {
+                const std::size_t n = e.frame.size();
+                out.push_back(std::move(e.frame));  // last send: no copy, the entry goes below
+                retry_bytes_ -= n;
+                ++dropped_retries_;
             }
+            e.last_send = now;
+            ++e.attempts;
         }
+        retries_.erase(std::remove_if(retries_.begin(), retries_.end(), [](const RetryEntry& e){ return e.attempts >= kMaxAttempts; }), retries_.end());
         return out;
     }
 
@@ -248,6 +288,8 @@ private:
     uint64_t next_seq_{1};
     uint64_t remote_seq_{0};
     std::vector<RetryEntry> retries_{};
+    std::size_t retry_bytes_{0};      // sum of retries_[i].frame.size()
+    uint64_t dropped_retries_{0};
 };
 
 // Memory transport adapter (loopback or test)
