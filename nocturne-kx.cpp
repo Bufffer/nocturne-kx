@@ -950,9 +950,20 @@ int main(int argc, char** argv) {
                     for (; frames < kFrameBudget; ++frames) {
                         auto fr = t.receive_blocking();
                         if (!fr) break; // peer closed
-                        if (auto fb = sess.on_receive(*fr)) t.send(*fb);
+                        const auto r = sess.on_receive(*fr);
+                        if (r.reply) t.send(*r.reply);
+                        // Only the next frame in sequence counts: a duplicate
+                        // or a frame that skipped ahead is never delivered.
+                        if (!r.accepted()) continue;
                         if (static_cast<FrameType>(fr->header.type) == FrameType::DATA) {
-                            received = std::move(fr->data->ciphertext);  // fr is not used again
+                            // The first packet is the one written; a later
+                            // one does not replace it.
+                            if (!received) {
+                                received = std::move(fr->data->ciphertext);  // fr is not used again
+                            } else {
+                                std::cerr << "WARN: ignored a further DATA frame; "
+                                             "tls-recv keeps the first packet\n";
+                            }
                         } else if (static_cast<FrameType>(fr->header.type) == FrameType::CLOSE) {
                             break;
                         }
@@ -1120,9 +1131,8 @@ int main(int argc, char** argv) {
                 return m;
             };
 
-            // MemoryTransport delivers DATA synchronously inside send(). Retries are
-            // deliberately not pumped: the loopback transport re-delivers frames
-            // to on_data, and the ratchet (correctly) rejects duplicates.
+            // MemoryTransport delivers each DATA frame, and its ACK, synchronously
+            // inside send(), so no retry ever falls due and none is pumped.
             Session sa(1, FeatureSet{}), sb(2, FeatureSet{});
             MemoryTransport ta(sa), tb(sb); ta.set_peer(&tb); tb.set_peer(&ta);
             ta.send(sa.make_negotiate());

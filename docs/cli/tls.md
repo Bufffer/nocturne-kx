@@ -92,6 +92,11 @@ behind one such client still gets through. A client that keeps opening
 new connections can still keep senders waiting, since connections are
 not served in parallel.
 
+Frames count only in sequence: a duplicate or a frame that skips ahead
+is never written. The first packet a client delivers is the one
+written; a later DATA frame does not replace it
+(`WARN: ignored a further DATA frame ...`).
+
 ## Examples
 
 ### Plain TLS 1.3 (server auth only)

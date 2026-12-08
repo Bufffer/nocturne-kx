@@ -150,6 +150,22 @@ inline void write_u64(Bytes& out, uint64_t v){ for(int i=0;i<8;i++) out.push_bac
 // Session state and reliability
 struct RetryEntry { uint64_t seq; Bytes frame; std::chrono::steady_clock::time_point last_send; uint32_t attempts{0}; };
 
+/// What Session::on_receive decided about an incoming frame.
+enum class Verdict : uint8_t {
+    Accept,      ///< The next frame in sequence: act on it (deliver DATA, apply ACK/NAK, ...).
+    Duplicate,   ///< Its sequence number was accepted before: drop it.
+    OutOfOrder,  ///< Frames before it are missing: drop it; the reply NAKs the first gap.
+};
+
+struct ReceiveResult {
+    Verdict verdict;
+    std::optional<Frame> reply;  ///< ACK/NAK for the caller to send to the peer, if any.
+
+    /// True only for the next frame in sequence. Any other frame must be
+    /// neither delivered nor acted on.
+    [[nodiscard]] bool accepted() const noexcept { return verdict == Verdict::Accept; }
+};
+
 class Session {
 public:
     explicit Session(uint32_t id, FeatureSet local): id_(id), local_(local) {}
@@ -166,29 +182,31 @@ public:
     Frame make_nak(uint64_t nak_seq) { Frame f{}; f.header={ (uint8_t)FrameType::NAK, 0, id_, next_seq_++}; f.nak = NakPayload{nak_seq}; return f; }
     Frame make_close() { Frame f{}; f.header={ (uint8_t)FrameType::CLOSE, 0, id_, next_seq_++}; return f; }
 
-    // Process incoming frame
-    std::optional<Frame> on_receive(const Frame& f) {
-        // Negotiation
-        if ((FrameType)f.header.type == FrameType::NEGOTIATE) {
-            negotiated_ = f.negotiate->features; remote_seq_ = 0; return std::nullopt;
-        }
-        // Sequence checks
+    // Sequence check for an incoming frame of any type. Only the next frame
+    // in sequence is accepted: the caller delivers DATA, or acts on any
+    // other frame, only when the result is accepted(), and sends the reply,
+    // if there is one, to the peer.
+    [[nodiscard]] ReceiveResult on_receive(const Frame& f) {
         if (f.header.seq <= remote_seq_) {
-            // duplicate or reordering: ack last seen
-            return make_ack(remote_seq_);
+            // A duplicate (a resend or a replay): ACK the last frame accepted.
+            return {Verdict::Duplicate, make_ack(remote_seq_)};
         }
-        // Fill gaps: we can NAK the expected seq
         if (f.header.seq != remote_seq_ + 1) {
-            auto nak = make_nak(remote_seq_ + 1);
-            // Do not advance remote_seq_ yet
-            return nak;
+            // A gap: NAK the first missing frame; this one waits for a resend.
+            return {Verdict::OutOfOrder, make_nak(remote_seq_ + 1)};
         }
         remote_seq_ = f.header.seq;
-        // ACK data/close
-        if ((FrameType)f.header.type == FrameType::DATA) {
-            return make_ack(f.header.seq);
+        switch ((FrameType)f.header.type) {
+            case FrameType::NEGOTIATE:
+                // Sequenced like any other frame: a NEGOTIATE never rewinds
+                // the peer's sequence, so it cannot reopen old numbers.
+                if (f.negotiate) negotiated_ = f.negotiate->features;
+                return {Verdict::Accept, std::nullopt};
+            case FrameType::DATA:
+                return {Verdict::Accept, make_ack(f.header.seq)};
+            default:
+                return {Verdict::Accept, std::nullopt};
         }
-        return std::nullopt;
     }
 
     // Reliability: track sent frames for retry. @p raw is a sink: callers
@@ -255,16 +273,18 @@ public:
 
     void receive(const Bytes& raw){
         auto f = parse_frame(raw);
-        if (auto fb = sess_.on_receive(f)) {
-            // feedback frame returned
-            auto r = serialize_frame(*fb);
-            if (peer_) peer_->receive(r);
-            sess_.handle_feedback(*fb);
-        }
-        if ((FrameType)f.header.type == FrameType::DATA && on_data_) {
-            on_data_(*f.data);
-        } else if ((FrameType)f.header.type == FrameType::ACK || (FrameType)f.header.type == FrameType::NAK) {
-            sess_.handle_feedback(f);
+        const auto r = sess_.on_receive(f);
+        // The reply is our ACK/NAK of the peer's sequence numbers: it goes
+        // to the peer only. Our own retry queue holds our sequence numbers.
+        if (r.reply && peer_) peer_->receive(serialize_frame(*r.reply));
+        // A duplicate, or a frame that skipped ahead, is never delivered or
+        // acted on.
+        if (!r.accepted()) return;
+        switch ((FrameType)f.header.type) {
+            case FrameType::DATA: if (on_data_) on_data_(*f.data); break;
+            case FrameType::ACK:
+            case FrameType::NAK: sess_.handle_feedback(f); break;
+            default: break;
         }
     }
 

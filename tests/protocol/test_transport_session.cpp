@@ -5,22 +5,35 @@
 //   1. parse_frame rejects every length that runs past the frame, with
 //      checks that cannot wrap a 32-bit size_t; serialize_frame refuses a
 //      frame without the payload its type requires.
+//   2. Delivery follows the sequence check: a duplicate or a frame that
+//      skips ahead is never delivered, and a NEGOTIATE does not rewind the
+//      peer's sequence.
 
 #include <catch2/catch_test_macros.hpp>
 
 #include "transport.hpp"
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
+#include <utility>
+#include <vector>
 
 using nocturne::transport::Bytes;
+using nocturne::transport::DataPayload;
+using nocturne::transport::FeatureSet;
 using nocturne::transport::Frame;
 using nocturne::transport::FrameType;
+using nocturne::transport::MemoryTransport;
+using nocturne::transport::NegotiatePayload;
+using nocturne::transport::Session;
+using nocturne::transport::Verdict;
 using nocturne::transport::parse_frame;
 using nocturne::transport::serialize_frame;
 using nocturne::transport::write_u32;
 using nocturne::transport::write_u64;
+using namespace std::chrono_literals;
 
 namespace {
 
@@ -43,11 +56,47 @@ Bytes data_frame_claiming(uint32_t aad_n, uint32_t ct_n, std::size_t body_size) 
 }
 
 // A frame of @p type with no payload set.
-Frame bare_frame(FrameType type) {
+Frame bare_frame(FrameType type, uint64_t seq = 1) {
     Frame f{};
-    f.header = {static_cast<uint8_t>(type), 0, /*session_id=*/7, /*seq=*/1};
+    f.header = {static_cast<uint8_t>(type), 0, /*session_id=*/7, seq};
     return f;
 }
+
+// Frames built by hand, so a test can replay or reorder sequence numbers.
+Frame data_frame(uint64_t seq, Bytes ct) {
+    Frame f = bare_frame(FrameType::DATA, seq);
+    f.data = DataPayload{std::move(ct), {}};
+    return f;
+}
+
+Frame negotiate_frame(uint64_t seq, FeatureSet features) {
+    Frame f = bare_frame(FrameType::NEGOTIATE, seq);
+    f.negotiate = NegotiatePayload{features};
+    return f;
+}
+
+FeatureSet features_v(uint16_t version) {
+    FeatureSet f{};
+    f.version = version;
+    return f;
+}
+
+// Two sessions joined by MemoryTransport. What b delivers is recorded.
+struct Loopback {
+    Session sa{1, FeatureSet{}};
+    Session sb{2, FeatureSet{}};
+    MemoryTransport ta{sa};
+    MemoryTransport tb{sb};
+    std::vector<Bytes> delivered_to_b;
+
+    Loopback() {
+        ta.set_peer(&tb);
+        tb.set_peer(&ta);
+        tb.set_on_data([this](const DataPayload& d) { delivered_to_b.push_back(d.ciphertext); });
+    }
+    Loopback(const Loopback&) = delete;  // the transports point at each other
+    Loopback& operator=(const Loopback&) = delete;
+};
 
 } // namespace
 
@@ -108,4 +157,115 @@ TEST_CASE("serialize_frame refuses DATA, ACK and NAK frames without their payloa
     CHECK_THROWS_AS(serialize_frame(bare_frame(FrameType::NAK)), std::invalid_argument);
     // CLOSE has no payload: the header alone is the whole frame.
     CHECK(serialize_frame(bare_frame(FrameType::CLOSE)).size() == 14);
+}
+
+TEST_CASE("Session accepts only the next frame in sequence",
+          "[transport][session]") {
+    Session rx(2, FeatureSet{});
+
+    const auto first = rx.on_receive(data_frame(1, Bytes{0xD1}));
+    CHECK(first.accepted());
+    REQUIRE(first.reply.has_value());
+    CHECK(static_cast<FrameType>(first.reply->header.type) == FrameType::ACK);
+    CHECK(first.reply->ack->ack_seq == 1);
+
+    // A duplicate is re-ACKed, so the sender stops resending it, but it is
+    // not accepted a second time.
+    const auto dup = rx.on_receive(data_frame(1, Bytes{0xD1}));
+    CHECK(dup.verdict == Verdict::Duplicate);
+    CHECK_FALSE(dup.accepted());
+    REQUIRE(dup.reply.has_value());
+    CHECK(static_cast<FrameType>(dup.reply->header.type) == FrameType::ACK);
+    CHECK(dup.reply->ack->ack_seq == 1);
+
+    // A frame that skips ahead is not accepted; the reply NAKs the gap.
+    const auto gap = rx.on_receive(data_frame(3, Bytes{0xD3}));
+    CHECK(gap.verdict == Verdict::OutOfOrder);
+    CHECK_FALSE(gap.accepted());
+    REQUIRE(gap.reply.has_value());
+    CHECK(static_cast<FrameType>(gap.reply->header.type) == FrameType::NAK);
+    CHECK(gap.reply->nak->nak_seq == 2);
+
+    CHECK(rx.on_receive(data_frame(2, Bytes{0xD2})).accepted());
+    CHECK(rx.on_receive(data_frame(3, Bytes{0xD3})).accepted());  // resent, now in sequence
+
+    // Control frames are sequenced too: a replayed CLOSE is a duplicate.
+    CHECK(rx.on_receive(bare_frame(FrameType::CLOSE, 4)).accepted());
+    CHECK(rx.on_receive(bare_frame(FrameType::CLOSE, 4)).verdict == Verdict::Duplicate);
+}
+
+TEST_CASE("A NEGOTIATE mid-session does not reset the peer sequence",
+          "[transport][session]") {
+    Session rx(2, FeatureSet{});
+    REQUIRE(rx.on_receive(negotiate_frame(1, features_v(3))).accepted());
+    CHECK(rx.negotiated().version == 3);
+    REQUIRE(rx.on_receive(data_frame(2, Bytes{0xD1})).accepted());
+    REQUIRE(rx.on_receive(data_frame(3, Bytes{0xD2})).accepted());
+    REQUIRE(rx.on_receive(negotiate_frame(4, features_v(3))).accepted());
+
+    // Any NEGOTIATE used to set the peer sequence back to 0, which made old
+    // numbers new again: a replayed frame was taken as the next one.
+    CHECK(rx.on_receive(data_frame(1, Bytes{0xD1})).verdict == Verdict::Duplicate);
+    CHECK(rx.on_receive(data_frame(2, Bytes{0xD1})).verdict == Verdict::Duplicate);
+    CHECK(rx.on_receive(data_frame(5, Bytes{0xD3})).accepted());
+
+    // A replayed NEGOTIATE is a duplicate like any frame and changes nothing.
+    CHECK(rx.on_receive(negotiate_frame(1, features_v(9))).verdict == Verdict::Duplicate);
+    CHECK(rx.negotiated().version == 3);
+}
+
+TEST_CASE("MemoryTransport does not deliver a duplicated DATA frame twice",
+          "[transport][session]") {
+    Loopback lb;
+    const Frame f = lb.sa.make_data({}, Bytes{0xD1});
+    const Bytes wire = serialize_frame(f);
+    lb.ta.send(f);
+    lb.tb.receive(wire);  // the same frame again: a resend or a replay
+    lb.tb.receive(wire);
+    CHECK(lb.delivered_to_b == std::vector<Bytes>{Bytes{0xD1}});
+}
+
+TEST_CASE("MemoryTransport does not deliver a DATA frame that skips ahead",
+          "[transport][session]") {
+    Loopback lb;
+    const Bytes early = serialize_frame(data_frame(2, Bytes{0xD2}));
+    lb.tb.receive(early);  // seq 1 has not arrived yet
+    CHECK(lb.delivered_to_b.empty());
+
+    lb.ta.send(lb.sa.make_data({}, Bytes{0xD1}));  // seq 1
+    lb.tb.receive(early);                          // resent, now in sequence
+    CHECK(lb.delivered_to_b == std::vector<Bytes>{Bytes{0xD1}, Bytes{0xD2}});
+}
+
+TEST_CASE("MemoryTransport: a NEGOTIATE mid-session does not reopen old sequence numbers",
+          "[transport][session]") {
+    Loopback lb;
+    lb.ta.send(lb.sa.make_negotiate());                    // seq 1
+    const Frame first = lb.sa.make_data({}, Bytes{0xD1});  // seq 2
+    const Bytes first_wire = serialize_frame(first);
+    lb.ta.send(first);
+    lb.ta.send(lb.sa.make_data({}, Bytes{0xD2}));          // seq 3
+    lb.ta.send(lb.sa.make_negotiate());                    // seq 4, mid-session
+    lb.tb.receive(first_wire);                             // replay of seq 2
+    lb.ta.send(lb.sa.make_data({}, Bytes{0xD3}));          // seq 5
+    CHECK(lb.delivered_to_b == std::vector<Bytes>{Bytes{0xD1}, Bytes{0xD2}, Bytes{0xD3}});
+}
+
+TEST_CASE("Loopback sessions ACK every frame, so nothing is left to retry",
+          "[transport][session]") {
+    // The dr-demo pattern: NEGOTIATE, then DATA in both directions.
+    Loopback lb;
+    std::vector<Bytes> delivered_to_a;
+    lb.ta.set_on_data([&](const DataPayload& d) { delivered_to_a.push_back(d.ciphertext); });
+
+    lb.ta.send(lb.sa.make_negotiate());
+    for (uint8_t round = 0; round < 3; ++round) {
+        lb.ta.send(lb.sa.make_data({}, Bytes{0xA0, round}));
+        lb.ta.send(lb.sa.make_data({}, Bytes{0xA1, round}));
+        lb.tb.send(lb.sb.make_data({}, Bytes{0xB0, round}));
+    }
+    CHECK(lb.delivered_to_b.size() == 6);
+    CHECK(delivered_to_a.size() == 3);
+    CHECK(lb.sa.due_retries(0ms).empty());
+    CHECK(lb.sb.due_retries(0ms).empty());
 }
