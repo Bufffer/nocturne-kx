@@ -356,12 +356,14 @@ jobs:
         # Check for known vulnerabilities (manual for now)
         echo "Current libsodium from Ubuntu repos should be patched"
 
-    # The FetchContent fallback is pinned by URL + SHA-256 (NKX-AUD-028);
-    # grep fails the step if that pin disappears from CMakeLists.txt.
+    # The FetchContent fallback is pinned by URL + SHA-256 (NKX-AUD-028).
+    # Each grep must match, so the step fails if the release URL or its
+    # 64-hex-digit hash disappears from CMakeLists.txt.
     - name: Check liboqs version
       run: |
         echo "=== LIBOQS VERSION CHECK ==="
-        grep -nE 'liboqs/archive/refs/tags/|URL_HASH SHA256=' CMakeLists.txt
+        grep -nE 'URL +https://github\.com/open-quantum-safe/liboqs/archive/refs/tags/[0-9.]+\.tar\.gz' CMakeLists.txt
+        grep -nE 'URL_HASH +SHA256=[0-9a-f]{64}' CMakeLists.txt
 
     - name: Scan for vulnerable patterns
       run: |
