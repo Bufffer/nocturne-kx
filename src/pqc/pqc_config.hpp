@@ -1,13 +1,17 @@
 /**
  * @file pqc_config.hpp
- * @brief Post-Quantum Cryptography configuration and feature flags
+ * @brief Post-quantum build switches and constants
  *
- * This file defines compile-time configuration for PQC features in Nocturne-KX.
+ * Post-quantum algorithms in use, all through liboqs; no implementation
+ * here is CAVP- or CMVP-validated:
+ * - ML-KEM-1024 (the FIPS 203 algorithm), alone or in the X25519 hybrid KEM
+ * - ML-DSA-87 (the FIPS 204 algorithm), alone or in the Ed25519 hybrid
+ *   signature
  *
- * NIST Standards Implemented:
- * - FIPS 203 (ML-KEM): Module-Lattice-Based Key-Encapsulation Mechanism
- * - FIPS 204 (ML-DSA): Module-Lattice-Based Digital Signature Algorithm
- * - FIPS 205 (SLH-DSA): Stateless Hash-Based Digital Signature Algorithm
+ * Of the macros below, only NOCTURNE_ENABLE_PQC and
+ * NOCTURNE_PQC_VERBOSE_LOGGING are read by any code. The others, and the
+ * pqc::Config fields copied from them, are read nowhere: setting them
+ * changes nothing.
  *
  * @version 4.0.0
  * @date 2025-11-27
@@ -34,44 +38,41 @@
 #endif
 
 /**
- * @brief Default KEM algorithm type
+ * @brief Not read by any code
  *
- * Options:
- * - 0: CLASSIC_X25519 (no PQC, fallback mode)
- * - 1: HYBRID_X25519_MLKEM1024 (recommended, defense-in-depth)
- * - 2: PURE_MLKEM1024 (future mode, when PQC is fully proven)
+ * Callers choose the KEM per call, and the CLI's default is classical
+ * X25519 (--kem). Values: 0 CLASSIC_X25519, 1 HYBRID_X25519_MLKEM1024,
+ * 2 PURE_MLKEM1024.
  */
 #ifndef NOCTURNE_DEFAULT_KEM_TYPE
-#define NOCTURNE_DEFAULT_KEM_TYPE 1  // Hybrid by default
+#define NOCTURNE_DEFAULT_KEM_TYPE 1
 #endif
 
 /**
- * @brief Default signature algorithm type
+ * @brief Not read by any code
  *
- * Options:
- * - 0: CLASSIC_ED25519 (no PQC, fallback mode)
- * - 1: HYBRID_ED25519_MLDSA87 (recommended)
- * - 2: CONSERVATIVE_SLHDSA (hash-based, slowest but most conservative)
+ * Callers choose the signature scheme per call. Values: 0
+ * CLASSIC_ED25519, 1 HYBRID_ED25519_MLDSA87.
  */
 #ifndef NOCTURNE_DEFAULT_SIG_TYPE
-#define NOCTURNE_DEFAULT_SIG_TYPE 1  // Hybrid by default
+#define NOCTURNE_DEFAULT_SIG_TYPE 1
 #endif
 
 /**
- * @brief Enable algorithm agility (runtime switching)
+ * @brief Not read by any code
  *
- * When enabled, allows negotiating different PQC algorithms at runtime.
- * Increases binary size but provides maximum flexibility.
+ * Nothing negotiates algorithms at run time: decrypt takes the KEM type
+ * from the packet header and rejects types it does not know.
  */
 #ifndef NOCTURNE_ENABLE_ALGORITHM_AGILITY
 #define NOCTURNE_ENABLE_ALGORITHM_AGILITY 1
 #endif
 
 /**
- * @brief Enable backward compatibility with v3.x (non-PQC)
+ * @brief Not read by any code
  *
- * When enabled, Nocturne-KX v4.0 can still communicate with v3.x peers
- * that don't support PQC. New sessions will use PQC if both sides support it.
+ * There is no compatibility mode: packet version 3, the format of
+ * v1.0.0-alpha, is rejected.
  */
 #ifndef NOCTURNE_ENABLE_BACKWARD_COMPAT
 #define NOCTURNE_ENABLE_BACKWARD_COMPAT 1
@@ -82,10 +83,9 @@
 // ============================================================================
 
 /**
- * @brief Use AVX2-optimized implementations when available
+ * @brief Not read by any code
  *
- * liboqs provides AVX2-optimized versions of PQC algorithms.
- * Significantly faster on x86-64 CPUs with AVX2 support.
+ * Whether liboqs uses AVX2 code depends on how liboqs itself was built.
  */
 #ifndef NOCTURNE_USE_AVX2
 #if defined(__AVX2__) || defined(_M_X64)
@@ -100,10 +100,10 @@
 // ============================================================================
 
 /**
- * @brief Enable PQC algorithm test vectors
+ * @brief Not read by any code
  *
- * When enabled, compile NIST Known Answer Tests (KAT) for validation.
- * Disable in production to reduce binary size.
+ * No NIST Known Answer Test is compiled or run by this project (see
+ * tests/pqc/test_pqc_vectors.cpp for what is tested).
  */
 #ifndef NOCTURNE_ENABLE_PQC_KAT
 #ifdef NDEBUG
@@ -114,10 +114,12 @@
 #endif
 
 /**
- * @brief Enable detailed PQC logging
+ * @brief Debug output from the ML-KEM and hybrid KEM code
  *
- * Logs all PQC operations (keygen, encaps, decaps, sign, verify)
- * to audit trail. Useful for debugging but verbose.
+ * When 1, key generation, encapsulation and decapsulation each write one
+ * line with sizes (never key material) to stderr, through
+ * pqc::Config::verbose_logging. Signatures are not logged, and nothing
+ * goes to an audit log.
  */
 #ifndef NOCTURNE_PQC_VERBOSE_LOGGING
 #define NOCTURNE_PQC_VERBOSE_LOGGING 0
@@ -128,26 +130,20 @@
 // ============================================================================
 
 /**
- * @brief Gradual PQC rollout percentage
+ * @brief Not read by any code
  *
- * Controls what percentage of new sessions use PQC.
- * - 0: Disabled (classic crypto only)
- * - 50: 50% of sessions use PQC (A/B testing)
- * - 100: All sessions use PQC (full deployment)
- *
- * Useful for gradual rollout to production.
+ * Nothing chooses post-quantum algorithms per session.
  */
 #ifndef NOCTURNE_PQC_ROLLOUT_PERCENTAGE
-#define NOCTURNE_PQC_ROLLOUT_PERCENTAGE 100  // Full deployment by default
+#define NOCTURNE_PQC_ROLLOUT_PERCENTAGE 100
 #endif
 
 /**
- * @brief Allow fallback to classic crypto if PQC fails
+ * @brief Not read by any code
  *
- * If PQC operation fails (e.g., memory allocation, corrupted key),
- * attempt to fall back to classic X25519/Ed25519.
- *
- * WARNING: Disabling this improves security but may cause compatibility issues.
+ * Nothing falls back to classical cryptography when a post-quantum
+ * operation fails, and nothing should: a silent fallback would be a
+ * downgrade. A failed post-quantum operation is an error.
  */
 #ifndef NOCTURNE_ALLOW_PQC_FALLBACK
 #define NOCTURNE_ALLOW_PQC_FALLBACK 1
@@ -198,9 +194,10 @@ inline constexpr std::size_t HYBRID_KEM_OVERHEAD = 1600;
 inline constexpr std::size_t HYBRID_SIG_OVERHEAD = 4700;
 
 /**
- * @brief PQC configuration structure (runtime)
+ * @brief Run-time copy of the macros above
  *
- * Allows runtime configuration of PQC features without recompilation.
+ * Only verbose_logging is read (by the ML-KEM and hybrid KEM code); the
+ * other fields change nothing.
  */
 struct Config {
     bool pqc_enabled = NOCTURNE_ENABLE_PQC;

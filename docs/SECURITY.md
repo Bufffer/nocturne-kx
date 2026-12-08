@@ -27,15 +27,15 @@ Every primitive is a libsodium or liboqs call. The constructions built from them
 ## Hardening checklist
 
 **Key material**
-- [ ] Secret keys stored at mode 0600, owned by the nocturne service account. `gen-receiver` and `gen-signer` write them with your default permissions, so set this yourself.
+- [ ] Secret keys stored at mode 0600, owned by the nocturne service account. `gen-receiver` and `gen-signer` create them owner-only (mode 0600, or an owner-only ACL on Windows); set the same on keys you copy in, and check the owner.
 - [ ] The Ed25519 signing key kept on a PKCS#11 token (`hsm://`). It is the only key an HSM can hold: the KEM, PQC, replay MAC and audit keys are files, so protect those files. See [HSM guide](./guide/hsm).
 - [ ] FileHSM passphrase given with `--hsm-pass-file` or `NOCTURNE_HSM_PASSPHRASE` (set via `EnvironmentFile`), never with `--hsm-pass` on the command line (it would appear in `ps` output).
 - [ ] Audit signing key (`--audit-sign-key`) readable only by the service account. The CLI reads it as a raw file on every run, so it cannot stay offline or in an HSM, and a compromised server exposes it.
 
 **Replay database**
-- [ ] The replay MAC key file (`--mac-key`) at mode 0600, in a different directory from the DB file.
+- [ ] Each replay DB has its own MAC key file (`--mac-key`), at mode 0600, in a different directory from the DB file. A DB is bound only to its key: any DB sealed under the same key can replace it.
 - [ ] A recovery plan that accounts for rollback: restoring an older DB re-opens the replay window (detected only with `--tpm-counter`), so rotate keys after a restore. See the [operations guide](./OPERATIONS#replay-database).
-- [ ] Single-writer enforced (for example with `flock`): nothing in nocturne-kx stops two processes from sharing the same DB path.
+- [ ] One process at a time per DB. nocturne-kx holds `<db>.lock` while it uses the DB (a second process waits up to 5 seconds, then fails); keep the directory private, since anyone who can open the lock file can stall the DB.
 
 **Audit log**
 - [ ] Log copied off the host to append-only or object-locked storage (for example S3 Object Lock). Do not make `<log>.chain` append-only: the CLI rewrites it after every record.

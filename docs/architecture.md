@@ -28,7 +28,7 @@ after the packet authenticates. It writes no audit-log entry.
 |--------------------------------------|-----------------------------------------------------------------------------------|
 | `nocturne-kx.cpp`                    | CLI dispatch: argument parsing, `usage()`, one handler per subcommand.             |
 | `src/hsm/inline/`                    | The CLI's `HSMInterface`, `FileHSM` (key file) and `PKCS11HSM` adapter.            |
-| `src/core/result.hpp` · `error.hpp`  | `Result<T>` + typed `ErrorCode`, wire/SIEM contract; numbers are stable.          |
+| `src/core/result.hpp` · `error.hpp`  | `Result<T>` + typed `ErrorCode`; the integer codes are stable for scripts and log consumers. |
 | `src/core/byte_span.hpp`             | `BytesView` / `MutableBytesView` (ptr+size collapsed via P6.3).                   |
 | `src/protocol/packet.{hpp,cpp}`      | v4 wire format. Compile-time sanity checks via `static_assert`.                   |
 | `src/protocol/messaging.{hpp,cpp}`   | `encrypt_packet`, `decrypt_packet`, `*_kem` siblings. Single point of policy.     |
@@ -37,10 +37,10 @@ after the packet authenticates. It writes no audit-log entry.
 | `src/pqc/sig/`                       | `SignatureScheme` + `SignatureFactory` + `HybridSig` + ML-DSA-87 wrapper.          |
 | `src/hsm/hsm_interface.hpp`          | Enterprise `nocturne::hsm::HSMInterface`: rotation, audit, policy.                |
 | `src/hsm/pkcs11_hsm.hpp`             | PKCS#11 v2.40 `CK_FUNCTION_LIST` layout (P7.1); Ed25519 keygen/sign via `CKM_EDDSA`. Tested with SoftHSM2 only. |
-| `src/security/inline/replay_db.hpp`  | Encrypted, MAC-keyed on-disk counter store (temp file + rename, no fsync).        |
-| `src/security/audit_logger.hpp`      | Enterprise audit logger; chain head reproducible via `verify_chain()`.            |
+| `src/security/inline/replay_db.hpp`  | Encrypted, MAC-keyed on-disk counter store (flushed temp file + rename, directory sync on POSIX, inter-process lock). |
+| `src/security/audit_logger.hpp`      | Experimental audit logger, used only by tests. `verify_chain()` checks each signature against the key stored in its own record, so it does not detect a re-signed log. |
 | `src/security/key_rotation.hpp`      | Rotation manager (tests only); its two approvals are unauthenticated names, not dual control (NKX-AUD-022). |
-| `src/security/siem_connector.hpp`    | Syslog/CEF/LEEF formatters + UDP/TCP/TLS sinks.                                   |
+| `src/security/siem_connector.hpp`    | Syslog/CEF/LEEF formatters and syslog senders over UDP/TCP/TLS, used only by tests; the TLS sender verifies the server only with a CA bundle. |
 | `src/transport.hpp`                  | Frame protocol, `NEGOTIATE/DATA/ACK/NAK/CLOSE` + `MemoryTransport`.               |
 | `src/tcp_tls_transport.hpp`          | OpenSSL TLS 1.3 sibling to `MemoryTransport`; optional mTLS.                       |
 | `src/handshake.hpp`                  | Handshake v2 (SIGMA-I style): identities bound into the transcript, MAC key confirmation; `TrustStore`. |
@@ -64,12 +64,16 @@ at the flags byte to pick the KEM mode, then `decapsulate` + `decrypt` +
 ## Replay database
 
 On-disk format: `[8B version|MSB=encryption-flag][24B nonce][4B ct_len][AEAD ct]`,
-with the plaintext version as AAD. Writes go to a `.tmp` file that is
-renamed over the DB. There is no `fsync`, and a failed rename falls back
-to delete-then-rename, so a crash can still lose or roll back the DB
-(NKX-AUD-005). A missing DB is refused; an older copy is caught only
-with the `--tpm-counter` file. Nothing locks the DB between processes.
-See [replay protection](./guide/replay).
+with the plaintext version as AAD. Every write goes to a new temporary
+file (`<db>.tmp-<hex>`) that is flushed to disk and then renamed over
+the DB in one step; on POSIX the directory is synced as well, and there
+is no delete-then-rename fallback. A crash leaves the old DB or the new
+one. A `ReplayDB` object holds `<db>.lock` for as long as it exists;
+another process waits up to 5 seconds and then fails. A missing DB is
+refused; an older copy is caught only with the `--tpm-counter` file.
+The DB is bound only to its MAC key (the encryption key is derived from
+it alone), so a DB sealed under the same key can replace it: use one
+key per DB. See [replay protection](./guide/replay).
 
 ## HSM hierarchy
 
@@ -98,16 +102,19 @@ CI against SoftHSM2, see `.github/workflows/cmake.yml` step
 - `FileHSM` and `PKCS11HSM` both use a `mutable std::mutex` to serialise
   state mutations; concurrent `sign()` is safe.
 - `ReplayDB` takes an internal mutex on every call, so threads of one
-  process can share an instance. Nothing coordinates processes: two
-  processes on one DB file lose each other's updates, so use one process
-  per DB.
+  process can share an instance. Between processes, an instance holds
+  the store's lock file for its whole lifetime: a second process (or a
+  second instance) waits up to 5 seconds and then fails, so run them one
+  after another.
 - `AuditLogger` is single-writer; multi-writer mode is not supported
   (the chain head is global state).
 
 ## libsodium boundary
 
 > Never roll your own primitives. Every cipher, hash, MAC, signature,
-> KEM and RNG call in Nocturne-KX is a libsodium or liboqs call. The
+> KEM and RNG call in Nocturne-KX is a libsodium or liboqs call, except
+> in the TLS layer (the TLS transport and the test-only syslog-over-TLS
+> sender), which uses OpenSSL. The
 > constructions built from them (the X-Wing-style hybrid KEM combiner,
 > the packet key schedule and format, the replay DB store, the
 > handshake) are this project's own and have not had an independent

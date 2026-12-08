@@ -91,13 +91,25 @@ PKCS#11); the KEM and PQC signing keys always stay in files. The
 ## Create the replay databases
 
 Replay protection is opt-in and needs a DB on each side, created once,
-and a 32-byte MAC key:
+each with its own 32-byte MAC key. Create the keys readable only by you
+and keep them outside the DBs' directory:
 
 ```bash
-head -c 32 /dev/urandom > ./keys/replay.macsk
-./build/nocturne-kx replay-db-init --replay-db ./tx.db --mac-key ./keys/replay.macsk
-./build/nocturne-kx replay-db-init --replay-db ./rx.db --mac-key ./keys/replay.macsk
+(umask 077 && head -c 32 /dev/urandom > ./keys/tx.macsk)
+(umask 077 && head -c 32 /dev/urandom > ./keys/rx.macsk)
+./build/nocturne-kx replay-db-init --replay-db ./tx.db --mac-key ./keys/tx.macsk
+./build/nocturne-kx replay-db-init --replay-db ./rx.db --mac-key ./keys/rx.macsk
 ```
+
+::: warning One key per DB; never swap DB files
+Until the DB format binds a store to its identity (planned, P2.2-01), a
+DB is bound only to its MAC key: any DB sealed under the same key opens
+in its place. With one key shared by `tx.db` and `rx.db`,
+`mv tx.db rx.db` would reset the receiver's counters, and every packet
+it had accepted would decrypt again. Never share a MAC key between DBs,
+and never swap or restore DB files. On Windows, restrict the key files
+to your account (for example with `icacls`).
+:::
 
 ## Encrypt
 
@@ -109,7 +121,7 @@ echo "meet at midnight" | ./build/nocturne-kx encrypt \
   --pqc-sign-pk ./keys/sender_hybrid_sig_pk.bin \
   --pqc-sig-type hybrid \
   --aad "session-7f3a" \
-  --replay-db ./tx.db --mac-key ./keys/replay.macsk \
+  --replay-db ./tx.db --mac-key ./keys/tx.macsk \
   --in /dev/stdin --out ./msg.pkt
 # Encrypted (Hybrid X25519+ML-KEM-1024 + Hybrid-Ed25519-ML-DSA-87) -> "./msg.pkt" (6457 bytes)
 
@@ -140,7 +152,10 @@ The packet has no forward secrecy: anyone who later obtains
 ## Decrypt
 
 The receiver auto-detects the KEM mode from the flags byte, no
-`--kem` needed.
+`--kem` needed. Pin the signer: without `--expect-pqc-signer` (or
+`--expect-signer` for an Ed25519 signature), `decrypt` authenticates
+nobody and does not check any signature in the packet, not even an
+invalid one. Requiring a pinned sender by default is planned (P2.1-02).
 
 ```bash
 ./build/nocturne-kx decrypt \
@@ -148,7 +163,7 @@ The receiver auto-detects the KEM mode from the flags byte, no
   --rx-sk ./keys/receiver_hybrid_sk.bin \
   --expect-pqc-signer ./keys/sender_hybrid_sig_pk.bin \
   --pqc-sig-type hybrid \
-  --replay-db ./rx.db --mac-key ./keys/replay.macsk \
+  --replay-db ./rx.db --mac-key ./keys/rx.macsk \
   --in ./msg.pkt --out ./plaintext
 
 cat ./plaintext
@@ -168,7 +183,7 @@ required: with `--replay-db` and no `--expect-signer` /
   --rx-sk ./keys/receiver_hybrid_sk.bin \
   --expect-pqc-signer ./keys/sender_hybrid_sig_pk.bin \
   --pqc-sig-type hybrid \
-  --replay-db ./rx.db --mac-key ./keys/replay.macsk \
+  --replay-db ./rx.db --mac-key ./keys/rx.macsk \
   --in ./msg.pkt --out ./stolen.txt
 # ERR: ReplayDetected: replay detected: counter too small
 # exit 2

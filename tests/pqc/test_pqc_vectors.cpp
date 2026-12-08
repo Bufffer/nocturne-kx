@@ -1,13 +1,18 @@
 /**
  * @file test_pqc_vectors.cpp
- * @brief Post-Quantum Cryptography test vectors and validation
+ * @brief Post-quantum KEM tests
  *
  * Tests:
- * - ML-KEM-1024 known answer tests (KATs)
- * - Hybrid KEM test vectors
- * - NIST FIPS 203 compliance
- * - Cross-platform compatibility
- * - Interoperability with reference implementation
+ * - ML-KEM-1024 functional round trips through liboqs (no NIST KATs)
+ * - Hybrid KEM: known-answer vectors for the combiner, computed outside
+ *   the code base; key binding to ct_X and pk_X; version and low-order
+ *   point rejection
+ * - KEMFactory, error handling, memory hygiene, stress and timing runs
+ * - Serialization consistency (the "cross-platform" case runs on one
+ *   platform only)
+ *
+ * Not tested: FIPS 203 conformance and interoperability with another
+ * ML-KEM implementation.
  */
 
 #include <catch2/catch_test_macros.hpp>

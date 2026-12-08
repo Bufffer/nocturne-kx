@@ -37,7 +37,7 @@ position.
 | [`audit-verify`](./audit-verify) | Verify the BLAKE2b chain of an audit log.                |
 | `self-test`         | Classical path only: X25519/Ed25519 keygen, key derivation, one X25519 packet round trip, an Ed25519 signature, a replay-DB store/read. No ML-KEM, ML-DSA, HSM or TLS. Writes two scratch files to the current directory. |
 | `security-check`    | libsodium version, a non-zero RNG check (not a quality test), permissions of `receiver_x25519_sk.bin` / `sender_ed25519_sk.bin` in the current directory, and which HSM variables are set. |
-| `audit-log`         | Prints a fixed list of features, warnings and recommendations. Reads no log (see `audit-verify`). |
+| `audit-log`         | Prints a fixed summary of what this build does and does not do. Reads no log (see `audit-verify`). |
 | `replay-db-init`    | Create an empty replay DB (required once before `--replay-db`).     |
 | `memory-stats`      | Print secure-memory allocator statistics.                            |
 | `hs-demo`           | SIGMA-I style handshake between two in-memory parties.               |

@@ -116,9 +116,14 @@ enum class ReplayDbOpen {
 /// @par Rollback protection and its limit
 ///   A missing store is an error. Creating one is an explicit act
 ///   (ReplayDbOpen::CreateNew). Without the MAC key nobody can forge a valid
-///   store, so an attacker who can only write to the directory cannot reset
-///   the counters. Restoring an *older* copy of a valid store is caught only
-///   when an external monotonic counter is configured, and only if that
+///   store, but an attacker who can write to the directory can put any
+///   store sealed under the same key in its place and so reset the
+///   counters: a store is bound only to its key (the encryption key is
+///   derived from the MAC key alone, and the AEAD associated data is the
+///   version). Give every store its own MAC key until the format binds a
+///   store to its identity (planned, P2.2-01). Restoring an *older* copy of
+///   this store is caught only when an external monotonic counter is
+///   configured, and only if that
 ///   attacker cannot also write the counter file: it is 8 unauthenticated
 ///   bytes, so whoever can delete it can also rewrite it. Keep it on
 ///   storage outside their reach (another volume, a remote witness);

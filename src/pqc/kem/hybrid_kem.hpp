@@ -28,7 +28,9 @@
  * Version 4 ciphertexts came from the retired combiner, which hashed neither
  * ct_X nor pk_X. They, and every other version, are rejected: no fallback.
  *
- * @note This is the RECOMMENDED default for production use.
+ * @note Recommended over plain X25519 when post-quantum confidentiality
+ *       matters. It is not the CLI default (--kem x25519 is), and the
+ *       combiner has not been independently reviewed.
  * @version 4.0.0
  */
 

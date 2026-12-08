@@ -305,8 +305,9 @@ const accentColor: Record<Node['accent'], { fill: string; stroke: string; text: 
     </svg>
 
     <figcaption class="nx-arch__caption">
-      Hover any node to highlight its connections. Every animated bead
-      represents a real call, encapsulate, sign, record, decapsulate, verify.
+      Hover any node to highlight its connections. The beads show calls
+      such as encapsulate, sign, decapsulate and verify; the CLI writes an
+      audit record only for replay-DB rollback and counter failures.
     </figcaption>
   </figure>
 </template>

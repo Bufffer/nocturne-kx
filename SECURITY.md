@@ -93,7 +93,9 @@ What CI (GitHub Actions) runs on pushes and pull requests to `main`:
   ThreadSanitizer on Linux
 - ✅ Two minutes of libFuzzer on the packet parser
 - ✅ cppcheck (a finding fails the run); clang-tidy and CodeQL (reported)
-- ✅ Dependency and container scans: Grype and Trivy (reported, never fail the run)
+- ✅ Dependency and container scans: Grype fails the run on a high or critical
+  finding and Dockle on a FATAL one; Trivy only reports. A FOSSA analysis
+  runs, and can fail the run, only when a FOSSA API key is configured
 - ❌ No Valgrind runs and no coverage measurement
 
 ## Security Best Practices
@@ -119,15 +121,23 @@ What CI (GitHub Actions) runs on pushes and pull requests to `main`:
 
 ### For Developers
 
+Current practice, as it is (`AI_USAGE.md` describes how AI tools are
+used in this project):
+
 1. **Code Review**
-   - All cryptographic code requires 2+ reviewers
-   - Use static analysis tools before commit
-   - Run fuzzer on new parsing code
+   - Code is written by the maintainer with AI assistance and reviewed
+     by the maintainer and by AI review agents. No rule requires a second
+     human reviewer, and no such review is on record.
+   - Static analysis runs in CI: the cppcheck step in `cmake.yml` fails
+     the run on a finding; clang-tidy and CodeQL only report
+   - Run the fuzzer on new parsing code
 
 2. **Testing**
-   - Maintain >80% test coverage
-   - Run sanitizers in CI/CD
-   - Test with different HSM vendors
+   - Test coverage is not measured
+   - CI runs the tests under AddressSanitizer, UndefinedBehaviorSanitizer
+     and ThreadSanitizer
+   - The PKCS#11 code is tested against SoftHSM2 only; no hardware token
+     or other vendor is tested
 
 3. **Dependencies**
    - Pin dependency versions

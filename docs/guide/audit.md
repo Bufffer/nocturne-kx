@@ -139,6 +139,15 @@ if (!result.valid && result.first_failure_seq) {
 }
 ```
 
+::: warning `verify_chain()` is not an authenticity check
+It recomputes the hash chain and checks each record's signature against
+the public key stored in that same record; it takes no expected key.
+Whoever can rewrite the file can re-sign every record with a key of
+their own, and the rewritten log still verifies (NKX-AUD-024). Treat it
+as a consistency check only. For the CLI's log, `audit-verify
+--expect-signer <pk>` pins the signing key.
+:::
+
 ## SIEM forwarding
 
 The CLI forwards nothing to a SIEM. `src/security/siem_connector.hpp`

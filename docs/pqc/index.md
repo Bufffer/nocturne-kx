@@ -42,8 +42,7 @@ needs both; a hybrid signature is valid only if both halves verify.
 
 [Signature modes →](./signatures)
 
-Wire IDs are stable; never renumber. The numbers are part of the
-audit / SIEM contract.
+Wire IDs are stable; never renumber them: packets carry them.
 
 ## Why hybrid is recommended
 

@@ -93,6 +93,23 @@ grep -qi "not a TPM" usage.out || fail "usage must say --tpm-counter is a plain 
 grep -qi "simple DH-based mixing step" usage.out && fail "usage still describes --ratchet as a ratchet"
 pass "usage describes --ratchet and --tpm-counter as they are"
 
+# A replay DB is bound only to its MAC key (NKX-AUD-004), and without a
+# pinned signer decrypt checks no signature at all (NKX-AUD-006).
+grep -qi "its own MAC key: a DB is bound only to its key" usage.out \
+    || fail "usage must say every replay DB needs its own MAC key"
+grep -qi "no signature in the packet is" usage.out \
+    || fail "usage must say an unpinned decrypt checks no signature"
+pass "usage states the replay-DB key rule and the opt-in sender check"
+
+# audit-log prints a fixed summary; it must claim only what the code does
+# (NKX-AUD-019, NKX-AUD-027).
+"$BIN" audit-log >auditlog.out 2>&1 || { cat auditlog.out; fail "audit-log exit code"; }
+grep -q "XChaCha20-Poly1305" auditlog.out || fail "audit-log must name the AEAD the packets use"
+grep -qi "Sender authentication is opt-in" auditlog.out || fail "audit-log must say sender authentication is opt-in"
+grep -qE "Key rotation enforcement|secure allocator|Double Ratchet scaffolding|ChaCha20-Poly1305 AEAD encryption" auditlog.out \
+    && fail "audit-log still prints claims the code does not back"
+pass "audit-log prints only what the build does and does not do"
+
 "$BIN" self-test >selftest.out 2>&1 || { cat selftest.out; fail "self-test exit code"; }
 grep -qi "ML-KEM, ML-DSA, HSMs and TLS are not exercised" selftest.out \
     || fail "self-test must say what it does not cover"

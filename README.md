@@ -8,7 +8,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![C++23](https://img.shields.io/badge/C%2B%2B-23-blue)](#build)
 
-Nocturne-KX is a C++23 cryptographic communication toolkit built around a hybrid post-quantum KEM. It combines classical X25519 ECDH with ML-KEM-1024 (CRYSTALS-Kyber, NIST FIPS 203) through an X-Wing-style hash combiner, so recovering a packet key needs both. Packets can be signed with Ed25519, ML-DSA-87 (CRYSTALS-Dilithium, NIST FIPS 204) or both concatenated, in which case both signatures must verify. Every primitive comes from libsodium or liboqs. The constructions built on top of them (the KEM combiner, the packet key schedule and format) are this project's own; they are not NIST SP 800-56C constructions and have not had an independent review.
+Nocturne-KX is a C++23 cryptographic communication toolkit built around a hybrid post-quantum KEM, which is opt-in (`--kem hybrid`): the default, `--kem x25519`, is classical and not post-quantum. The hybrid KEM combines classical X25519 ECDH with ML-KEM-1024 (CRYSTALS-Kyber, NIST FIPS 203) through an X-Wing-style hash combiner, so recovering a packet key needs both. Packets can be signed with Ed25519, ML-DSA-87 (CRYSTALS-Dilithium, NIST FIPS 204) or both concatenated, in which case both signatures must verify. Every primitive comes from libsodium or liboqs, except in the TLS layer, which uses OpenSSL. The constructions built on top of them (the KEM combiner, the packet key schedule and format) are this project's own; they are not NIST SP 800-56C constructions and have not had an independent review.
 
 It ships as one command-line binary, dynamically linked against libsodium, OpenSSL (TLS builds), the C++ runtime and liboqs (statically when CMake builds liboqs itself). Each invocation does one job and exits: there is no daemon, server mode or configuration file. It is a research prototype without an independent security audit.
 
@@ -17,7 +17,9 @@ It ships as one command-line binary, dynamically linked against libsodium, OpenS
 
 **Hybrid PQC key exchange.** Three KEM modes: classical X25519, hybrid X25519 + ML-KEM-1024, and pure ML-KEM-1024. The receiver auto-detects the mode from the packet header; no out-of-band negotiation needed.
 
-**Replay protection (opt-in).** With `--replay-db`, monotonic counters per (receiver, signer) are kept in an on-disk database encrypted under a key derived from a 32-byte MAC key file. The DB must be created once with `replay-db-init`, and the receiver must pin a signer (`--expect-signer` / `--expect-pqc-signer`). A second decrypt of the same packet returns `ReplayDetected` and exits 2. Writes go to a temporary file that is renamed over the DB, without `fsync`. Restoring an older copy of the DB is detected only with `--tpm-counter`, which despite its name is a plain counter file, not a TPM.
+**Sender authentication (opt-in).** Packets can carry a classical Ed25519 signature, a signature from the PQC signing path (ML-DSA-87, hybrid Ed25519+ML-DSA-87 or Ed25519), or both, each bound to its signer's key. `decrypt` checks them only against a signer pinned with `--expect-signer` / `--expect-pqc-signer`. Without a pin it authenticates nothing and does not check any signature the packet carries, not even an invalid one: anyone who has the receiver's public key can make a packet that decrypts. Requiring a pinned sender by default is planned (P2.1-02).
+
+**Replay protection (opt-in).** With `--replay-db`, monotonic counters per (receiver, signer) are kept in an on-disk database encrypted under a key derived from a 32-byte MAC key file. The DB must be created once with `replay-db-init`, and the receiver must pin a signer (`--expect-signer` / `--expect-pqc-signer`). A second decrypt of the same packet returns `ReplayDetected` and exits 2. Each write goes to a new temporary file that is flushed to disk and renamed over the DB (on POSIX the directory is synced as well), and a process holds a lock on the DB while it uses it: another one waits up to 5 seconds, then fails. A DB is bound only to its MAC key, so any DB sealed under the same key can take its place: give every DB its own key (see below). Restoring an older copy of the DB is detected only with `--tpm-counter`, which despite its name is a plain counter file, not a TPM.
 
 **Hash-chained audit log (limited).** With `--audit-log`, the CLI appends JSONL records whose BLAKE2b-256 hash is chained to the previous entry, optionally Ed25519-signed per record, and `audit-verify` checks the chain. Today it records only replay-DB rollback and counter-file failures plus an optional anchor record: encrypt and decrypt are not logged. Verification does not detect records cut from the end, and an unsigned log can be rewritten (NKX-AUD-020). See the [audit guide](https://bufffer.github.io/nocturne-kx/guide/audit).
 
@@ -85,10 +87,14 @@ The binary lands at `build/nocturne-kx`. Run `./build/nocturne-kx self-test` bef
 **Replay DBs** (once; optional, but replay protection is off without them)
 
 ```bash
-head -c 32 /dev/urandom > ./keys/replay.macsk      # 32-byte MAC key
-./build/nocturne-kx replay-db-init --replay-db ./tx.db --mac-key ./keys/replay.macsk
-./build/nocturne-kx replay-db-init --replay-db ./rx.db --mac-key ./keys/replay.macsk
+# One 32-byte MAC key per DB, readable only by you, outside the DB's directory
+(umask 077 && head -c 32 /dev/urandom > ./keys/tx.macsk)
+(umask 077 && head -c 32 /dev/urandom > ./keys/rx.macsk)
+./build/nocturne-kx replay-db-init --replay-db ./tx.db --mac-key ./keys/tx.macsk
+./build/nocturne-kx replay-db-init --replay-db ./rx.db --mac-key ./keys/rx.macsk
 ```
+
+Never give two DBs the same MAC key, and never swap or restore DB files. Until the DB format binds a store to its identity (planned, P2.2-01), a DB is bound only to its key: with one key shared by both, `mv tx.db rx.db` would reset the receiver's counters and every packet it had accepted would decrypt again. On Windows, restrict the key files to your account (for example with `icacls`).
 
 **Encrypt**
 
@@ -100,7 +106,7 @@ echo "meet at midnight" | ./build/nocturne-kx encrypt \
   --pqc-sign-pk   ./keys/sender_hybrid_sig_pk.bin \
   --pqc-sig-type  hybrid \
   --aad     "session-7f3a" \
-  --replay-db ./tx.db --mac-key ./keys/replay.macsk \
+  --replay-db ./tx.db --mac-key ./keys/tx.macsk \
   --in /dev/stdin --out msg.pkt
 # Encrypted (Hybrid X25519+ML-KEM-1024 + Hybrid-Ed25519-ML-DSA-87) -> "msg.pkt" (6457 bytes)
 ```
@@ -115,7 +121,7 @@ The packet carries a 70-byte fixed header, the 32-byte signer key id, the 1601 B
   --rx-sk ./keys/receiver_hybrid_sk.bin \
   --expect-pqc-signer ./keys/sender_hybrid_sig_pk.bin \
   --pqc-sig-type hybrid \
-  --replay-db ./rx.db --mac-key ./keys/replay.macsk \
+  --replay-db ./rx.db --mac-key ./keys/rx.macsk \
   --in msg.pkt --out plaintext
 
 cat plaintext
@@ -130,7 +136,7 @@ cat plaintext
   --rx-sk ./keys/receiver_hybrid_sk.bin \
   --expect-pqc-signer ./keys/sender_hybrid_sig_pk.bin \
   --pqc-sig-type hybrid \
-  --replay-db ./rx.db --mac-key ./keys/replay.macsk \
+  --replay-db ./rx.db --mac-key ./keys/rx.macsk \
   --in msg.pkt --out /dev/null
 # ERR: ReplayDetected: replay detected: counter too small
 # exit 2
@@ -224,12 +230,12 @@ cmake --build build -j
 cd build && ctest --output-on-failure
 ```
 
-CI (GitHub Actions) runs on pushes and pull requests to `main`. The `CMake` workflow builds and runs the whole test suite on Linux (including a SoftHSM2 PKCS#11 test) and natively on Windows (MSYS2 UCRT64), runs it again under ASan, UBSan and TSan, fuzzes the packet parser with libFuzzer for two minutes, and runs cppcheck; any failure fails the run. Other workflows run CLI feature tests and scanners such as CodeQL, Trivy and Gitleaks; several scanner steps only report (clang-tidy, Grype, Trivy, Dockle, FOSSA).
+CI (GitHub Actions) runs on pushes and pull requests to `main`. The `CMake` workflow builds and runs the whole test suite on Linux (including a SoftHSM2 PKCS#11 test) and natively on Windows (MSYS2 UCRT64), runs it again under ASan, UBSan and TSan, fuzzes the packet parser with libFuzzer for two minutes, and runs cppcheck; any failure fails the run. Other workflows run CLI feature tests and scanners such as CodeQL, Trivy and Gitleaks. Grype fails the run on a high or critical finding and Dockle on a FATAL one, and a FOSSA analysis (run only when a FOSSA API key is configured) fails it if the analysis fails; clang-tidy and Trivy only report.
 
 
 ## Security
 
-Every cipher, hash, MAC, signature, KEM and RNG call is a libsodium or liboqs call. The constructions that combine them (the X-Wing-style hybrid KEM combiner, the packet key schedule and format, the replay DB store, the handshake) are this project's own and have not had an independent review. Treat any hand-rolled cipher, hash or MAC in `src/` as a bug.
+Every cipher, hash, MAC, signature, KEM and RNG call is a libsodium or liboqs call, except in the TLS layer (the TLS transport and the test-only syslog-over-TLS sender), which uses OpenSSL. The constructions that combine them (the X-Wing-style hybrid KEM combiner, the packet key schedule and format, the replay DB store, the handshake) are this project's own and have not had an independent review. Treat any hand-rolled cipher, hash or MAC in `src/` as a bug.
 
 To report a vulnerability, email **serdarogluibrahim@gmail.com**. Do not open a public issue.
 

@@ -16,15 +16,16 @@ The full API reference is generated from source headers by Doxygen on pushes to 
 | Namespace | Contents |
 |---|---|
 | `nocturne::pqc` | `KEMInterface`, `KEMFactory`, `HybridKEM`, `MLKEMWrapper`, `SignatureScheme`, `SignatureFactory`, `HybridSig`, `MLDSAWrapper` |
-| `nocturne::hsm` | `HSMInterface`, `PKCS11HSM`, `FileHSM`, `HSMError`, `KeyPolicy`, `KeyRotationManager` |
-| `nocturne::security` | `AuditLogger`, `SIEMConnector`, `KeyRotationManager` |
-| `nocturne::protocol` | `Packet`, `encrypt_packet`, `decrypt_packet`, `EncryptOptions`, `DecryptOptions` |
+| `nocturne::hsm` | `HSMInterface`, `PKCS11HSM`, `FileHSM`, `HSMError`, `KeyPolicy` |
+| `nocturne::security` | EXPERIMENTAL, used only by the tests: `AuditLogger`, `SIEMConnector`, `KeyRotationManager` |
 | `nocturne::side_channel` | `secure_zero_memory`, `constant_time_compare` |
-| `nocturne` (root) | `Result<T>`, `Error`, `ErrorCode`, `BytesView`, `MutableBytesView`, `Session`, `TrustStore` |
+| `nocturne::transport` | `Session`, `MemoryTransport` |
+| `nocturne::handshake` | `TrustStore` and the handshake v2 types |
+| `nocturne` (root) | `Packet`, `encrypt_packet`, `decrypt_packet`, `EncryptOptions`, `DecryptOptions`, `Result<T>`, `Error`, `ErrorCode`, `BytesView`, `MutableBytesView` |
 
 ## Important types
 
-**`Result<T>`** (`src/core/result.hpp`) — every fallible operation returns this. It is an alias for `std::expected<T, Error>`. The `Error` struct carries an `ErrorCode` (stable integer for SIEM), a human-readable message, and an optional nested cause.
+**`Result<T>`** (`src/core/result.hpp`) — every fallible operation returns this. It is an alias for `std::expected<T, Error>`. The `Error` struct carries an `ErrorCode` (a stable integer for scripts and log consumers), a human-readable message, and an optional nested cause.
 
 **`BytesView` / `MutableBytesView`** (`src/core/byte_span.hpp`) — non-owning byte spans used across all interfaces instead of raw pointer + size pairs.
 
@@ -34,7 +35,7 @@ The full API reference is generated from source headers by Doxygen on pushes to 
 
 **`HSMInterface`** (both `src/hsm/hsm_interface.hpp` enterprise and `src/hsm/inline/hsm_interface.hpp` CLI) — abstract key store. The enterprise version adds rotation, audit trail, and policy; the CLI version is the subset the binary actually calls.
 
-**`ReplayDB`** (`src/security/inline/replay_db.hpp`) — AEAD-encrypted on-disk counter store keyed from a MAC key file, written via a temp file and a rename (no fsync). `get_scoped` (read-only check) and `advance_scoped` (commit) are the entry points; `ReplayDbOpen::CreateNew` creates a store.
+**`ReplayDB`** (`src/security/inline/replay_db.hpp`) — AEAD-encrypted on-disk counter store keyed from a MAC key file. Every write goes to a new temporary file that is flushed to disk and renamed over the store (on POSIX the directory is synced as well), and an object holds a lock on the store for its whole lifetime. A store is bound only to its MAC key, so give every store its own key. `get_scoped` (read-only check) and `advance_scoped` (commit) are the entry points; `ReplayDbOpen::CreateNew` creates a store.
 
 <style scoped>
 .nx-api-link {

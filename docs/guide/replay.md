@@ -22,6 +22,9 @@ idea in two ways:
    XChaCha20-Poly1305 and authenticated together with its version (a
    count of its writes), so swapping in an attacker-made DB or
    truncating the file fails at load time, not at first false-accept.
+   A DB sealed under the same MAC key does load in its place, though:
+   until the format binds a DB to its identity (planned, P2.2-01), a DB
+   is bound only to its key. Give every DB its own key.
 
 ## Creating a replay DB
 
@@ -30,7 +33,7 @@ a missing one instead of silently restarting every counter at zero:
 deleting the file used to make every old packet acceptable again.
 
 ```bash
-head -c 32 /dev/urandom > replay.mac   # the DB's MAC key: exactly 32 bytes, keep it secret
+(umask 077 && head -c 32 /dev/urandom > replay.mac)   # this DB's own MAC key: 32 bytes, owner-only, keep it secret
 ./build/nocturne-kx replay-db-init --replay-db ./replay.db --mac-key ./replay.mac
 ```
 
