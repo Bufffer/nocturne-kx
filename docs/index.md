@@ -51,7 +51,7 @@ Nocturne-KX is the answer for teams that need to ship a single binary
 - offers replay detection on an encrypted, MAC-keyed DB (opt-in, and only for packets from a pinned signer),
 - signs with an Ed25519 key held in a PKCS#11 v2.40 token (tested against SoftHSM2; written for Thales, Utimaco, YubiHSM2, AWS CloudHSM),
 - can keep a hash-chained, Ed25519-signed audit log, which today records only replay-DB rollback events,
-- and wipes key material with `sodium_memzero` when it is done with it.
+- and wipes key material with `sodium_memzero` when it is done with it (not yet every copy, NKX-AUD-017).
 
 It is a research prototype without an independent audit, and packets
 have no forward secrecy.
@@ -65,7 +65,7 @@ have no forward secrecy.
 ## Trusted primitives, conservative choices
 
 ::: tip Cryptographic stack
-**Classical:** X25519 ECDH (RFC 7748), Ed25519 (RFC 8032), XChaCha20-Poly1305 (RFC 8439), BLAKE2b, Argon2id.
+**Classical:** X25519 ECDH (RFC 7748), Ed25519 (RFC 8032), XChaCha20-Poly1305 (draft-irtf-cfrg-xchacha), BLAKE2b, Argon2id.
 **Post-quantum:** ML-KEM-1024 (NIST FIPS 203, Level 5), ML-DSA-87 (NIST FIPS 204, Level 5) via liboqs.
 **Combiner:** keyed BLAKE2b over both shared secrets, labelled per protocol version. Project-specific, not an SP 800-56C KDF; packets authenticate the KEM ciphertext in the AEAD associated data.
 :::

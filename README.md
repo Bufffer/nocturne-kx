@@ -27,7 +27,7 @@ It ships as one command-line binary, dynamically linked against libsodium, OpenS
 
 **TLS 1.3 transport.** Optional OpenSSL transport layer with mTLS support and 4-byte big-endian length-prefixed framing. Mirrors the in-memory `MemoryTransport` used in tests.
 
-**Side-channel mitigations.** `sodium_memcmp` for all secret comparisons and `sodium_memzero` on key material. Timing safety rests on the constant-time primitives in libsodium and liboqs; the project adds no random delays, cache flushes or memory fences of its own.
+**Side channels.** Timing safety rests on the constant-time primitives in libsodium and liboqs, with `sodium_memcmp` for secret comparisons; the project adds no random delays, cache flushes or memory fences of its own (NKX-AUD-018). Key material is wiped with `sodium_memzero`, though not every copy (NKX-AUD-017).
 
 
 ## Build
@@ -224,7 +224,7 @@ cmake --build build -j
 cd build && ctest --output-on-failure
 ```
 
-CI runs four workflows on every push: sanitizer build (ASAN + UBSAN + MSAN), comprehensive integration tests including SoftHSM PKCS#11, fuzzing with libFuzzer, and a security audit (CodeQL, Trivy, cppcheck, Gitleaks).
+CI (GitHub Actions) runs on pushes and pull requests to `main`. The `CMake` workflow builds and runs the whole test suite on Linux (including a SoftHSM2 PKCS#11 test) and natively on Windows (MSYS2 UCRT64), runs it again under ASan, UBSan and TSan, fuzzes the packet parser with libFuzzer for two minutes, and runs cppcheck; any failure fails the run. Other workflows run CLI feature tests and scanners such as CodeQL, Trivy and Gitleaks; several scanner steps only report (clang-tidy, Grype, Trivy, Dockle, FOSSA).
 
 
 ## Security

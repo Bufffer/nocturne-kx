@@ -68,6 +68,12 @@ operator has moved on.
 `DecryptOptions::min_rotation_id`. Anything below the floor is
 `ErrorCode::RotationStale`.
 
+**Limits:** `rotation_id` is a number the sender chooses; it does not
+identify a key. The floor stops old packets and senders that have not
+moved on, not someone who holds a retired signing key, who can claim
+any `rotation_id`. Retire a signing key by pinning its successor
+(`--expect-signer` / `--expect-pqc-signer`).
+
 ### Wire-format tampering
 
 Mallory flips a single bit anywhere in the packet body, the AEAD tag,
@@ -83,14 +89,16 @@ fails closed in constant time on any tag mismatch.
 A co-resident process on the same host (or a malicious admin) watches
 cache timings or branch behaviour during a `sign` or `decrypt`.
 
-**Mitigation:** All comparisons go through `sodium_memcmp` /
-`constant_time_compare`. Secret memory is `sodium_memzero`'d on
-destructor. Timing safety rests on the constant-time primitives in
-libsodium and liboqs. Random delays were removed because averaging over
-many samples cancels them out. Cache-line flushes and their paired memory
-fences were removed too: a flush covered a single 64-byte line, was only a
-fence on ARM64, and cannot stop cache-timing attacks; only constant-time
-code does.
+**Mitigation:** Secret comparisons go through `sodium_memcmp` /
+`constant_time_compare`, and timing safety rests on the constant-time
+primitives in libsodium and liboqs. Most secret buffers are
+`sodium_memzero`'d when they go out of scope, though not every copy
+(NKX-AUD-017).
+
+**Removed:** random delays (averaging over many samples cancels them
+out) and the cache-line flushes with their paired memory fences (a flush
+covered a single 64-byte line, was only a fence on ARM64, and cannot stop
+cache-timing attacks; only constant-time code does) (NKX-AUD-018).
 
 ## In scope: partially defended
 

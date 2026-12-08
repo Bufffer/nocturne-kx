@@ -24,23 +24,23 @@ Nocturne-KX's security rests on these hardness assumptions holding simultaneousl
 
 Every primitive is a libsodium or liboqs call. The constructions built from them (KEM combiner, packet key schedule and format, replay DB, handshake) are this project's own and have not had an independent review.
 
-## Production hardening checklist
+## Hardening checklist
 
 **Key material**
-- [ ] Secret keys stored at mode 0600, owned by the nocturne service account.
+- [ ] Secret keys stored at mode 0600, owned by the nocturne service account. `gen-receiver` and `gen-signer` write them with your default permissions, so set this yourself.
 - [ ] The Ed25519 signing key kept on a PKCS#11 token (`hsm://`). It is the only key an HSM can hold: the KEM, PQC, replay MAC and audit keys are files, so protect those files. See [HSM guide](./guide/hsm).
 - [ ] FileHSM passphrase given with `--hsm-pass-file` or `NOCTURNE_HSM_PASSPHRASE` (set via `EnvironmentFile`), never with `--hsm-pass` on the command line (it would appear in `ps` output).
-- [ ] Audit signing key kept offline or in a separate HSM slot; only the verifier's public key lives on the server.
+- [ ] Audit signing key (`--audit-sign-key`) readable only by the service account. The CLI reads it as a raw file on every run, so it cannot stay offline or in an HSM, and a compromised server exposes it.
 
 **Replay database**
-- [ ] `replay.db.macsk` at mode 0600, separate directory from the DB file.
-- [ ] DB backed up daily; recovery procedure tested.
-- [ ] Single-writer enforced: no two processes share the same DB path.
+- [ ] The replay MAC key file (`--mac-key`) at mode 0600, in a different directory from the DB file.
+- [ ] A recovery plan that accounts for rollback: restoring an older DB re-opens the replay window (detected only with `--tpm-counter`), so rotate keys after a restore. See the [operations guide](./OPERATIONS#replay-database).
+- [ ] Single-writer enforced (for example with `flock`): nothing in nocturne-kx stops two processes from sharing the same DB path.
 
 **Audit log**
-- [ ] Append-only filesystem mount or S3 Object Lock for `/var/log/nocturne/`.
-- [ ] `audit-verify` run nightly via cron; alert on non-zero exit.
-- [ ] SIEM forwarding enabled for `ReplayDetected` and `AeadAuthFailed` events.
+- [ ] Log copied off the host to append-only or object-locked storage (for example S3 Object Lock). Do not make `<log>.chain` append-only: the CLI rewrites it after every record.
+- [ ] `audit-verify` run nightly via cron; alert on non-zero exit. It cannot see records cut from the end of the log.
+- [ ] `ReplayDetected` and `AeadAuthFailed` collected from stderr (exit 2) by your wrapper: the audit log does not record them, and the CLI forwards nothing to a SIEM.
 
 **Process isolation**
 - [ ] `NoNewPrivileges=true`, `PrivateTmp=true`, `ProtectSystem=strict` in the systemd unit.

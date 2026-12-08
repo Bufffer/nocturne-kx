@@ -1,6 +1,6 @@
 ---
 title: Post-quantum cryptography
-description: How Nocturne-KX integrates NIST FIPS 203 (ML-KEM) and FIPS 204 (ML-DSA), and why hybrid modes are the default.
+description: How Nocturne-KX integrates NIST FIPS 203 (ML-KEM) and FIPS 204 (ML-DSA), and why hybrid modes are recommended (they are not the CLI default).
 ---
 
 # Post-quantum cryptography

@@ -6,8 +6,9 @@ description: Build Nocturne-KX from source, generate a hybrid PQC keypair, and r
 # Quickstart
 
 This walks you from `git clone` to a working hybrid post-quantum encrypt /
-decrypt roundtrip. Tested on Ubuntu 24.04, macOS 14, and GitHub Codespaces.
-Windows builds via WSL2 follow the same recipe.
+decrypt roundtrip. CI builds and tests it on Ubuntu and natively on
+Windows (MSYS2 UCRT64); macOS is not covered by CI. Under WSL2 the
+Linux recipe applies.
 
 
 ::: tip Time budget

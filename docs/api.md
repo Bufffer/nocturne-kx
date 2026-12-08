@@ -5,7 +5,7 @@ description: Auto-generated Doxygen reference for all public headers in Nocturne
 
 # C++ API reference
 
-The full API reference is generated from source headers by Doxygen on every push to `main`. It covers all public interfaces in `src/`: `KEMInterface`, `SignatureScheme`, `HSMInterface`, `ReplayDB`, `AuditLogger`, `Session`, `TrustStore`, and the protocol primitives.
+The full API reference is generated from source headers by Doxygen on pushes to `main` that touch the docs or the sources. It covers all public interfaces in `src/`: `KEMInterface`, `SignatureScheme`, `HSMInterface`, `ReplayDB`, `AuditLogger`, `Session`, `TrustStore`, and the protocol primitives.
 
 <a href="/nocturne-kx/doxygen/index.html" target="_blank" rel="noopener" class="nx-api-link">
   Browse C++ API reference

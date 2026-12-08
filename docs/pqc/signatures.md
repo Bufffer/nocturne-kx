@@ -21,7 +21,7 @@ block, and a PQC block alone (even an Ed25519 or hybrid one) gives it
 | `--pqc-sig-type` | When to use                                                              |
 |------------------|--------------------------------------------------------------------------|
 | `ed25519`        | Ed25519 in the PQC block, verified with `--expect-pqc-signer`, not `--expect-signer`; 64 B signature. |
-| `hybrid`         | Production. Defends both classical and quantum signer-impersonation.    |
+| `hybrid`         | Recommended. Defends both classical and quantum signer-impersonation.   |
 | `mldsa`          | Pure-PQ deployments. 4627 B signature.                                  |
 
 For an HSM-backed signer (`--sign-hsm-uri`), the classical Ed25519

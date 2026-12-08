@@ -9,22 +9,31 @@
 
 ## Security Features
 
-Nocturne-KX implements multiple layers of security:
+Nocturne-KX is a research prototype without an independent security
+audit. What it implements, and where it stops:
 
 ### Post-Quantum Cryptography
-- **ML-KEM-1024** (NIST FIPS 203) - Quantum-resistant key encapsulation
-- **Hybrid KEM** - X25519 + ML-KEM-1024 for defense-in-depth
-- Compliant with NIST PQC standardization
+- **ML-KEM-1024** (NIST FIPS 203, via liboqs) - Quantum-resistant key encapsulation
+- **Hybrid KEM** - X25519 + ML-KEM-1024 for defense-in-depth (`--kem hybrid`;
+  the CLI default, `--kem x25519`, is not post-quantum)
+- **ML-DSA-87** (NIST FIPS 204, via liboqs) signatures, alone or with Ed25519
+- The liboqs implementations are not FIPS-validated, and there is no FIPS mode
 
 ### Side-Channel Protection
-- Constant-time cryptographic operations (libsodium, liboqs)
-- Constant-time comparison of secrets (`sodium_memcmp`)
+- Timing safety rests on the constant-time primitives in libsodium and
+  liboqs; secret comparisons use `sodium_memcmp`
+- No random timing delays, cache flushes or memory fences: they did not
+  defend against timing, cache or speculative-execution attacks and were
+  removed (NKX-AUD-018)
 
 ### Key Management
-- Hardware Security Module (HSM) support via PKCS#11
-- Secure key zeroization using `sodium_memzero()`
-- Session pooling for high-throughput HSM operations
-- Audit logging for compliance
+- PKCS#11 HSM support for the Ed25519 signing key only (tested with SoftHSM2
+  only); KEM, PQC, replay MAC and audit keys are files
+- Key zeroization with `sodium_memzero()`, though not every copy is wiped
+  (NKX-AUD-017)
+- A fixed pool of two PKCS#11 sessions per HSM instance
+- The CLI audit log records only replay-DB rollback and counter-file
+  failures, not operations (NKX-AUD-020)
 
 ### Protocol Security
 - No forward secrecy for packets: every packet is encrypted to the receiver's
@@ -44,7 +53,7 @@ Nocturne-KX implements multiple layers of security:
 
 ### How to Report
 
-Send vulnerability reports to: **[Your Security Email]**
+Send vulnerability reports to: **serdarogluibrahim@gmail.com**
 
 Include:
 - Description of the vulnerability
@@ -68,16 +77,17 @@ Include:
 
 ## Security Audit Status
 
-### Latest Audit: 2025 (In Progress)
+No independent security audit has been done. The `NKX-AUD-###` references
+in this repository are findings of the project's own review.
 
-**Scope:**
-- ✅ Memory safety analysis (ASan, UBSan, Valgrind)
-- ✅ Static analysis (cppcheck, clang-tidy)
-- ✅ Cryptographic implementation review
-- ✅ Fuzz testing
-- ✅ Dependency vulnerability scanning
-
-**Results:** See [AUDIT_REPORT.md](AUDIT_REPORT.md)
+What CI (GitHub Actions) runs on pushes and pull requests to `main`:
+- ✅ The test suite on Linux and natively on Windows (MSYS2), and again under
+  AddressSanitizer (with LeakSanitizer), UndefinedBehaviorSanitizer and
+  ThreadSanitizer on Linux
+- ✅ Two minutes of libFuzzer on the packet parser
+- ✅ cppcheck (a finding fails the run); clang-tidy and CodeQL (reported)
+- ✅ Dependency and container scans: Grype and Trivy (reported, never fail the run)
+- ❌ No Valgrind runs and no coverage measurement
 
 ## Security Best Practices
 
@@ -88,7 +98,8 @@ Include:
    - Use latest liboqs (≥0.16.0; the build refuses anything older than 0.12.0)
 
 2. **HSM Configuration**
-   - Use hardware-backed HSMs in production
+   - Keep the Ed25519 signing key on a hardware token (the only key an HSM
+     can hold)
    - Nocturne-KX has no FIPS mode. If you need FIPS 140-3, run the HSM in its
      FIPS mode with the vendor's tools; only the Ed25519 signing key can live
      in an HSM
@@ -118,36 +129,47 @@ Include:
 
 ## Known Limitations
 
-- **Quantum Computing**: Secure against known quantum algorithms (Shor, Grover)
-- **Side-Channels**: Timing and cache-timing resistance comes from the constant-time primitives in libsodium and liboqs; physical attacks require additional measures
+- **Quantum Computing**: Only `--kem hybrid` / `--kem mlkem` and ML-DSA-87
+  signatures resist known quantum attacks (Shor). The default `--kem x25519`
+  and Ed25519-only signatures do not.
+- **Side-Channels**: No protection beyond the constant-time code in libsodium
+  and liboqs (see above); physical attacks are out of scope
 - **HSM Dependency**: Security level depends on HSM implementation quality
+- **No forward secrecy for packets** (see Protocol Security)
 
 ## Cryptographic Algorithms
 
-### Approved Algorithms
+### Algorithms Used
 
-| Purpose | Algorithm | Key Size | Status |
-|---------|-----------|----------|--------|
-| KEM | ML-KEM-1024 | 1024-bit | NIST FIPS 203 |
+| Purpose | Algorithm | Key Size | Reference |
+|---------|-----------|----------|-----------|
+| KEM | ML-KEM-1024 | NIST category 5 | NIST FIPS 203 (liboqs) |
 | KEM | X25519 | 256-bit | RFC 7748 |
-| AEAD | XChaCha20-Poly1305 | 256-bit | RFC 8439 |
-| Hash | BLAKE2b | 512-bit | RFC 7693 |
+| AEAD | XChaCha20-Poly1305 | 256-bit | draft-irtf-cfrg-xchacha (libsodium) |
+| Hash / KDF | BLAKE2b, 256-bit output (keyed for KDFs) | 256-bit | RFC 7693 |
 | Signature | Ed25519 | 256-bit | RFC 8032 |
+| Signature | ML-DSA-87 | NIST category 5 | NIST FIPS 204 (liboqs) |
 
-### Deprecated Algorithms
+None of these implementations is FIPS-validated.
 
-- ❌ Pure X25519 (without PQC) - Use Hybrid KEM instead
+### Not Post-Quantum
 
-## Compliance
+- ⚠ Pure X25519 (`--kem x25519`) is not post-quantum, yet it is the CLI
+  default: pass `--kem hybrid`.
 
-- **NIST FIPS 203** - ML-KEM (Module-Lattice-Based Key-Encapsulation Mechanism)
-- **NIST SP 800-90A** - Random number generation (via libsodium)
-- **PKCS#11 v2.40** - HSM interface standard
+## Standards
+
+- **NIST FIPS 203 / FIPS 204** - ML-KEM and ML-DSA as implemented by liboqs
+  (no CAVP/CMVP validation)
+- **PKCS#11 v2.40** - function list used for the HSM interface; Ed25519 signing
+  uses `CKM_EDDSA` from PKCS#11 v3.0
+- Random numbers come from libsodium's `randombytes_buf`, which uses the
+  operating system's CSPRNG; no NIST SP 800-90A claim is made
 
 ## Security Contacts
 
-- **Security Issues**: [Your Email]
-- **General Inquiries**: [General Email]
+- **Security Issues**: serdarogluibrahim@gmail.com
+- **General Inquiries**: serdarogluibrahim@gmail.com
 
 ## Acknowledgments
 
@@ -155,4 +177,4 @@ We appreciate responsible disclosure and will acknowledge security researchers w
 
 ---
 
-Last Updated: 2025-01-30
+Last Updated: 2026-12-08

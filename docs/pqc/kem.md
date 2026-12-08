@@ -14,7 +14,7 @@ wire format is symmetric across all three; only the size of the
 | Setting | When to use |
 |--------|-------------|
 | `x25519` (CLI default) | Constrained devices where 1.6 KiB of KEM ciphertext is too much; legacy interop. Not post-quantum. |
-| `hybrid` (recommended) | Production. Recovering the key needs both the X25519 and the ML-KEM secret. |
+| `hybrid` (recommended) | General use. Recovering the key needs both the X25519 and the ML-KEM secret. |
 | `mlkem` | Pure-PQ deployments where you've accepted the classical attack surface as out of scope, or you're constrained by classical key compromise (e.g. archived X25519 keys). |
 
 ## API
