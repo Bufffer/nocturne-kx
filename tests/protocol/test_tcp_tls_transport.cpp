@@ -1509,11 +1509,14 @@ TEST_CASE("TcpTlsTransport::send puts a whole frame into one TLS record",
     Session sess(2, FeatureSet{});
     TcpTlsTransport client(sess, "127.0.0.1", server.port(), client_config(ec));
     const Frame f = sess.make_data(Bytes{0xAA}, Bytes(1000, 0xBB));
-    client.send(f);
+    const uint64_t seq = client.send(f);
+    CHECK(seq == 1);
 
     REQUIRE(first_record.wait_for(10s) == std::future_status::ready);
     const Bytes record = first_record.get();
-    const Bytes body = serialize_frame(f);
+    Frame numbered = f;  // send() gives the frame its number as it writes it
+    numbered.header.seq = seq;
+    const Bytes body = serialize_frame(numbered);
     // Two SSL_writes used to put the 4-byte length into a record of its own.
     REQUIRE(record.size() == 4 + body.size());
     const Bytes length_prefix{0, 0, static_cast<uint8_t>(body.size() >> 8),
@@ -1596,11 +1599,12 @@ TEST_CASE("TcpTlsTransport disables Nagle on both ends", "[transport][tls]") {
 
 TEST_CASE("an oversized DATA frame never leaves the two Sessions out of step",
           "[transport][tls]") {
-    // make_data() uses up a sequence number. send() used to refuse an
-    // oversized frame and keep the connection open: the receiver's Session
-    // then NAKed every later frame, and nothing was ACKed again (Review
-    // TLS-4). Callers check fits() before make_data(); a frame refused
-    // anyway now ends the connection.
+    // send() refuses a frame over the cap before the frame takes its
+    // sequence number (Session::stamp), so nothing reaches the wire, no
+    // number is spent and the connection stays usable (NKX014-R1). Before,
+    // make_data() had already used the number: the receiver NAKed every
+    // later frame (Review TLS-4), and the stopgap was to close the
+    // connection.
     CHECK(TcpTlsTransport::fits(0, TcpTlsTransport::kMaxPayload));
     CHECK(TcpTlsTransport::fits(16, TcpTlsTransport::kMaxPayload - 16));
     CHECK_FALSE(TcpTlsTransport::fits(0, TcpTlsTransport::kMaxPayload + 1));
@@ -1622,16 +1626,17 @@ TEST_CASE("an oversized DATA frame never leaves the two Sessions out of step",
     // A receiver driven by its Session, the way tls-recv is.
     server = std::async(std::launch::async, [&acceptor] {
         Seen r;
-        Session sess(1, FeatureSet{});
-        TcpTlsTransport srv = acceptor.accept(sess);
         try {
+            Session sess(1, FeatureSet{});
+            TcpTlsTransport srv = acceptor.accept(sess);
             while (auto f = srv.receive_blocking()) {
-                if (static_cast<FrameType>(f->header.type) == FrameType::DATA) {
+                const auto result = sess.on_receive(*f);
+                if (static_cast<FrameType>(f->header.type) == FrameType::DATA && result.accepted()) {
                     r.data_seqs.push_back(f->header.seq);
                 }
-                if (auto fb = sess.on_receive(*f)) {
-                    r.feedback.push_back(static_cast<FrameType>(fb->header.type));
-                    srv.send(*fb);
+                if (result.reply) {
+                    r.feedback.push_back(static_cast<FrameType>(result.reply->header.type));
+                    srv.send(*result.reply);
                 }
             }
             r.clean_close = true;
@@ -1643,24 +1648,18 @@ TEST_CASE("an oversized DATA frame never leaves the two Sessions out of step",
 
     Session sess(2, FeatureSet{});
     TcpTlsTransport client(sess, "127.0.0.1", port, client_config(ec));
-    // tls-send's order: a packet that does not fit gets no frame at all...
     Bytes too_big(TcpTlsTransport::kMaxPayload + 1, 0x11);
-    REQUIRE_FALSE(TcpTlsTransport::fits(0, too_big.size()));
-    // ... so the next packet is DATA seq 1, and the receiver ACKs it.
-    const Frame first = sess.make_data({}, Bytes{1, 2});
-    CHECK(first.header.seq == 1);
-    client.send(first);
+    CHECK_THROWS_AS(client.send(sess.make_data({}, std::move(too_big))), std::length_error);
+    REQUIRE(client.is_open());
+
+    // The next packet goes out as DATA seq 1, and the receiver ACKs it.
+    CHECK(client.send(sess.make_data({}, Bytes{1, 2})) == 1);
     auto ack = client.receive_blocking();
     REQUIRE(ack.has_value());
     REQUIRE(static_cast<FrameType>(ack->header.type) == FrameType::ACK);
+    REQUIRE(ack->ack.has_value());
     CHECK(ack->ack->ack_seq == 1);
-
-    // Refused after make_data() has used seq 2: the connection ends cleanly
-    // instead of carrying frames that the receiver can only NAK.
-    CHECK_THROWS_AS(client.send(sess.make_data({}, std::move(too_big))), std::length_error);
-    CHECK_FALSE(client.is_open());
-    CHECK_THROWS(client.send(sess.make_data({}, Bytes{3})));
-    client.close();  // a no-op unless the refusal left the connection open
+    client.close();
 
     REQUIRE(server.wait_for(10s) == std::future_status::ready);
     unblock.dismiss();

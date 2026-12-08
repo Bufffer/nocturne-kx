@@ -5,11 +5,13 @@
 #include <chrono>
 #include <cstdint>
 #include <functional>
+#include <new>
 #include <optional>
 #include <queue>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace nocturne {
@@ -37,7 +39,7 @@ struct FrameHeader {
     uint8_t type; // FrameType
     uint8_t flags; // reserved
     uint32_t session_id; // local session identifier
-    uint64_t seq; // sequence number
+    uint64_t seq; // sequence number: given when the frame is sent (Session::stamp); 0 for ACK/NAK
 };
 
 struct NegotiatePayload {
@@ -65,6 +67,12 @@ inline void write_u32(Bytes& out, uint32_t v){ out.push_back((uint8_t)(v&0xFF));
 inline void write_u64(Bytes& out, uint64_t v){ for(int i=0;i<8;i++) out.push_back((uint8_t)((v>>(8*i))&0xFF)); }
 [[nodiscard]] inline uint32_t read_u32(const uint8_t* p){ return (uint32_t)p[0] | ((uint32_t)p[1]<<8) | ((uint32_t)p[2]<<16) | ((uint32_t)p[3]<<24); }
 [[nodiscard]] inline uint64_t read_u64(const uint8_t* p){ uint64_t v=0; for(int i=0;i<8;i++) v |= (uint64_t)p[i] << (8*i); return v; }
+inline void store_u64(uint8_t* p, uint64_t v){ for(int i=0;i<8;i++) p[i] = (uint8_t)((v>>(8*i))&0xFF); }
+
+// A serialized frame starts with its FrameHeader: type, flags, session id,
+// then the sequence number.
+inline constexpr std::size_t kFrameHeaderSize = 1 + 1 + 4 + 8;
+inline constexpr std::size_t kFrameSeqOffset = 1 + 1 + 4;
 
 [[nodiscard]] inline Bytes serialize_features(const FeatureSet& f){ Bytes b; b.reserve(4); b.push_back((uint8_t)(f.version & 0xFF)); b.push_back((uint8_t)((f.version>>8)&0xFF)); b.push_back((uint8_t)f.supports_ratchet); b.push_back((uint8_t)f.supports_signatures); return b; }
 [[nodiscard]] inline FeatureSet parse_features(const Bytes& b){ if (b.size()!=4) throw std::runtime_error("feat size"); FeatureSet f{}; f.version = (uint16_t)(b[0] | (b[1]<<8)); f.supports_ratchet = b[2]!=0; f.supports_signatures = b[3]!=0; return f; }
@@ -166,6 +174,21 @@ struct ReceiveResult {
     [[nodiscard]] bool accepted() const noexcept { return verdict == Verdict::Accept; }
 };
 
+// Sequencing and retry state of one connection.
+//
+// A Session belongs to exactly one connection: it numbers this side's DATA,
+// NEGOTIATE and CLOSE frames from 1 and expects the peer's from 1. Give each
+// connection a fresh Session. One kept across a reconnect starts the new
+// connection mid-sequence, and the peer's fresh Session refuses every frame
+// as skipping ahead.
+//
+// A frame takes its number when a transport commits it to the wire
+// (stamp()), not when make_* builds it, so a frame that is never sent, or
+// that send() refuses, leaves no gap, and frames may be sent in any order.
+// Every send is a new frame: resends come from due_retries(). ACK and NAK
+// frames carry no number.
+//
+// Not thread-safe: use a Session from one thread at a time.
 class Session {
 public:
     /// Sends of one DATA frame, the first one included, before the retry
@@ -189,16 +212,46 @@ public:
     /// because it was full, or dropped after kMaxAttempts sends.
     [[nodiscard]] uint64_t dropped_retries() const noexcept { return dropped_retries_; }
 
-    // Build frames
-    Frame make_negotiate() { Frame f{}; f.header={ (uint8_t)FrameType::NEGOTIATE, 0, id_, next_seq_++}; f.negotiate = NegotiatePayload{local_}; return f; }
+    // Build frames. They carry no sequence number (0): a transport gives a
+    // DATA, NEGOTIATE or CLOSE frame its number when it sends it (stamp()).
+    // ACK and NAK frames are outside the sequence and keep 0.
+    Frame make_negotiate() const { Frame f{}; f.header={ (uint8_t)FrameType::NEGOTIATE, 0, id_, 0}; f.negotiate = NegotiatePayload{local_}; return f; }
     // Sink parameters: pass rvalues (std::move) to hand the buffers over
     // without copying them.
-    Frame make_data(Bytes aad, Bytes ciphertext) { Frame f{}; f.header={ (uint8_t)FrameType::DATA, 0, id_, next_seq_++}; f.data = DataPayload{std::move(ciphertext), std::move(aad)}; return f; }
-    // ACK and NAK frames are outside the sequence: they take no number and
-    // carry 0.
+    Frame make_data(Bytes aad, Bytes ciphertext) const { Frame f{}; f.header={ (uint8_t)FrameType::DATA, 0, id_, 0}; f.data = DataPayload{std::move(ciphertext), std::move(aad)}; return f; }
     Frame make_ack(uint64_t ack_seq) const { Frame f{}; f.header={ (uint8_t)FrameType::ACK, 0, id_, 0}; f.ack = AckPayload{ack_seq}; return f; }
     Frame make_nak(uint64_t nak_seq) const { Frame f{}; f.header={ (uint8_t)FrameType::NAK, 0, id_, 0}; f.nak = NakPayload{nak_seq}; return f; }
-    Frame make_close() { Frame f{}; f.header={ (uint8_t)FrameType::CLOSE, 0, id_, next_seq_++}; return f; }
+    Frame make_close() const { Frame f{}; f.header={ (uint8_t)FrameType::CLOSE, 0, id_, 0}; return f; }
+
+    // Gives the frame serialized in @p wire, after @p headroom bytes (the
+    // headroom passed to serialize_frame), this side's next sequence number,
+    // writes it into the frame's header and returns it. An ACK or NAK takes
+    // no number: it goes out with 0, and 0 is returned.
+    //
+    // A transport calls this once nothing but the write itself can refuse
+    // the frame, right before writing it, so the numbers follow the order
+    // frames go on the wire. A NEGOTIATE or CLOSE is never resent, and a
+    // DATA frame only while the retry queue holds it, so a numbered frame
+    // the peer never receives can block this direction for good.
+    //
+    // @throws std::invalid_argument, before taking a number, unless @p wire
+    //         holds a frame header of a known type after @p headroom.
+    uint64_t stamp(Bytes& wire, std::size_t headroom = 0) {
+        if (wire.size() < kFrameHeaderSize || headroom > wire.size() - kFrameHeaderSize) {
+            throw std::invalid_argument("Session::stamp: no frame header after the headroom");
+        }
+        uint64_t seq = 0;
+        switch ((FrameType)wire[headroom]) {
+            case FrameType::NEGOTIATE:
+            case FrameType::DATA:
+            case FrameType::CLOSE: seq = next_seq_++; break;
+            case FrameType::ACK:
+            case FrameType::NAK: break;
+            default: throw std::invalid_argument("Session::stamp: unknown frame type");
+        }
+        store_u64(&wire[headroom + kFrameSeqOffset], seq);
+        return seq;
+    }
 
     // Sequence check for an incoming frame. DATA, NEGOTIATE and CLOSE frames
     // are sequenced: only the next one is accepted. The caller delivers
@@ -239,21 +292,16 @@ public:
         }
     }
 
-    // Reliability: track a sent DATA frame for retry. @p raw is a sink:
-    // callers that no longer need the bytes should std::move them in. A
-    // frame that does not fit in the queue is not kept; dropped_retries()
-    // counts it.
-    void track_sent(const Frame& f, Bytes raw) {
-        if ((FrameType)f.header.type != FrameType::DATA) return;
-        // retry_bytes_ never exceeds kMaxPendingBytes, so this cannot wrap.
-        if (retries_.size() >= kMaxPendingFrames || raw.size() > kMaxPendingBytes - retry_bytes_) {
-            ++dropped_retries_;
-            return;
-        }
-        const std::size_t n = raw.size();
-        retries_.push_back(RetryEntry{f.header.seq, std::move(raw), std::chrono::steady_clock::now(), 1});
-        retry_bytes_ += n;
-    }
+    // Reliability: keeps a sent DATA frame for retry. @p wire holds the
+    // frame as stamp() left it, after @p headroom bytes; the queue keeps the
+    // whole buffer, as it went on the wire, under the number stamp() gave
+    // it. Other frame types are not kept. The const overload copies the
+    // bytes, and only once the queue has admitted the frame; the rvalue
+    // overload moves the buffer in when it keeps it. A DATA frame the queue
+    // cannot keep (no room left, or no memory for it) is still sent but
+    // never retried, and dropped_retries() counts it.
+    void track_sent(const Bytes& wire, std::size_t headroom = 0) noexcept { keep_for_retry(wire, headroom); }
+    void track_sent(Bytes&& wire, std::size_t headroom = 0) noexcept { keep_for_retry(std::move(wire), headroom); }
 
     // On ACK/NAK
     void handle_feedback(const Frame& f) {
@@ -299,6 +347,32 @@ public:
     }
 
 private:
+    // track_sent for both overloads: Buffer is const Bytes& (copied) or
+    // Bytes (moved). The copy or move is made only for an admitted frame.
+    template <class Buffer>
+    void keep_for_retry(Buffer&& wire, std::size_t headroom) noexcept {
+        if (wire.size() < kFrameHeaderSize || headroom > wire.size() - kFrameHeaderSize ||
+            (FrameType)wire[headroom] != FrameType::DATA) {
+            return;
+        }
+        const std::size_t n = wire.size();
+        // retry_bytes_ never exceeds kMaxPendingBytes, so this cannot wrap.
+        if (retries_.size() >= kMaxPendingFrames || n > kMaxPendingBytes - retry_bytes_) {
+            ++dropped_retries_;
+            return;
+        }
+        const uint64_t seq = read_u64(&wire[headroom + kFrameSeqOffset]);
+        try {
+            retries_.push_back(RetryEntry{seq, Bytes(std::forward<Buffer>(wire)),
+                                          std::chrono::steady_clock::now(), 1});
+        } catch (const std::bad_alloc&) {
+            // The frame goes out anyway; only its retry is lost.
+            ++dropped_retries_;
+            return;
+        }
+        retry_bytes_ += n;
+    }
+
     uint32_t id_;
     FeatureSet local_{};
     std::optional<FeatureSet> negotiated_{};
@@ -320,14 +394,24 @@ public:
 
     void set_on_data(std::function<void(const DataPayload&)> cb){ on_data_ = std::move(cb); }
 
-    // Send a frame; internally will track for retry and deliver to peer if set
-    void send(const Frame& f){
+    // Sends a frame to the peer: numbers it (Session::stamp), keeps a DATA
+    // frame for retry, then delivers it. Returns the number it went out
+    // with; 0 for an ACK or NAK.
+    //
+    // @throws std::logic_error without a peer, before the frame takes a
+    //         number: nothing would carry it, and a numbered frame that never
+    //         arrives leaves a gap that a NEGOTIATE or CLOSE, which are never
+    //         resent, could not fill.
+    uint64_t send(const Frame& f){
+        if (!peer_) throw std::logic_error("MemoryTransport::send without a peer");
         auto raw = serialize_frame(f);
-        // One copy is unavoidable here: the retry queue keeps its own bytes,
-        // and the frame must be tracked before delivery, because the peer can
-        // ACK it synchronously from inside receive().
-        sess_.track_sent(f, raw);
-        if (peer_) peer_->receive(raw);
+        const uint64_t seq = sess_.stamp(raw);
+        // Tracked before delivery, because the peer can ACK the frame
+        // synchronously from inside receive(). The retry queue needs its own
+        // bytes, so it copies them, but only if it keeps the frame.
+        sess_.track_sent(raw);
+        peer_->receive(raw);
+        return seq;
     }
 
     void receive(const Bytes& raw){

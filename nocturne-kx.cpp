@@ -829,7 +829,6 @@ int main(int argc, char** argv) {
             return 2;
 #else
             using nocturne::transport::FeatureSet;
-            using nocturne::transport::Frame;
             using nocturne::transport::FrameType;
             using nocturne::transport::Session;
             using nocturne::transport::tls::TlsAcceptor;
@@ -890,8 +889,8 @@ int main(int argc, char** argv) {
                 Session sess(1, FeatureSet{});
                 TcpTlsTransport t(sess, host, port, cfg);
                 const std::size_t pkt_size = pkt.size();
-                Frame df = sess.make_data(/*aad=*/{}, std::move(pkt));
-                t.send(df);
+                // The frame takes its sequence number when send() writes it.
+                const uint64_t seq = t.send(sess.make_data(/*aad=*/{}, std::move(pkt)));
 
                 // Wait for the receiver's ACK before declaring success.
                 for (;;) {
@@ -899,7 +898,7 @@ int main(int argc, char** argv) {
                     if (!fr) throw std::runtime_error("peer closed before acknowledging packet");
                     if (static_cast<FrameType>(fr->header.type) == FrameType::ACK) {
                         sess.handle_feedback(*fr);
-                        if (fr->ack->ack_seq >= df.header.seq) break;
+                        if (fr->ack->ack_seq >= seq) break;
                     } else if (static_cast<FrameType>(fr->header.type) == FrameType::NAK) {
                         throw std::runtime_error("receiver NAKed packet (seq " +
                                                  std::to_string(fr->nak->nak_seq) + ")");
@@ -910,7 +909,7 @@ int main(int argc, char** argv) {
                 std::cout << "Sent " << pkt_size << " byte packet to " << host
                           << ":" << port << " (TLS 1.3"
                           << (insecure_skip_verify ? ", server NOT verified" : "")
-                          << ", ACK seq " << df.header.seq << ")\n";
+                          << ", ACK seq " << seq << ")\n";
                 return 0;
             }
 

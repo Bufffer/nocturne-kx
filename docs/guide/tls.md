@@ -129,6 +129,11 @@ that ciphertext is independent of transport.
   that skips ahead is never delivered. `ACK` and `NAK` frames are
   feedback outside the sequence: they carry `seq=0`, are applied whenever
   they arrive, and are never answered.
+- A frame takes its sequence number when it is sent, not when
+  `Session::make_*` builds it: `TcpTlsTransport::send` numbers the frame
+  just before writing it and returns that number, so a frame it refuses
+  with `std::length_error` leaves no gap. A `Session` serves one
+  connection; give each connection a fresh one (`tls-recv` does).
 - Certificates are loaded from disk per invocation; no global state
   is shared across runs.
 - Without `--ca`, OpenSSL's default store is the system trust store on
