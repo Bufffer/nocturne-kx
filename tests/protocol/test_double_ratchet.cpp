@@ -17,6 +17,8 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 #include <sodium.h>
@@ -72,7 +74,33 @@ void require_rejected(DoubleRatchet& r, const RatchetMessage& m, const Bytes& ad
     REQUIRE(snapshot(r) == before);
 }
 
+// get_state() returned a snapshot until 9d920f7. The live view is named
+// state(), so a stale `const auto& s = dr.get_state();` fails to compile
+// instead of silently aliasing the session (NKX-AUD-030-R6).
+template <typename T>
+concept HasGetState = requires(const T& t) { t.get_state(); };
+static_assert(!HasGetState<DoubleRatchet>);
+static_assert(std::is_same_v<decltype(std::declval<const DoubleRatchet&>().state()),
+                             const nocturne::RatchetState&>);
+
 }  // namespace
+
+TEST_CASE("DR: state() is a live view and state().clone() a snapshot", "[dr]") {
+    init_sodium();
+    auto p = make_peers();
+    const nocturne::RatchetState& live = p.bob.state();
+    const nocturne::RatchetState before = p.bob.state().clone();
+    REQUIRE_FALSE(before.has_recv_chain);
+    REQUIRE(before.recv_message_count == 0);
+
+    REQUIRE(p.bob.decrypt_message(p.alice.encrypt_message(text("m"))) == text("m"));
+    // The view shows the session as it is now; the snapshot does not move.
+    CHECK(live.has_recv_chain);
+    CHECK(live.recv_message_count == 1);
+    CHECK(&live == &p.bob.state());
+    CHECK_FALSE(before.has_recv_chain);
+    CHECK(before.recv_message_count == 0);
+}
 
 TEST_CASE("DR: basic bidirectional conversation", "[dr][e2e]") {
     init_sodium();
@@ -125,8 +153,8 @@ TEST_CASE("DR: the two directions use independent chains", "[dr][security]") {
     auto b0 = p.bob.encrypt_message(text("b0"));
     REQUIRE(p.alice.decrypt_message(b0) == text("b0"));
 
-    const auto& sa = p.alice.get_state();
-    const auto& sb = p.bob.get_state();
+    const auto& sa = p.alice.state();
+    const auto& sb = p.bob.state();
     // Alice's receiving chain is Bob's sending chain ...
     REQUIRE(sa.recv_chain_key == sb.send_chain_key);
     // ... and no chain key is shared across directions.

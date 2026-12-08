@@ -307,10 +307,10 @@ TEST_CASE("RatchetState: a move leaves a fresh state; clone() is a deep copy", "
     REQUIRE(bob.decrypt_message(alice.encrypt_message(Bytes{2})) == Bytes{2});
     REQUIRE(bob.get_skipped_message_count() == 2);
 
-    nocturne::RatchetState copy = bob.get_state().clone();
-    CHECK(copy.root_key == bob.get_state().root_key);
+    nocturne::RatchetState copy = bob.state().clone();
+    CHECK(copy.root_key == bob.state().root_key);
     REQUIRE(copy.skipped_message_keys.size() == 2);
-    CHECK(copy.skipped_message_keys[1].message_key == bob.get_state().skipped_message_keys[1].message_key);
+    CHECK(copy.skipped_message_keys[1].message_key == bob.state().skipped_message_keys[1].message_key);
 
     nocturne::RatchetState moved{std::move(copy)};
     // The source is now exactly a default-constructed state.
@@ -334,7 +334,7 @@ TEST_CASE("RatchetState: a move leaves a fresh state; clone() is a deep copy", "
     CHECK(restored.decrypt_message(m1) == Bytes{1});
 
     // set_state() takes the state over as well.
-    nocturne::RatchetState next = restored.get_state().clone();
+    nocturne::RatchetState next = restored.state().clone();
     bob.set_state(std::move(next));
     CHECK_FALSE(next.is_initialized);
     CHECK(bob.serialize_state() == restored.serialize_state());

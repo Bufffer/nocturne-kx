@@ -355,10 +355,15 @@ public:
                                          const std::vector<uint8_t>& associated_data = {});
 
     // State management
-    /// The live state, by reference: no copy of the secrets. Valid until
-    /// this session is modified or destroyed; get_state().clone() makes a
-    /// snapshot.
-    const RatchetState& get_state() const noexcept;
+    /// The live state, by reference: no copy of the secrets. The reference
+    /// aliases this session's state, so what it shows changes with every
+    /// operation on the session (encrypt, decrypt, set_state, reset, being
+    /// moved from); it stays valid for the session's lifetime.
+    /// state().clone() makes a snapshot. Until 9d920f7 the accessor was
+    /// get_state() and returned a snapshot; the new name makes a stale
+    /// `const auto& s = dr.get_state();` fail to compile instead of
+    /// silently becoming an alias (NKX-AUD-030-R6).
+    const RatchetState& state() const noexcept;
     /// Replace the state; @p state is left wiped.
     void set_state(RatchetState&& state) noexcept;
 
@@ -509,7 +514,7 @@ inline void DoubleRatchet::reset() {
     state_ = RatchetState{};
 }
 
-inline const RatchetState& DoubleRatchet::get_state() const noexcept {
+inline const RatchetState& DoubleRatchet::state() const noexcept {
     return state_;
 }
 
@@ -1074,7 +1079,7 @@ RatchetSessionManager::list_sessions() const {
         info.message_count = 0; // tracked at higher layers if needed
         info.last_activity = std::chrono::system_clock::now();
         if (dr) {
-            const RatchetState& state = dr->get_state();
+            const RatchetState& state = dr->state();
             if (state.dh_remote_public_key.has_value()) {
                 info.remote_public_key = *state.dh_remote_public_key;
             } else {
@@ -1097,7 +1102,7 @@ RatchetSessionManager::get_session_info(const std::string& session_id) const {
     info.message_count = 0;
     info.last_activity = std::chrono::system_clock::now();
     if (it->second) {
-        const RatchetState& state = it->second->get_state();
+        const RatchetState& state = it->second->state();
         if (state.dh_remote_public_key.has_value()) {
             info.remote_public_key = *state.dh_remote_public_key;
         } else {
