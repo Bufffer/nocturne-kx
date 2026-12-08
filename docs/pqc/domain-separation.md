@@ -1,6 +1,6 @@
 ---
 title: Domain separation
-description: Why every KDF in Nocturne-KX is labelled, and how the protocol version stays distinct from the wire version.
+description: Why every KDF in Nocturne-KX is labelled, and how the hybrid KEM ciphertext version stays distinct from the packet version.
 ---
 
 # Domain separation
@@ -57,8 +57,9 @@ That sounds benign until you realise:
 
 By labelling every KDF call, the protocol promises that **the only
 way two outputs are equal is if both inputs and labels are equal**.
-Future revisions that change the combiner must change the label too,
-making the break loud rather than silent.
+Future revisions that change the combiner must change the label and the
+ciphertext version byte too; the version byte is what makes the break
+loud (a clear rejection) rather than silent.
 
 ## The bug this almost caused
 
@@ -83,9 +84,15 @@ Bump the hybrid KEM's `CIPHERTEXT_VERSION` and its combiner label when:
 - The combiner construction changes.
 - The combiner inputs change (e.g. adding HQC alongside ML-KEM).
 
-Bump `PROTOCOL_VERSION` when:
+Give the AEAD key derivation a new label (it is `nocturne-kem-tx-v4`
+for the KEM modes and `nocturne-tx-v3` for X25519; the next KEM label
+would be `nocturne-kem-tx-v5`) when:
 
 - The AEAD key derivation function changes.
+
+A new label alone breaks silently: an old peer still parses the packets
+and fails with a bare `AeadAuthFailed`. Bump the packet `ver` byte as
+well so that old peers refuse the packets with `PacketUnknownVersion`.
 
 Bump the packet `ver` byte when:
 
@@ -93,8 +100,13 @@ Bump the packet `ver` byte when:
 - A flag's meaning changes.
 - A field's encoding (LE → BE, fixed → varint) changes.
 
-The two are independent; both can land in the same release without
-collision.
+The hybrid KEM ciphertext version and the packet `ver` byte are
+independent; both can change in the same release without collision.
+
+`pqc::PROTOCOL_VERSION` is not on this list. It is neither transmitted
+nor bound into any key: only `MLKEMWrapper::encapsulate` copies it into
+the in-memory `KEMCiphertext::version`, which nothing reads. Bumping it
+changes nothing.
 
 ## Verifying domain separation
 
