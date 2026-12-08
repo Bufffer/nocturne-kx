@@ -63,7 +63,7 @@ continues the chain from it.
 Global options go **after** the subcommand name.
 
 `--audit-worm-dir` writes each record to
-`&lt;dir&gt;/&lt;ts&gt;-&lt;first 16 hex of hash&gt;.json` and clears the
+`<dir>/<ts>-<first 16 hex of hash>.json` and clears the
 file's owner-write bit. That is not write-once storage: the owner can set
 the bit again and change or delete the file. For immutability, point it
 at storage that enforces it (S3 Object Lock, an append-only mount) or

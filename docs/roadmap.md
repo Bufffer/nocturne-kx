@@ -51,12 +51,12 @@ in `memory/roadmap.md`; this page summarises what's reached `main`.
 
 Wire format, KDF, AEAD, signing, KEM, HSM, audit, replay all
 extracted to `src/protocol/`, `src/pqc/`, `src/hsm/`,
-`src/security/` modules. `Result&lt;T&gt;` / `BytesView` foundations
+`src/security/` modules. `Result<T>` / `BytesView` foundations
 introduced.
 
 ### P6: Code-quality series (June 2026)
 
-- **P6.1a/b** `Result&lt;T&gt;` migration across protocol + messaging.
+- **P6.1a/b** `Result<T>` migration across protocol + messaging.
 - **P6.2** `inline constexpr` instead of macros.
 - **P6.3** `BytesView` everywhere ptr+size used to live.
 - **P6.4** Compile-time wire invariants (`static_assert`).

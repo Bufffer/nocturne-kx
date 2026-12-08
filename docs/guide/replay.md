@@ -84,7 +84,7 @@ different key prefixes and never share a counter.
   associated data, under `BLAKE2b-256(key = "replaydb-enc", mac_key)`.
   Without the MAC key nobody can forge or edit a DB.
 
-Writes go to `&lt;path&gt;.tmp`, which is then renamed over the DB. There
+Writes go to `<path>.tmp`, which is then renamed over the DB. There
 is no `fsync`, and if the rename fails the old DB is deleted before a
 second rename, so a crash or power loss at the wrong moment can still
 leave a missing, empty or older DB (NKX-AUD-005). A missing DB is refused
@@ -104,7 +104,7 @@ packet accepted since that copy becomes acceptable again.
 ```
 
 Despite its name, the option takes a **plain file**: an 8-byte
-little-endian copy of the DB version, written (via `&lt;file&gt;.tmp` and
+little-endian copy of the DB version, written (via `<file>.tmp` and
 a rename) after every DB write. Opening a DB whose version is below the
 file's value fails with "rollback detected"; `replay-db-init` refuses
 while the file shows earlier history. Nothing talks to a TPM. Whoever

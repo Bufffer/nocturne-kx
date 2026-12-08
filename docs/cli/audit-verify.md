@@ -20,7 +20,7 @@ nocturne-kx audit-verify <log-path> [--expect-signer <pk-file>]
 
 | Argument            | Description |
 |---------------------|-------------|
-| `&lt;log-path&gt;`        | JSONL file written by `--audit-log`. |
+| `<log-path>`        | JSONL file written by `--audit-log`. |
 | `--expect-signer`   | Optional 32-byte Ed25519 public key file. With it, every record must carry a signature by this key; unsigned records and other keys are errors. Without it, a signed record is checked against the `pub` key it carries itself. |
 
 ## Examples
@@ -92,6 +92,6 @@ It reads only the CLI's inline format. The separate
 | Code | Meaning |
 |------|---------|
 | 0    | Every record verified (and matched `--expect-signer`, if given). |
-| 1    | Missing `&lt;log-path&gt;` or unknown argument. |
+| 1    | Missing `<log-path>` or unknown argument. |
 | 2    | `--expect-signer` file missing or not 32 bytes. |
 | 3    | Verification failed, or the log file could not be opened. |

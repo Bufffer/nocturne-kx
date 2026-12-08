@@ -19,7 +19,7 @@ nocturne-kx gen-receiver <outdir> [--kem x25519|hybrid|mlkem]
 
 | Argument | Default  | Description |
 |----------|----------|-------------|
-| `&lt;outdir&gt;` | required | Directory the key files are written to. Created if missing. |
+| `<outdir>` | required | Directory the key files are written to. Created if missing. |
 | `--kem`    | `x25519` | KEM algorithm. See [KEM modes](../pqc/kem). |
 
 ## Output files

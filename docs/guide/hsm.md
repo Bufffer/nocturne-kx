@@ -14,7 +14,7 @@ with a URI:
 | URI                          | Backend                | Use case             |
 |------------------------------|------------------------|----------------------|
 | `file:///path/to/sk.bin`     | `FileHSM`              | Development only: the key is a file |
-| `hsm://&lt;token_label&gt;:&lt;key_label&gt;` | `PKCS11HSM` adapter   | PKCS#11 token (tested with SoftHSM2 only) |
+| `hsm://<token_label>:<key_label>` | `PKCS11HSM` adapter   | PKCS#11 token (tested with SoftHSM2 only) |
 
 `FileHSM` accepts both raw 64 B Ed25519 secret keys and the encrypted
 `NCHSM2` format (Argon2id-derived AEAD). The CLI takes its passphrase

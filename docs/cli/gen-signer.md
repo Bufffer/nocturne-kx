@@ -19,7 +19,7 @@ nocturne-kx gen-signer <outdir> [--sig-type ed25519|hybrid|mldsa]
 
 | Argument     | Default   | Description |
 |--------------|-----------|-------------|
-| `&lt;outdir&gt;`   | required  | Directory the key files are written to. Created if missing. |
+| `<outdir>`   | required  | Directory the key files are written to. Created if missing. |
 | `--sig-type` | `ed25519` | Signature algorithm. See [Signature modes](../pqc/signatures). |
 
 ## Output files

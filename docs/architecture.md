@@ -28,11 +28,11 @@ after the packet authenticates. It writes no audit-log entry.
 |--------------------------------------|-----------------------------------------------------------------------------------|
 | `nocturne-kx.cpp`                    | CLI dispatch: argument parsing, `usage()`, one handler per subcommand.             |
 | `src/hsm/inline/`                    | The CLI's `HSMInterface`, `FileHSM` (key file) and `PKCS11HSM` adapter.            |
-| `src/core/result.hpp` · `error.hpp`  | `Result&lt;T&gt;` + typed `ErrorCode`, wire/SIEM contract; numbers are stable.          |
+| `src/core/result.hpp` · `error.hpp`  | `Result<T>` + typed `ErrorCode`, wire/SIEM contract; numbers are stable.          |
 | `src/core/byte_span.hpp`             | `BytesView` / `MutableBytesView` (ptr+size collapsed via P6.3).                   |
 | `src/protocol/packet.{hpp,cpp}`      | v4 wire format. Compile-time sanity checks via `static_assert`.                   |
 | `src/protocol/messaging.{hpp,cpp}`   | `encrypt_packet`, `decrypt_packet`, `*_kem` siblings. Single point of policy.     |
-| `src/protocol/{kdf,aead,signing}.hpp`| Tight wrappers over libsodium primitives. All return `Result&lt;T&gt;`.                  |
+| `src/protocol/{kdf,aead,signing}.hpp`| Tight wrappers over libsodium primitives. All return `Result<T>`.                  |
 | `src/pqc/kem/`                       | `KEMInterface` + `KEMFactory` + `HybridKEM` + ML-KEM-1024 wrapper.                  |
 | `src/pqc/sig/`                       | `SignatureScheme` + `SignatureFactory` + `HybridSig` + ML-DSA-87 wrapper.          |
 | `src/hsm/hsm_interface.hpp`          | Enterprise `nocturne::hsm::HSMInterface`: rotation, audit, policy.                |
