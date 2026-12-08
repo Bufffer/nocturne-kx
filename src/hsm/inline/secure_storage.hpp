@@ -25,21 +25,22 @@
 ///   Pure function, no shared state. Concurrent calls with disjoint
 ///   inputs are safe.
 /// @par Exception safety
-///   Strong. Throws std::runtime_error with a concrete diagnostic on
-///   format / size / decryption failure; the caller's state is
-///   unchanged on the throwing path.
+///   Throws std::runtime_error with a concrete diagnostic on format /
+///   size / decryption failure. The key derived from the passphrase is
+///   wiped on every path, and the output buffer then holds no key.
 
 #pragma once
 
-#include <array>
+#include "../../security/inline/memory_protection.hpp"
+
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <vector>
 
 #include <sodium.h>
 
@@ -48,46 +49,45 @@ namespace filehsm_secure_storage {
 inline constexpr const char* MAGIC     = "NCHSM2";
 inline constexpr std::size_t MAGIC_LEN = 6;
 inline constexpr std::size_t SALT_LEN  = 16;
+static_assert(SALT_LEN == crypto_pwhash_SALTBYTES);
 
 /// @brief Recognize the magic header.
-[[nodiscard]] inline bool looks_encrypted(const std::vector<std::uint8_t>& blob) noexcept {
+[[nodiscard]] inline bool looks_encrypted(std::span<const std::uint8_t> blob) noexcept {
     return blob.size() > MAGIC_LEN
         && std::memcmp(blob.data(), MAGIC, MAGIC_LEN) == 0;
 }
 
-/// @brief Decrypt a passphrase-protected Ed25519 SK blob.
+/// @brief Decrypt a passphrase-protected Ed25519 SK blob straight into
+///        @p sk_out, so that no other copy of the key is made
+///        (NKX-AUD-017(d), Review CLI-1 / XC-2).
 ///
-/// @param blob       Raw bytes (output of @c read_all on the key file).
+/// @param blob       The key file's bytes.
+/// @param sk_out     Where the 64-byte SK goes, typically guarded memory.
 /// @param passphrase The passphrase, read only during the call. When it is
 ///                   absent, the `NOCTURNE_HSM_PASSPHRASE` environment
 ///                   variable is used instead.
-/// @return     std::nullopt if @p blob is unrecognized (not passphrase-
-///             encrypted); a populated 64-byte SK on success.
+/// @return     false if @p blob is unrecognized (not passphrase-encrypted;
+///             @p sk_out is then untouched); true once @p sk_out holds the
+///             key.
 /// @par Pre  If passphrase encryption is in use, a non-empty passphrase
 ///           comes from @p passphrase or from the environment variable.
-[[nodiscard]] inline std::optional<std::array<std::uint8_t, crypto_sign_SECRETKEYBYTES>>
-decrypt_sk_with_passphrase(const std::vector<std::uint8_t>& blob,
-                           std::optional<std::string_view>  passphrase = std::nullopt)
+/// @par Exception safety: Throws std::runtime_error; @p sk_out then holds
+///                        no key material.
+[[nodiscard]] inline bool
+decrypt_sk_with_passphrase(std::span<const std::uint8_t>                       blob,
+                           std::span<std::uint8_t, crypto_sign_SECRETKEYBYTES> sk_out,
+                           std::optional<std::string_view>                     passphrase = std::nullopt)
 {
-    if (!looks_encrypted(blob)) return std::nullopt;
+    if (!looks_encrypted(blob)) return false;
 
-    const std::uint8_t* p   = blob.data() + MAGIC_LEN;
-    std::size_t         rem = blob.size() - MAGIC_LEN;
-    if (rem < SALT_LEN
-            + crypto_aead_xchacha20poly1305_ietf_NPUBBYTES
-            + crypto_aead_xchacha20poly1305_ietf_ABYTES) {
+    constexpr std::size_t kNonceLen = crypto_aead_xchacha20poly1305_ietf_NPUBBYTES;
+    const auto            body      = blob.subspan(MAGIC_LEN);
+    if (body.size() < SALT_LEN + kNonceLen + crypto_aead_xchacha20poly1305_ietf_ABYTES) {
         throw std::runtime_error{"FileHSM: encrypted blob truncated"};
     }
-
-    std::array<std::uint8_t, SALT_LEN> salt{};
-    std::memcpy(salt.data(), p, SALT_LEN);
-    p += SALT_LEN;  rem -= SALT_LEN;
-
-    std::array<std::uint8_t, crypto_aead_xchacha20poly1305_ietf_NPUBBYTES> npub{};
-    std::memcpy(npub.data(), p, npub.size());
-    p += npub.size();  rem -= npub.size();
-
-    std::vector<std::uint8_t> ct(p, p + rem);
+    const auto salt = body.first(SALT_LEN);
+    const auto npub = body.subspan(SALT_LEN, kNonceLen);
+    const auto ct   = body.subspan(SALT_LEN + kNonceLen);
 
     // An explicit passphrase wins; the environment variable is only the
     // fallback for operators who set it themselves.
@@ -103,8 +103,16 @@ decrypt_sk_with_passphrase(const std::vector<std::uint8_t>& blob,
             "(use --hsm-pass-file or set NOCTURNE_HSM_PASSPHRASE)"};
     }
 
-    std::array<std::uint8_t, crypto_aead_xchacha20poly1305_ietf_KEYBYTES> k{};
-    if (crypto_pwhash(k.data(), k.size(),
+    // Checked before the costly derivation, which a malformed file never needs.
+    if (ct.size() != crypto_sign_SECRETKEYBYTES
+                     + crypto_aead_xchacha20poly1305_ietf_ABYTES) {
+        throw std::runtime_error{"FileHSM: encrypted payload size invalid"};
+    }
+
+    // The derived key opens the file without the passphrase: it lives in
+    // guarded memory, which is wiped on every path out of this function.
+    memory_protection::SecureMemory<std::uint8_t> key{crypto_aead_xchacha20poly1305_ietf_KEYBYTES};
+    if (crypto_pwhash(key.get(), key.size(),
                       pass.data(), pass.size(),
                       salt.data(),
                       crypto_pwhash_OPSLIMIT_INTERACTIVE,
@@ -113,24 +121,20 @@ decrypt_sk_with_passphrase(const std::vector<std::uint8_t>& blob,
         throw std::runtime_error{"FileHSM: key derivation failed"};
     }
 
-    if (ct.size() != crypto_sign_SECRETKEYBYTES
-                     + crypto_aead_xchacha20poly1305_ietf_ABYTES) {
-        throw std::runtime_error{"FileHSM: encrypted payload size invalid"};
-    }
-
-    std::array<std::uint8_t, crypto_sign_SECRETKEYBYTES> sk{};
     unsigned long long pt_len = 0;
     if (crypto_aead_xchacha20poly1305_ietf_decrypt(
-            sk.data(), &pt_len, nullptr,
+            sk_out.data(), &pt_len, nullptr,
             ct.data(), ct.size(),
             nullptr, 0,
-            npub.data(), k.data()) != 0) {
+            npub.data(), key.get()) != 0) {
+        sodium_memzero(sk_out.data(), sk_out.size());
         throw std::runtime_error{"FileHSM: decryption failed"};
     }
     if (pt_len != crypto_sign_SECRETKEYBYTES) {
+        sodium_memzero(sk_out.data(), sk_out.size());
         throw std::runtime_error{"FileHSM: decrypted length mismatch"};
     }
-    return sk;
+    return true;
 }
 
 }  // namespace filehsm_secure_storage

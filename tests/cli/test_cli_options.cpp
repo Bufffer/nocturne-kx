@@ -193,6 +193,60 @@ TEST_CASE("FileHSM opens an NCHSM2 key with a passphrase passed in-process",
     }
 }
 
+TEST_CASE("an NCHSM2 key is decrypted straight into the caller's buffer",
+          "[cli][passphrase][secrets]") {
+    namespace ss = filehsm_secure_storage;
+    nocturne::check_sodium();
+    using Sk = std::array<std::uint8_t, crypto_sign_SECRETKEYBYTES>;
+    std::array<std::uint8_t, crypto_sign_PUBLICKEYBYTES> pk{};
+    Sk                                                   sk{};
+    REQUIRE(crypto_sign_keypair(pk.data(), sk.data()) == 0);
+    const auto blob = make_nchsm2(sk, "pw");
+    Sk         untouched{};
+    untouched.fill(0xEE);
+
+    Sk out = untouched;
+    INFO("a raw key is no envelope: nothing is decrypted, and the buffer is left alone");
+    CHECK_FALSE(ss::decrypt_sk_with_passphrase(sk, out, std::string_view{"pw"}));
+    CHECK(out == untouched);
+
+    CHECK(ss::decrypt_sk_with_passphrase(blob, out, std::string_view{"pw"}));
+    CHECK(out == sk);
+
+    out = untouched;
+    CHECK_THROWS_WITH(ss::decrypt_sk_with_passphrase(blob, out, std::string_view{"wrong"}),
+                      ContainsSubstring("decryption failed"));
+    CHECK(out == Sk{});  // No key material is left behind.
+
+    const std::vector<std::uint8_t> truncated(blob.begin(), blob.begin() + 30);
+    CHECK_THROWS_WITH(ss::decrypt_sk_with_passphrase(truncated, out, std::string_view{"pw"}),
+                      ContainsSubstring("truncated"));
+    sodium_memzero(sk.data(), sk.size());
+    sodium_memzero(out.data(), out.size());
+}
+
+TEST_CASE("FileHSM loads a raw 64-byte key and refuses other sizes", "[cli][secrets]") {
+    nocturne::check_sodium();
+    std::array<std::uint8_t, crypto_sign_PUBLICKEYBYTES> pk{};
+    std::array<std::uint8_t, crypto_sign_SECRETKEYBYTES> sk{};
+    REQUIRE(crypto_sign_keypair(pk.data(), sk.data()) == 0);
+    ScratchDir     dir;
+    const fs::path raw = dir.path() / "sender_ed25519_sk.bin";
+    write_text(raw, std::string_view{reinterpret_cast<const char*>(sk.data()), sk.size()});
+    sodium_memzero(sk.data(), sk.size());
+
+    FileHSM hsm{raw};
+    CHECK(hsm.get_public_key() == pk);
+
+    const fs::path odd = dir.path() / "odd.bin";
+    write_text(odd, std::string(crypto_sign_SECRETKEYBYTES + 1, 'k'));
+    CHECK_THROWS_WITH(FileHSM(odd), ContainsSubstring("size mismatch"));
+
+    const fs::path big = dir.path() / "big.bin";
+    write_text(big, std::string(4097, 'k'));
+    CHECK_THROWS_WITH(FileHSM(big), ContainsSubstring("exceeds the 4096-byte limit"));
+}
+
 TEST_CASE("--hsm-pass-file reads the first line of a file or of standard input",
           "[cli][passphrase]") {
     ScratchDir     dir;
