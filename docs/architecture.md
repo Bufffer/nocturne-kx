@@ -26,7 +26,8 @@ after the packet authenticates. It writes no audit-log entry.
 
 | Path                                 | Role                                                                              |
 |--------------------------------------|-----------------------------------------------------------------------------------|
-| `nocturne-kx.cpp`                    | CLI dispatch; inline `FileHSM` + `PKCS11HSM` adapters; `encrypt`/`decrypt` flow.   |
+| `nocturne-kx.cpp`                    | CLI dispatch: argument parsing, `usage()`, one handler per subcommand.             |
+| `src/hsm/inline/`                    | The CLI's `HSMInterface`, `FileHSM` (key file) and `PKCS11HSM` adapter.            |
 | `src/core/result.hpp` · `error.hpp`  | `Result&lt;T&gt;` + typed `ErrorCode`, wire/SIEM contract; numbers are stable.          |
 | `src/core/byte_span.hpp`             | `BytesView` / `MutableBytesView` (ptr+size collapsed via P6.3).                   |
 | `src/protocol/packet.{hpp,cpp}`      | v4 wire format. Compile-time sanity checks via `static_assert`.                   |
@@ -35,10 +36,10 @@ after the packet authenticates. It writes no audit-log entry.
 | `src/pqc/kem/`                       | `KEMInterface` + `KEMFactory` + `HybridKEM` + ML-KEM-1024 wrapper.                  |
 | `src/pqc/sig/`                       | `SignatureScheme` + `SignatureFactory` + `HybridSig` + ML-DSA-87 wrapper.          |
 | `src/hsm/hsm_interface.hpp`          | Enterprise `nocturne::hsm::HSMInterface`: rotation, audit, policy.                |
-| `src/hsm/pkcs11_hsm.hpp`             | Full OASIS PKCS#11 v2.40 `CK_FUNCTION_LIST` (P7.1).                                |
+| `src/hsm/pkcs11_hsm.hpp`             | PKCS#11 v2.40 `CK_FUNCTION_LIST` layout (P7.1); Ed25519 keygen/sign via `CKM_EDDSA`. Tested with SoftHSM2 only. |
 | `src/security/inline/replay_db.hpp`  | Encrypted, MAC-keyed on-disk counter store (temp file + rename, no fsync).        |
 | `src/security/audit_logger.hpp`      | Enterprise audit logger; chain head reproducible via `verify_chain()`.            |
-| `src/security/key_rotation.hpp`      | Dual-control rotation manager; calls `HSMInterface::generate_key`.                |
+| `src/security/key_rotation.hpp`      | Rotation manager (tests only); its two approvals are unauthenticated names, not dual control (NKX-AUD-022). |
 | `src/security/siem_connector.hpp`    | Syslog/CEF/LEEF formatters + UDP/TCP/TLS sinks.                                   |
 | `src/transport.hpp`                  | Frame protocol, `NEGOTIATE/DATA/ACK/NAK/CLOSE` + `MemoryTransport`.               |
 | `src/tcp_tls_transport.hpp`          | OpenSSL TLS 1.3 sibling to `MemoryTransport`; optional mTLS.                       |

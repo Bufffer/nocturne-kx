@@ -28,7 +28,7 @@ Every primitive is a libsodium or liboqs call. The constructions built from them
 
 **Key material**
 - [ ] Secret keys stored at mode 0600, owned by the nocturne service account.
-- [ ] Production keys provisioned inside an HSM; never exported to disk. See [HSM guide](./guide/hsm).
+- [ ] The Ed25519 signing key kept on a PKCS#11 token (`hsm://`). It is the only key an HSM can hold: the KEM, PQC, replay MAC and audit keys are files, so protect those files. See [HSM guide](./guide/hsm).
 - [ ] FileHSM passphrase given with `--hsm-pass-file` or `NOCTURNE_HSM_PASSPHRASE` (set via `EnvironmentFile`), never with `--hsm-pass` on the command line (it would appear in `ps` output).
 - [ ] Audit signing key kept offline or in a separate HSM slot; only the verifier's public key lives on the server.
 
@@ -55,7 +55,7 @@ Every primitive is a libsodium or liboqs call. The constructions built from them
 - **Compromise of a receiver's long-term key.** Packets have no forward secrecy: whoever obtains a receiver's secret key can decrypt every packet ever sent to it. `--ratchet` adds a second ephemeral DH, but with the same long-term key, so it changes nothing (NKX-AUD-007). The Double Ratchet in `src/double_ratchet.hpp` has forward secrecy but is not used by packets.
 - **Network metadata.** Packet sizes and timing are observable. Traffic analysis is not addressed.
 - **Denial of service.** The library does not rate-limit. Callers must enforce limits at the transport or service layer, per connection or per authenticated peer. `MAX_PACKET_SIZE` bounds the work done for a single packet.
-- **Compromised HSM PIN.** If an attacker obtains the HSM PIN and physical/network access to the token, they can sign arbitrary messages. Dual-control rotation requires two operators, which raises the bar but does not eliminate the risk.
+- **Compromised HSM PIN.** If an attacker obtains the HSM PIN and physical/network access to the token, they can sign arbitrary messages. Nothing in Nocturne-KX limits this: the CLI has no rotation command, and the two approvals `KeyRotationManager` collects are unauthenticated names that the requester can supply itself, not two-person control (NKX-AUD-022).
 - **Quantum breaks on classical components.** In hybrid mode, breaking ML-KEM-1024 alone does not recover the combined secret, but the classical X25519 component is not quantum-safe. Pure `--kem mlkem` mode removes the classical dependency at the cost of interoperability with non-PQC peers.
 
 ## Reporting vulnerabilities

@@ -79,10 +79,13 @@ nocturne-kx encrypt \
 
 ### HSM-backed Ed25519 over X25519
 
+The key must be an Ed25519 key pair that already exists on the token
+(`PKCS11_LIB` and `NOCTURNE_HSM_PIN` set; see the [HSM guide](../guide/hsm)).
+
 ```bash
 nocturne-kx encrypt \
   --rx-pk ./keys/receiver_x25519_pk.bin \
-  --sign-hsm-uri "hsm://prod-token:rsa-key-01" \
+  --sign-hsm-uri "hsm://prod-token:ed25519-signer" \
   --in note.txt --out msg.pkt
 ```
 

@@ -23,7 +23,7 @@ It ships as one command-line binary, dynamically linked against libsodium, OpenS
 
 **SIGMA-style handshake and Double Ratchet (library only).** The handshake layer runs a 3-message SIGMA-I style exchange (Ed25519 identities bound into a BLAKE2b transcript, X25519 ephemerals, MAC key confirmation). The separate Signal-style Double Ratchet has a DH ratchet, per-direction chains and a skipped-key store capped at 1000 entries. Neither is wired to the packet layer or the CLI beyond `hs-demo` and `dr-demo`. Packets themselves have no forward secrecy: they are encrypted to the receiver's long-term key, and `--ratchet` does not change that (NKX-AUD-007).
 
-**PKCS#11 HSM integration.** A full OASIS PKCS#11 v2.40 adapter validated in CI against SoftHSM2. The CLI also ships a `FileHSM` for development: Ed25519 keys encrypted at rest with Argon2id-derived XChaCha20-Poly1305, passphrase via `NOCTURNE_HSM_PASSPHRASE` env var.
+**PKCS#11 HSM signing.** The classical Ed25519 signing key can stay in a PKCS#11 token and sign there (`CKM_EDDSA`, through the v2.40 function list); KEM keys and PQC signing keys are always files. The `PKCS11HSM` class is tested in CI against SoftHSM2 only. For development the CLI also reads an Ed25519 key from a file (`FileHSM`), raw or in the passphrase-protected `NCHSM2` format (Argon2id-derived XChaCha20-Poly1305, passphrase via `NOCTURNE_HSM_PASSPHRASE`); nothing in the toolkit writes `NCHSM2` files.
 
 **TLS 1.3 transport.** Optional OpenSSL transport layer with mTLS support and 4-byte big-endian length-prefixed framing. Mirrors the in-memory `MemoryTransport` used in tests.
 
@@ -161,14 +161,18 @@ Hybrid mode combines the two shared secrets as `BLAKE2b-256(key = "nocturne-hybr
 
 ## HSM integration
 
-For production key storage, point the signer at a PKCS#11 URI:
+Only the classical Ed25519 signing key can live in a PKCS#11 token. Point the signer at it with `hsm://<token_label>:<key_label>`:
 
 ```bash
+export PKCS11_LIB=/usr/lib/softhsm/libsofthsm2.so
+export NOCTURNE_HSM_PIN=1234
 ./build/nocturne-kx encrypt \
-  --rx-pk ./keys/receiver_hybrid_pk.bin \
-  --sign-hsm-uri "pkcs11:token=NocturneToken;object=sender-key" \
+  --rx-pk ./keys/receiver_hybrid_pk.bin --kem hybrid \
+  --sign-hsm-uri "hsm://NocturneToken:sender-key" \
   --in message.txt --out msg.pkt
 ```
+
+The key pair must already exist on the token under that label, with a public-key object: the CLI does not create HSM keys, and it binds the public key into the packet.
 
 Environment variables:
 
@@ -179,7 +183,7 @@ Environment variables:
 | `NOCTURNE_HSM_FIPS` | `1` sets a label that `get_status()` reports as `fips_mode`. Nothing is enforced: no slot or mechanism is refused |
 | `NOCTURNE_HSM_PASSPHRASE` | Passphrase for FileHSM-encrypted keys (dev only) |
 
-The CI pipeline runs the PKCS#11 adapter against SoftHSM2. See [`.github/workflows/cmake.yml`](.github/workflows/cmake.yml) for the "SoftHSM PKCS#11 integration" step.
+CI runs the `nocturne::hsm::PKCS11HSM` tests against a SoftHSM2 token; see the "SoftHSM PKCS#11 integration" step in [`.github/workflows/cmake.yml`](.github/workflows/cmake.yml). The CLI's `hsm://` path itself is not exercised by CI, and no other token has been tested.
 
 
 ## TLS transport
@@ -210,7 +214,7 @@ Full documentation is at **[bufffer.github.io/nocturne-kx](https://bufffer.githu
 - Architecture and module map
 - Wire format (every byte, in order)
 - KEM and signature mode reference
-- HSM setup with SoftHSM2 and Thales Luna
+- HSM setup with SoftHSM2
 - Audit log internals
 - Replay protection internals
 - Full CLI reference

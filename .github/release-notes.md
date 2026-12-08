@@ -9,7 +9,7 @@ First tagged release of Nocturne-KX, a C++23 hybrid post-quantum cryptographic t
 - **Hybrid PQC KEM** — X25519 + ML-KEM-1024 (NIST FIPS 203), the two secrets combined with keyed BLAKE2b (a project-specific combiner, not SP 800-56C). Also supports classical-only and pure ML-KEM modes.
 - **Hybrid PQC signatures** — Ed25519 + ML-DSA-87 (NIST FIPS 204). Both halves must verify.
 - **Replay protection (opt-in)** — per-signer monotonic counters in an AEAD-encrypted on-disk DB, written via temp file + `rename(2)` (no fsync). Needs a pinned signer; rollback detection needs the `--tpm-counter` file, which is a plain file, not a TPM.
-- **PKCS#11 HSM integration** — full OASIS v2.40 `CK_FUNCTION_LIST`, validated against SoftHSM2 in CI. Compatible with Thales Luna, Utimaco, YubiHSM2, AWS CloudHSM.
+- **PKCS#11 HSM signing** — the Ed25519 signing key can stay on a token (`CKM_EDDSA` through the v2.40 `CK_FUNCTION_LIST`); KEM and PQC keys are files. Tested against SoftHSM2 in CI; written for any module with `CKM_EDDSA`, but no other token has been tried.
 - **BLAKE2b hash-chained audit log** — optional per-record Ed25519 signatures, a mirror directory (owner-write bit cleared; not WORM), `audit-verify` CLI command. The CLI records only replay-DB rollback events and an optional anchor, and verification misses records cut from the end.
 - **TLS 1.3 transport** — `tls-send` / `tls-recv` CLI subcommands, optional mTLS, SNI.
 - **SIGMA handshake + Double Ratchet** — library code with `hs-demo` / `dr-demo`; not wired to packets. Packets have no forward secrecy, with or without `--ratchet`.

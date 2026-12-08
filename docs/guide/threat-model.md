@@ -113,10 +113,18 @@ re-signed with another key (NKX-AUD-020).
 
 If the operator's PIN is leaked, an attacker can use the HSM to sign.
 
-**Mitigation:** PINs are zeroed immediately after `C_Login` via
-`sodium_memzero`. `KeyRotationManager` enforces dual-control rotation
-behind `RotationPolicy::require_dual_approval=true`. Beyond that, you
-need your HSM vendor's anti-tamper hardware to refuse extraction.
+**What holds:** the key stays on the token, and the CLI wipes its copies
+of the PIN after `C_Login`.
+
+**What does not:** `NOCTURNE_HSM_PIN` itself stays in the process
+environment, and nothing limits what a PIN holder signs. The CLI has no
+rotation command. `KeyRotationManager` (library code used only by the
+tests) is not two-person control even with
+`RotationPolicy::require_dual_approval=true`: approvers are
+unauthenticated names, the requester may approve its own rotation, the
+new key is generated before any approval, and the `COMPROMISE` trigger
+skips approval (NKX-AUD-022). Rely on the token's own access controls
+and anti-tamper hardware.
 
 ### Side-channel on the HSM device itself
 

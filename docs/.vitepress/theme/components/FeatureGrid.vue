@@ -31,7 +31,7 @@ const features: Feature[] = [
   },
   {
     title: 'PKCS#11 HSM integration',
-    body: 'Production-grade adapter, Thales, Utimaco, YubiHSM2, AWS CloudHSM, SoftHSM2. CKM_EDDSA + session pool.',
+    body: 'The Ed25519 signing key can stay on a PKCS#11 token (CKM_EDDSA). Tested with SoftHSM2 only; KEM and PQC keys are files.',
     href: './guide/hsm',
     iconPath:
       'M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z',

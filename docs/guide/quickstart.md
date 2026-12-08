@@ -175,6 +175,6 @@ required: with `--replay-db` and no `--expect-signer` /
 You've now exercised the full hybrid PQC path end-to-end. Next stops:
 
 - [Architecture](../architecture), modules, threading model, libsodium boundary.
-- [HSM integration](./hsm), moving keys off disk into a PKCS#11 token.
+- [HSM integration](./hsm), keeping the Ed25519 signing key on a PKCS#11 token.
 - [Wire format](./wire-format), every byte explained.
 - [CLI reference](../cli/), every subcommand and flag.
