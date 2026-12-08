@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -332,6 +333,63 @@ void sync_parent_directory([[maybe_unused]] const std::filesystem::path& file) {
 #endif
 }
 
+/// Read the key file at @p path straight into @p key: exactly key.size()
+/// bytes, with plain OS reads and no buffer of their own, so no other copy
+/// of the key is left in memory. read_all() left two, both freed unwiped:
+/// its vector and the std::ifstream buffer. Never more than key.size() + 1
+/// bytes are read, whatever the file is (a pipe, /dev/zero).
+/// @throws std::runtime_error unless the file holds exactly key.size()
+///         bytes; IOError if it cannot be read. @p key may then hold part
+///         of the key: the caller wipes it.
+void read_key_file(const std::filesystem::path& path, std::span<std::uint8_t> key) {
+#if defined(_WIN32)
+    // The sharing a CRT fopen() grants, as std::ifstream did before.
+    const HANDLE h = ::CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                   nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        throw_io("cannot open", path, last_os_error());
+    }
+    const OsFile file{h};
+    const auto   read_some = [&](std::uint8_t* dst, std::size_t n) -> std::size_t {
+        DWORD got = 0;
+        if (!::ReadFile(file.get(), dst, static_cast<DWORD>(n), &got, nullptr)) {
+            throw_io("cannot read", path, last_os_error());
+        }
+        return got;
+    };
+#else
+    const OsFile file{::open(path.c_str(), O_RDONLY | O_CLOEXEC)};
+    if (!file.is_open()) {
+        throw_io("cannot open", path, last_os_error());
+    }
+    const auto read_some = [&](std::uint8_t* dst, std::size_t n) -> std::size_t {
+        for (;;) {
+            const ::ssize_t got = ::read(file.get(), dst, n);
+            if (got >= 0) {
+                return static_cast<std::size_t>(got);
+            }
+            if (errno != EINTR) {
+                throw_io("cannot read", path, last_os_error());
+            }
+        }
+    };
+#endif
+    std::size_t have = 0;
+    while (have < key.size()) {
+        const std::size_t got = read_some(key.data() + have, key.size() - have);
+        if (got == 0) {
+            break;
+        }
+        have += got;
+    }
+    std::uint8_t      probe = 0;  // One byte past the key: there must be none.
+    const std::size_t extra = have == key.size() ? read_some(&probe, 1) : 0;
+    side_channel::secure_zero_memory(&probe, sizeof(probe));
+    if (have != key.size() || extra != 0) {
+        throw std::runtime_error{"mac key size mismatch"};
+    }
+}
+
 }  // namespace
 
 class ReplayDB::ProcessLock {
@@ -459,12 +517,9 @@ ReplayDB::ReplayDB(std::filesystem::path                       p,
         if (!std::filesystem::exists(*keyfile)) {
             throw std::runtime_error{"replay db MAC key file not found: " + keyfile->string()};
         }
-        const auto k = read_all(*keyfile);
-        if (k.size() == mac_key_.size()) {
-            std::memcpy(mac_key_.data(), k.data(), mac_key_.size());
-        } else {
-            throw std::runtime_error{"mac key size mismatch"};
-        }
+        // Straight into mac_key_, which wipes itself on every exit, also
+        // when this constructor throws.
+        read_key_file(*keyfile, std::span{mac_key_.data(), mac_key_.size()});
     } else {
         // Transient key; NOT SECURE for production — every run yields a
         // fresh key, so the on-disk DB cannot be validated across
@@ -532,10 +587,8 @@ void ReplayDB::refuse_missing_counter(std::string_view refused) const {
                              " without it"};
 }
 
-ReplayDB::~ReplayDB() {
-    side_channel::secure_zero_memory(mac_key_.data(), mac_key_.size());
-    side_channel::secure_zero_memory(enc_key_.data(), enc_key_.size());
-}
+// Out of line, where ProcessLock is complete. The keys wipe themselves.
+ReplayDB::~ReplayDB() = default;
 
 void ReplayDB::load(ReplayDbOpen mode) {
     std::lock_guard<std::mutex> lk{mu_};

@@ -65,11 +65,13 @@
 #pragma once
 
 #include "../../core/byte_span.hpp"
+#include "../../core/side_channel.hpp"
 #include "../../core/types.hpp"
 #include "audit_logger.hpp"
 
 #include <array>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -127,11 +129,13 @@ class ReplayDB {
 
     /// @brief Open (default) or explicitly create a ReplayDB at @p p.
     /// @param p                Path to the JSONL-like encrypted file.
-    /// @param keyfile          Optional file holding the @c crypto_generichash_KEYBYTES
-    ///                         MAC key. If absent or nullopt, a
-    ///                         transient (not persisted) key is
-    ///                         generated — useful for tests, never for
-    ///                         production.
+    /// @param keyfile          Optional file holding exactly
+    ///                         @c crypto_generichash_KEYBYTES bytes of MAC
+    ///                         key. It is read straight into the key's own
+    ///                         storage, through no buffer, and never past
+    ///                         that size. If nullopt, a transient (not
+    ///                         persisted) key is generated — useful for
+    ///                         tests, never for production.
     /// @param tpm_counter_path Optional path to an external monotonic
     ///                         counter file. When set, the file must
     ///                         exist (CreateNew creates it, nothing else
@@ -150,7 +154,7 @@ class ReplayDB {
     ///                        missing counter file, a counter-bound store
     ///                        opened without its counter, or a store that
     ///                        another holder keeps locked (see "Processes"
-    ///                        above).
+    ///                        above). The keys are wiped on every path.
     ReplayDB(std::filesystem::path                       p,
              const std::optional<std::filesystem::path>& keyfile          = std::nullopt,
              const std::optional<std::filesystem::path>& tpm_counter_path = std::nullopt,
@@ -204,14 +208,33 @@ class ReplayDB {
     /// @brief Force a flush to disk. Normally automatic on every set*.
     void persist();
 
-    /// @brief Wipe the in-memory MAC and metadata-encryption keys on
-    ///        teardown.
+    /// @brief Release the store's lock. The MAC and metadata-encryption
+    ///        keys wipe themselves (see SecretBytes).
     /// @note  Not internally synchronized: destroying an object while
     ///        another thread is still calling into it is undefined
     ///        regardless, so the destructor deliberately skips @c mu_.
     ~ReplayDB();
 
   private:
+    /// @p N secret bytes that wipe themselves when destroyed, and so also
+    /// while a throwing constructor unwinds, when ~ReplayDB never runs.
+    /// Never copied or moved.
+    template <std::size_t N>
+    class SecretBytes {
+      public:
+        SecretBytes() noexcept = default;
+        ~SecretBytes() { side_channel::secure_zero_memory(bytes_.data(), bytes_.size()); }
+        SecretBytes(const SecretBytes&)            = delete;
+        SecretBytes& operator=(const SecretBytes&) = delete;
+
+        [[nodiscard]] std::uint8_t*                data() noexcept { return bytes_.data(); }
+        [[nodiscard]] const std::uint8_t*          data() const noexcept { return bytes_.data(); }
+        [[nodiscard]] static constexpr std::size_t size() noexcept { return N; }
+
+      private:
+        std::array<std::uint8_t, N> bytes_{};
+    };
+
     /// Exclusive inter-process lock on lock_file_path(path_), held from
     /// construction to destruction. Defined in replay_db.cpp.
     class ProcessLock;
@@ -246,8 +269,8 @@ class ReplayDB {
     std::filesystem::path                                                            path_;
     std::unordered_map<std::string, std::uint64_t>                                    m_;
     std::mutex                                                                        mu_;
-    std::array<std::uint8_t, crypto_generichash_KEYBYTES>                             mac_key_{};
-    std::array<std::uint8_t, crypto_aead_xchacha20poly1305_ietf_KEYBYTES>             enc_key_{};
+    SecretBytes<crypto_generichash_KEYBYTES>                                          mac_key_;
+    SecretBytes<crypto_aead_xchacha20poly1305_ietf_KEYBYTES>                          enc_key_;
     /// Version of the store as last read from or written to disk.
     std::uint64_t                                                                     version_{1};
     std::optional<std::filesystem::path>                                              tpm_counter_path_{};

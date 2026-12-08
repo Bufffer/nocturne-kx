@@ -38,6 +38,7 @@
 #include <limits>
 #include <numeric>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -1099,6 +1100,81 @@ TEST_CASE("ReplayDB: CreateNew refuses to overwrite; a missing MAC key file is a
     REQUIRE_NOTHROW(ReplayDB(t.path, t.key));  // ExistingOnly still opens it.
     REQUIRE_THROWS_WITH(ReplayDB(t.path, std::filesystem::path(t.key.string() + ".missing")),
                         Catch::Matchers::ContainsSubstring("MAC key file not found"));
+}
+
+TEST_CASE("ReplayDB: the MAC key file must hold exactly the key", "[replay][security]") {
+    // The key is read straight into its own storage, and never more than
+    // one byte past it, whatever the file is.
+    init_once();
+    using Catch::Matchers::ContainsSubstring;
+    TempReplayDB t;
+    t.db.reset();
+    const Bytes                 key   = read_all(t.key);
+    const std::filesystem::path other = t.key.string() + ".alt";
+    const RemoveOnExit          cleanup{{other}};
+    for (const std::size_t size : {std::size_t{0}, std::size_t{31}, std::size_t{33}, std::size_t{1} << 20}) {
+        CAPTURE(size);
+        Bytes bytes = key;
+        bytes.resize(size, 0x5A);
+        write_all(other, bytes);
+        REQUIRE_THROWS_WITH(ReplayDB(t.path, other), ContainsSubstring("mac key size mismatch"));
+    }
+#ifndef _WIN32
+    // An endless device: read_all() grew its buffer until memory ran out (CLI-5).
+    REQUIRE_THROWS_WITH(ReplayDB(t.path, std::filesystem::path{"/dev/zero"}),
+                        ContainsSubstring("mac key size mismatch"));
+#endif
+    write_all(other, key);
+    REQUIRE_NOTHROW(ReplayDB(t.path, other));
+}
+
+TEST_CASE("ReplayDB: a refused open leaves no copy of the MAC or encryption key behind",
+          "[replay][security][regression]") {
+    // Review RC-3 / XC-4: the keys were plain std::array members that only
+    // ~ReplayDB wiped, and no destructor runs for an object whose
+    // constructor throws. Every refused open (CreateNew on an existing
+    // store, a counter-bound store without its counter, a MAC failure, ...)
+    // left both keys in the storage the object was built in: here an
+    // std::optional, as in the CLI.
+    init_once();
+    using Catch::Matchers::ContainsSubstring;
+    TempReplayDB t;
+    t.db.reset();
+    const Bytes mac = read_all(t.key);
+    REQUIRE(mac.size() == crypto_generichash_KEYBYTES);
+    std::array<std::uint8_t, crypto_aead_xchacha20poly1305_ietf_KEYBYTES> enc{};
+    static constexpr char kInfo[] = "replaydb-enc";
+    REQUIRE(crypto_generichash(enc.data(), enc.size(), mac.data(), mac.size(),
+                               reinterpret_cast<const unsigned char*>(kInfo), sizeof(kInfo) - 1) == 0);
+
+    std::optional<ReplayDB> slot;
+    // True when the bytes of `slot` contain `secret` anywhere.
+    const auto slot_holds = [&slot](std::span<const std::uint8_t> secret) {
+        const auto* first = reinterpret_cast<const std::uint8_t*>(&slot);
+        const Bytes bytes(first, first + sizeof(slot));
+        return !std::ranges::search(bytes, secret).empty();
+    };
+
+    // The scan finds the keys while an object holds them.
+    slot.emplace(t.path, t.key);
+    REQUIRE(slot_holds(mac));
+    REQUIRE(slot_holds(enc));
+    slot.reset();
+    REQUIRE_FALSE(slot_holds(mac));
+    REQUIRE_FALSE(slot_holds(enc));
+
+    REQUIRE_THROWS_WITH(slot.emplace(t.path, t.key, std::nullopt, ReplayDbOpen::CreateNew),
+                        ContainsSubstring("already exists"));
+    CHECK_FALSE(slot_holds(mac));
+    CHECK_FALSE(slot_holds(enc));
+
+    std::filesystem::remove(t.path);
+    const std::filesystem::path ctr = t.path.string() + ".ctr";
+    const RemoveOnExit          cleanup{{ctr}};
+    { const ReplayDB bound(t.path, t.key, ctr, ReplayDbOpen::CreateNew); }
+    REQUIRE_THROWS_WITH(slot.emplace(t.path, t.key), ContainsSubstring("bound"));
+    CHECK_FALSE(slot_holds(mac));
+    CHECK_FALSE(slot_holds(enc));
 }
 
 TEST_CASE("ReplayDB: with an external counter a deleted store cannot be recreated",
