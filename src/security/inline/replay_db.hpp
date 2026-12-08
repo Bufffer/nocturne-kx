@@ -86,10 +86,15 @@ enum class ReplayDbOpen {
     ExistingOnly,
     /// Create a new, empty store and write it to disk immediately. Refused
     /// if the file already exists, or if the external counter shows that a
-    /// store existed before (it was deleted). The existence check and the
-    /// creation are one atomic step (O_EXCL / CREATE_NEW), so of two
-    /// concurrent creators exactly one succeeds. A creation that fails
-    /// before the store is complete leaves no file behind.
+    /// store existed before (it was deleted). The complete store is first
+    /// written to a temporary file and flushed, then moved to its name only
+    /// if nothing exists there yet (link() on POSIX, MoveFileExW() without
+    /// MOVEFILE_REPLACE_EXISTING on Windows). So of two concurrent creators
+    /// exactly one succeeds, and neither a failure nor a crash leaves an
+    /// empty or partial store behind: at most a stray "<db>.tmp-<hex>". On
+    /// a POSIX file system without hard links (FAT, exFAT, some network
+    /// shares) that move falls back to a check and a rename, which only the
+    /// lock file keeps exclusive, among ReplayDB users.
     CreateNew,
 };
 

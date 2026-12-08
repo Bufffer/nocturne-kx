@@ -22,7 +22,6 @@
 #include <thread>
 #include <utility>
 
-#include <fcntl.h>
 // Platform headers after the project's: <windows.h> defines macros such as ERROR.
 #if defined(_WIN32)
 #  ifndef WIN32_LEAN_AND_MEAN
@@ -32,9 +31,8 @@
 #    define NOMINMAX
 #  endif
 #  include <windows.h>
-#  include <io.h>
-#  include <sys/stat.h>
 #else
+#  include <fcntl.h>
 #  include <sys/file.h>
 #  include <unistd.h>
 #endif
@@ -238,7 +236,74 @@ class TempSibling {
         moved_ = true;
     }
 
+    /// Move the file to @p target only if nothing exists there, in one
+    /// atomic step: of several racing creators exactly one succeeds.
+    /// @pre write_durably() succeeded.
+    /// @return false if @p target already exists; the file is then deleted.
+    /// @throws IOError on any other failure.
+    [[nodiscard]] bool publish_new(const std::filesystem::path& target) {
+#if defined(_WIN32)
+        // Without MOVEFILE_REPLACE_EXISTING the move fails if target exists.
+        if (!::MoveFileExW(path_.c_str(), target.c_str(), MOVEFILE_WRITE_THROUGH)) {
+            const std::error_code ec = last_os_error();
+            if (ec.value() == ERROR_ALREADY_EXISTS || ec.value() == ERROR_FILE_EXISTS) {
+                return false;
+            }
+            throw_io("cannot create", target, ec);
+        }
+        moved_ = true;
+        return true;
+#else
+        // link() fails with EEXIST if anything, even a dangling symlink, is
+        // at target already.
+        if (::link(path_.c_str(), target.c_str()) == 0) {
+            // The store has its own name now. If this fails, the destructor
+            // deletes the second name.
+            moved_ = ::unlink(path_.c_str()) == 0;
+            return true;
+        }
+        const int err = errno;
+        if (err == EEXIST) {
+            return false;
+        }
+        if (!hard_links_unsupported(err)) {
+            throw_io("cannot create", target, {err, std::generic_category()});
+        }
+        // FAT, exFAT and some network shares have no hard links. There only
+        // the lock file keeps the check and the rename exclusive, among
+        // ReplayDB users.
+        std::error_code                   ec;
+        const std::filesystem::file_status st = std::filesystem::symlink_status(target, ec);
+        if (st.type() == std::filesystem::file_type::none) {
+            throw_io("cannot inspect", target, ec);
+        }
+        if (st.type() != std::filesystem::file_type::not_found) {
+            return false;
+        }
+        if (std::rename(path_.c_str(), target.c_str()) != 0) {
+            throw_io("cannot create", target, last_os_error());
+        }
+        moved_ = true;
+        return true;
+#endif
+    }
+
   private:
+#if !defined(_WIN32)
+    /// True when link(2) failed because the file system has no hard links.
+    [[nodiscard]] static bool hard_links_unsupported(int err) noexcept {
+        if (err == EPERM || err == EOPNOTSUPP || err == ENOSYS) {
+            return true;
+        }
+#  if defined(ENOTSUP) && ENOTSUP != EOPNOTSUPP
+        if (err == ENOTSUP) {
+            return true;
+        }
+#  endif
+        return false;
+    }
+#endif
+
     std::filesystem::path path_;
     OsFile                file_;
     bool                  moved_{false};
@@ -266,90 +331,6 @@ void sync_parent_directory([[maybe_unused]] const std::filesystem::path& file) {
     }
 #endif
 }
-
-/// A store file this process has just created with exclusive-create
-/// semantics (POSIX O_CREAT|O_EXCL; on Windows _O_EXCL, i.e. CreateFileW
-/// with CREATE_NEW). The existence check and the creation are one atomic
-/// step, so of two racing creators exactly one constructs this object.
-/// Until commit() the file is incomplete and useless to anyone else, so the
-/// destructor deletes it: a creation that fails leaves nothing behind.
-class ExclusiveNewFile {
-  public:
-    /// @throws std::runtime_error if anything already exists at @p path,
-    ///         IOError on any other failure to create it.
-    explicit ExclusiveNewFile(const std::filesystem::path& path) : path_{path} {
-#if defined(_WIN32)
-        fd_ = ::_wopen(path_.c_str(), _O_WRONLY | _O_CREAT | _O_EXCL | _O_BINARY | _O_NOINHERIT,
-                       _S_IREAD | _S_IWRITE);
-#else
-        fd_ = ::open(path_.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
-#endif
-        if (fd_ < 0) {
-            const int e = errno;
-            if (e == EEXIST) {
-                throw std::runtime_error{"replay db already exists: refusing to overwrite it"};
-            }
-            throw IOError{"cannot create replay db " + path_.string() + ": " +
-                          std::generic_category().message(e)};
-        }
-    }
-
-    ExclusiveNewFile(const ExclusiveNewFile&)            = delete;
-    ExclusiveNewFile& operator=(const ExclusiveNewFile&) = delete;
-
-    ~ExclusiveNewFile() {
-        if (committed_) {
-            return;
-        }
-        close_fd();  // Windows cannot delete a file that is still open.
-        std::error_code ec;
-        std::filesystem::remove(path_, ec);
-    }
-
-    /// Write all of @p data, close the file and keep it.
-    /// @throws IOError; the destructor then deletes the partial file.
-    void commit(BytesView data) {
-        const std::uint8_t* p    = data.data();
-        std::size_t         left = data.size();
-        while (left > 0) {
-#if defined(_WIN32)
-            const int n = ::_write(fd_, p, static_cast<unsigned>(std::min<std::size_t>(left, 1U << 30)));
-#else
-            const ssize_t n = ::write(fd_, p, left);
-#endif
-            if (n < 0 && errno == EINTR) {
-                continue;
-            }
-            if (n <= 0) {
-                throw IOError{"write replay db failed: " + path_.string()};
-            }
-            p    += n;
-            left -= static_cast<std::size_t>(n);
-        }
-        // close() can report a deferred write error (NFS, quota).
-        if (close_fd() != 0) {
-            throw IOError{"close replay db failed: " + path_.string()};
-        }
-        committed_ = true;
-    }
-
-  private:
-    int close_fd() noexcept {
-        const int fd = std::exchange(fd_, -1);
-        if (fd < 0) {
-            return 0;
-        }
-#if defined(_WIN32)
-        return ::_close(fd);
-#else
-        return ::close(fd);
-#endif
-    }
-
-    const std::filesystem::path& path_;  // A scope guard: never outlives the store's path.
-    int                          fd_{-1};
-    bool                         committed_{false};
-};
 
 }  // namespace
 
@@ -700,10 +681,15 @@ void ReplayDB::load(ReplayDbOpen mode) {
 }
 
 void ReplayDB::create_unlocked() {
-    // The exclusive create is the existence check. A separate exists()
-    // followed by a later write let two concurrent creators both succeed,
-    // the second silently replacing the first one's store.
-    ExclusiveNewFile file{path_};
+    static constexpr const char* kExists = "replay db already exists: refusing to overwrite it";
+    // Every ReplayDB creator holds the lock here, so this check holds for
+    // all of them; the no-replace publish below keeps creation exclusive
+    // against anyone else. A separate exists() followed by a plain write
+    // let two concurrent creators both succeed, the second silently
+    // replacing the first one's store.
+    if (std::filesystem::exists(std::filesystem::symlink_status(path_))) {
+        throw std::runtime_error{kExists};
+    }
     if (const auto ctr = read_external_counter(); ctr && *ctr > 0) {
         audit_log::security("ReplayDB", "rollback",
                             "Replay DB missing while the external counter shows earlier history");
@@ -711,10 +697,18 @@ void ReplayDB::create_unlocked() {
     }
     version_       = 0;
     counter_bound_ = tpm_counter_path_.has_value();
-    const Bytes sealed = seal_unlocked(1);
+    // The complete store is on stable storage before it appears under its
+    // name. Claiming the name first (O_EXCL) and filling it last left an
+    // empty file there whenever the process died in between, and that file
+    // then blocked both opening and re-initialising.
+    TempSibling tmp{path_};
+    tmp.write_durably(seal_unlocked(1));
     ensure_external_counter_unlocked();
-    file.commit(sealed);  // Initialisation is durable: the file exists from now on.
+    if (!tmp.publish_new(path_)) {
+        throw std::runtime_error{kExists};
+    }
     version_ = 1;
+    sync_parent_directory(path_);
     if (tpm_counter_path_) {
         write_external_counter(version_);
     }

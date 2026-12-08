@@ -35,6 +35,7 @@
 #include <functional>
 #include <iterator>
 #include <latch>
+#include <limits>
 #include <numeric>
 #include <optional>
 #include <stdexcept>
@@ -1133,6 +1134,56 @@ TEST_CASE("ReplayDB: a failed external-counter write fails the operation",
     // The failed creation leaves no store behind. It used to leave one, so a
     // retry after fixing the counter path failed with "already exists".
     REQUIRE_FALSE(std::filesystem::exists(t.path));
+    REQUIRE(stray_temp_files(t.path).empty());
+}
+
+TEST_CASE("ReplayDB: CreateNew never exposes an empty or partial store",
+          "[replay][security][regression]") {
+    // Review RC-4: CreateNew claimed the final path with O_EXCL and filled
+    // it only at the end, after writing the external counter. A crash, kill
+    // or power cut in between left an empty file there, which then blocked
+    // both opening ("db too small or corrupted") and re-initialising
+    // ("already exists") until someone deleted it by hand. An observer that
+    // polls the path stands in for the crash: whatever it sees is what a
+    // crash at that moment would leave behind.
+    init_once();
+    for (int round = 0; round < 20; ++round) {
+        CAPTURE(round);
+        TempReplayDB t;
+        t.db.reset();
+        std::filesystem::remove(t.path);
+        const std::filesystem::path ctr = t.path.string() + ".ctr";
+        const RemoveOnExit          cleanup{{ctr}};
+
+        std::atomic<bool> done{false};
+        std::uintmax_t    smallest = std::numeric_limits<std::uintmax_t>::max();  // Observer only, until join.
+        std::latch        polling{1};
+        std::jthread      observer{[&] {
+            polling.count_down();
+            while (!done.load()) {
+                std::error_code      ec;
+                const std::uintmax_t size = std::filesystem::file_size(t.path, ec);
+                if (!ec) smallest = std::min(smallest, size);
+            }
+        }};
+        polling.wait();
+        { const ReplayDB created(t.path, t.key, ctr, ReplayDbOpen::CreateNew); }
+        done = true;
+        observer.join();
+        REQUIRE(smallest >= std::filesystem::file_size(t.path));
+        REQUIRE(stray_temp_files(t.path).empty());
+    }
+
+    // All that a crash can leave behind now is a temporary file, which
+    // blocks nothing.
+    TempReplayDB t;
+    t.db.reset();
+    std::filesystem::remove(t.path);
+    const std::filesystem::path stray = t.path.string() + ".tmp-0123456789abcdef";
+    const RemoveOnExit          cleanup{{stray}};
+    write_all(stray, Bytes(40, 0xAB));
+    REQUIRE_NOTHROW(ReplayDB(t.path, t.key, std::nullopt, ReplayDbOpen::CreateNew));
+    REQUIRE_NOTHROW(ReplayDB(t.path, t.key));
 }
 
 TEST_CASE("ReplayDB: next_scoped hands out each value once and rolls back on failure",
@@ -1267,7 +1318,7 @@ TEST_CASE("ReplayDB: CreateNew loses cleanly against an existing file",
         REQUIRE_THROWS_WITH(ReplayDB(t.path, t.key, std::nullopt, ReplayDbOpen::CreateNew),
                             ContainsSubstring("already exists"));
         REQUIRE(read_all(t.path) == before);
-        REQUIRE_FALSE(std::filesystem::exists(t.path.string() + ".tmp"));
+        REQUIRE(stray_temp_files(t.path).empty());
         REQUIRE(ReplayDB(t.path, t.key).get_scoped("rx", std::string("snd"), std::nullopt) == 7);
     }
     SECTION("of many racing creators exactly one wins") {
@@ -1308,6 +1359,7 @@ TEST_CASE("ReplayDB: CreateNew loses cleanly against an existing file",
                 CHECK_THROWS(ReplayDB(target.path, creators[i].key));  // Not this creator's store.
             }
             REQUIRE_NOTHROW(ReplayDB(target.path, creators[winner].key));
+            REQUIRE(stray_temp_files(target.path).empty());
         }
     }
 }
