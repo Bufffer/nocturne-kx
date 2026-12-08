@@ -1106,7 +1106,7 @@ int main(int argc, char** argv) {
             // a_tx == b_rx: use it as the DR shared secret on both ends.
             auto bob_ratchet = DoubleRatchet::generate_keypair();
             DoubleRatchet alice = DoubleRatchet::initiator(a_tx, bob_ratchet.pk);
-            DoubleRatchet bob   = DoubleRatchet::responder(b_rx, bob_ratchet);
+            DoubleRatchet bob   = DoubleRatchet::responder(b_rx, std::move(bob_ratchet));
             sodium_memzero(a_rx.data(), a_rx.size()); sodium_memzero(a_tx.data(), a_tx.size());
             sodium_memzero(b_rx.data(), b_rx.size()); sodium_memzero(b_tx.data(), b_tx.size());
             const std::vector<uint8_t> session_ad = {'d','r','-','d','e','m','o'};

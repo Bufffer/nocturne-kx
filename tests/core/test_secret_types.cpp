@@ -244,6 +244,22 @@ static_assert(kMoveOnlyNoThrow<nocturne::RatchetKeyPair>);
 static_assert(kMoveOnlyNoThrow<nocturne::SkippedMessageKey>);
 static_assert(kMoveOnlyNoThrow<nocturne::RatchetState>);
 static_assert(kMoveOnlyNoThrow<nocturne::DoubleRatchet>);
+// A responder session takes its ratchet key pair over. An lvalue key pair,
+// whose secret key would have to be copied, does not compile
+// (NKX-AUD-030-R1).
+static_assert(std::is_invocable_v<decltype(&nocturne::DoubleRatchet::responder),
+                                  const nocturne::DoubleRatchet::SharedSecret&,
+                                  nocturne::RatchetKeyPair&&>);
+static_assert(!std::is_invocable_v<decltype(&nocturne::DoubleRatchet::responder),
+                                   const nocturne::DoubleRatchet::SharedSecret&,
+                                   nocturne::RatchetKeyPair&>);
+static_assert(!std::is_invocable_v<decltype(&nocturne::DoubleRatchet::responder),
+                                   const nocturne::DoubleRatchet::SharedSecret&,
+                                   const nocturne::RatchetKeyPair&>);
+static_assert(!std::is_invocable_v<decltype(&nocturne::RatchetSessionManager::create_responder_session),
+                                   nocturne::RatchetSessionManager&,
+                                   const nocturne::DoubleRatchet::SharedSecret&,
+                                   nocturne::RatchetKeyPair&>);
 
 TEST_CASE("RatchetKeyPair: a move wipes the source's secret key", "[secret][dr]") {
     init_sodium();
@@ -260,7 +276,7 @@ TEST_CASE("RatchetState: a move leaves a fresh state; clone() is a deep copy", "
     randombytes_buf(secret.data(), secret.size());
     auto bob_kp = nocturne::DoubleRatchet::generate_keypair();
     auto alice = nocturne::DoubleRatchet::initiator(secret, bob_kp.pk);
-    auto bob = nocturne::DoubleRatchet::responder(secret, bob_kp);
+    auto bob = nocturne::DoubleRatchet::responder(secret, std::move(bob_kp));
     const auto m0 = alice.encrypt_message(Bytes{0});
     const auto m1 = alice.encrypt_message(Bytes{1});
     REQUIRE(bob.decrypt_message(alice.encrypt_message(Bytes{2})) == Bytes{2});

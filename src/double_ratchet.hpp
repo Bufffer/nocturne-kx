@@ -121,7 +121,7 @@ struct KeyWiper {
 };
 
 /// X25519 with libsodium's all-zero (low-order point) rejection.
-inline void x25519(Key& out, const Key& sk, const Pub& pk) {
+inline void x25519(Key& out, const Secret<KEY_BYTES>& sk, const Pub& pk) {
     if (crypto_scalarmult(out.data(), sk.data(), pk.data()) != 0) {
         sodium_memzero(out.data(), out.size());
         throw std::runtime_error("DR: X25519 rejected peer public key");
@@ -221,8 +221,9 @@ static_assert(std::is_nothrow_move_assignable_v<SkippedMessageKey>);
 /// initialized, so a moved-from session can never encrypt under a zeroed,
 /// publicly derivable chain key.
 struct RatchetState {
-    // DHs — our current ratchet key pair
-    dr::Key dh_private_key{};
+    // DHs — our current ratchet key pair. The private key is a Secret, so a
+    // key pair's secret is moved in (and wiped at its source), never copied.
+    Secret<dr::KEY_BYTES> dh_private_key;
     dr::Pub dh_public_key{};
     // DHr — peer's current ratchet public key
     std::optional<dr::Pub> dh_remote_public_key;
@@ -258,7 +259,7 @@ struct RatchetState {
     [[nodiscard]] RatchetState clone() const;
 
     void wipe() noexcept {
-        sodium_memzero(dh_private_key.data(), dh_private_key.size());
+        dh_private_key.wipe();
         sodium_memzero(root_key.data(), root_key.size());
         sodium_memzero(send_chain_key.data(), send_chain_key.size());
         sodium_memzero(recv_chain_key.data(), recv_chain_key.size());
@@ -303,10 +304,15 @@ public:
     static DoubleRatchet initiator(const SharedSecret& shared_secret,
                                    const dr::Pub& remote_ratchet_public_key);
 
-    /// Responder ("Bob"): owns the ratchet key pair the initiator targets.
+    /// Responder ("Bob"): takes over the ratchet key pair the initiator
+    /// targets. The key pair is consumed: pass it with std::move; its secret
+    /// key moves into the session and the caller's copy is wiped at the
+    /// call, also when this throws. Starting several sessions from one key
+    /// pair (a reused prekey) takes a deliberate copy per session:
+    /// `responder(ss, RatchetKeyPair{kp.pk, kp.sk.clone()})`.
     /// Cannot send until the first message from the initiator is decrypted.
     static DoubleRatchet responder(const SharedSecret& shared_secret,
-                                   const RatchetKeyPair& own_ratchet_keypair);
+                                   RatchetKeyPair own_ratchet_keypair);
 
     /// Restore from a previously exported state (for persistence). Takes
     /// the state over; @p state is left wiped.
@@ -373,7 +379,7 @@ static_assert(std::is_nothrow_move_assignable_v<DoubleRatchet>);
 
 inline RatchetState RatchetState::clone() const {
     RatchetState c;
-    c.dh_private_key = dh_private_key;
+    c.dh_private_key = dh_private_key.clone();
     c.dh_public_key = dh_public_key;
     c.dh_remote_public_key = dh_remote_public_key;
     c.root_key = root_key;
@@ -432,7 +438,7 @@ inline DoubleRatchet DoubleRatchet::initiator(const SharedSecret& shared_secret,
         throw std::runtime_error("DR: initial KDF failed");
     }
     auto kp = generate_keypair();
-    s.dh_private_key = kp.sk;
+    s.dh_private_key = std::move(kp.sk);
     s.dh_public_key = kp.pk;
     s.dh_remote_public_key = remote_ratchet_public_key;
 
@@ -447,7 +453,9 @@ inline DoubleRatchet DoubleRatchet::initiator(const SharedSecret& shared_secret,
 }
 
 inline DoubleRatchet DoubleRatchet::responder(const SharedSecret& shared_secret,
-                                              const RatchetKeyPair& own_ratchet_keypair) {
+                                              RatchetKeyPair own_ratchet_keypair) {
+    // By value: the caller's key pair was moved into the parameter, which
+    // wipes its secret key on every exit path, including the throws below.
     dr::Pub derived{};
     if (crypto_scalarmult_base(derived.data(), own_ratchet_keypair.sk.data()) != 0 ||
         sodium_memcmp(derived.data(), own_ratchet_keypair.pk.data(), derived.size()) != 0) {
@@ -461,7 +469,7 @@ inline DoubleRatchet DoubleRatchet::responder(const SharedSecret& shared_secret,
                            sizeof(dr::kSkLabel) - 1) != 0) {
         throw std::runtime_error("DR: initial KDF failed");
     }
-    s.dh_private_key = own_ratchet_keypair.sk;
+    s.dh_private_key = std::move(own_ratchet_keypair.sk);
     s.dh_public_key = own_ratchet_keypair.pk;
     s.has_send_chain = false;
     s.has_recv_chain = false;
@@ -513,7 +521,7 @@ inline void DoubleRatchet::dh_ratchet(RatchetState& s, const dr::Pub& remote_pub
     s.has_recv_chain = true;
 
     auto kp = generate_keypair();
-    s.dh_private_key = kp.sk;
+    s.dh_private_key = std::move(kp.sk);
     s.dh_public_key = kp.pk;
 
     dr::x25519(dh_out, s.dh_private_key, remote_pub);
@@ -805,9 +813,10 @@ public:
     std::string create_session(const std::array<uint8_t, crypto_kx_SESSIONKEYBYTES>& shared_secret,
                               const std::array<uint8_t, crypto_kx_PUBLICKEYBYTES>& remote_pk);
 
-    /// Create a responder session owning @p own_ratchet_keypair.
+    /// Create a responder session that takes @p own_ratchet_keypair over
+    /// (consumed, as in DoubleRatchet::responder: pass it with std::move).
     std::string create_responder_session(const std::array<uint8_t, crypto_kx_SESSIONKEYBYTES>& shared_secret,
-                                         const RatchetKeyPair& own_ratchet_keypair);
+                                         RatchetKeyPair own_ratchet_keypair);
     
     bool has_session(const std::string& session_id) const;
     void remove_session(const std::string& session_id);
@@ -987,7 +996,7 @@ inline std::string RatchetSessionManager::create_session(
 
 inline std::string RatchetSessionManager::create_responder_session(
     const std::array<uint8_t, crypto_kx_SESSIONKEYBYTES>& shared_secret,
-    const RatchetKeyPair& own_ratchet_keypair) {
+    RatchetKeyPair own_ratchet_keypair) {
 
     std::lock_guard<std::mutex> lock(sessions_mutex_);
 
@@ -996,7 +1005,7 @@ inline std::string RatchetSessionManager::create_responder_session(
     std::string session_id = detail::dr_session_id_hex(id_bytes.data(), id_bytes.size());
 
     sessions_[session_id] = std::make_unique<DoubleRatchet>(
-        DoubleRatchet::responder(shared_secret, own_ratchet_keypair));
+        DoubleRatchet::responder(shared_secret, std::move(own_ratchet_keypair)));
     return session_id;
 }
 
