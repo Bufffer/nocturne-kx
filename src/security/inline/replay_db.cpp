@@ -44,8 +44,9 @@ namespace {
 /// Metadata lines use the "key:value" layout of the counter lines. Their
 /// keys start with '#', which no counter key can: make_scope_key() always
 /// starts with "rx=", and stores from before scoped keys used hex keys.
-constexpr char             kMetaPrefix      = '#';
-constexpr std::string_view kCounterBoundKey = "#counter-bound";
+constexpr char             kMetaPrefix       = '#';
+/// The one metadata line this version writes and understands.
+constexpr std::string_view kCounterBoundLine = "#counter-bound:1";
 
 /// Every counter key starts with this, so no counter line can ever be read
 /// as metadata.
@@ -742,22 +743,24 @@ void ReplayDB::load(ReplayDbOpen mode) {
     std::istringstream iss{json_s};
     std::string        line;
     while (std::getline(iss, line)) {
+        if (!line.empty() && line.front() == kMetaPrefix) {
+            // Metadata is authenticated like the counters and is never
+            // skipped, with a value or without one (a line without ':' used
+            // to be dropped before this check): a flag this version does not
+            // know may carry a requirement it would otherwise silently drop.
+            if (line != kCounterBoundLine) {
+                const std::string_view name = std::string_view{line}.substr(0, line.find(':'));
+                throw std::runtime_error{"replay db carries unsupported metadata: " + std::string{name}};
+            }
+            stored_bound = true;
+            continue;
+        }
         // Composite keys may contain ':' (rx=tx:hex&snd=-&sid=-), so
         // split on the LAST colon — the counter is always trailing.
         const auto pos = line.rfind(':');
         if (pos == std::string::npos) continue;
         const std::string k       = line.substr(0, pos);
         const std::string val_str = line.substr(pos + 1);
-        if (!k.empty() && k.front() == kMetaPrefix) {
-            // Metadata is authenticated like the counters and is never
-            // skipped: a flag this version does not know may carry a
-            // requirement it would otherwise silently drop.
-            if (k != kCounterBoundKey || val_str != "1") {
-                throw std::runtime_error{"replay db carries unsupported metadata: " + k};
-            }
-            stored_bound = true;
-            continue;
-        }
         if (val_str.empty()) continue;
         try {
             const std::uint64_t v = std::stoull(val_str);
@@ -830,7 +833,7 @@ Bytes ReplayDB::seal_unlocked(std::uint64_t version) const {
     // lock the store out. Sized up front, before anything is built.
     std::size_t file_bytes = 8 + crypto_aead_xchacha20poly1305_ietf_NPUBBYTES + 4 +
                              crypto_aead_xchacha20poly1305_ietf_ABYTES;
-    if (counter_bound_) file_bytes += kCounterBoundKey.size() + 3;  // ":1\n"
+    if (counter_bound_) file_bytes += kCounterBoundLine.size() + 1;
     for (const auto& [key, counter] : m_) file_bytes += key.size() + 1 + decimal_digits(counter) + 1;
     if (file_bytes > kMaxFileBytes) {
         throw std::runtime_error{"replay db would exceed its " + std::to_string(kMaxFileBytes) +
@@ -838,7 +841,7 @@ Bytes ReplayDB::seal_unlocked(std::uint64_t version) const {
     }
 
     std::ostringstream oss;
-    if (counter_bound_) oss << kCounterBoundKey << ":1\n";
+    if (counter_bound_) oss << kCounterBoundLine << '\n';
     for (const auto& [key, counter] : m_) oss << key << ':' << counter << '\n';
     const std::string js = oss.str();
 

@@ -1462,8 +1462,11 @@ TEST_CASE("ReplayDB: stores without metadata open as before; unknown metadata is
     // The binding is a line of the authenticated content.
     write_store_v1(t.path, t.key, 5, "#counter-bound:1\nrx=peer&snd=-&sid=-:9\n");
     REQUIRE_THROWS_WITH(ReplayDB(t.path, t.key), ContainsSubstring("bound"));
-    // Metadata this version does not understand is refused, not skipped.
-    for (const std::string meta : {"#counter-bound:2\n", "#future-flag:1\n"}) {
+    // Metadata this version does not understand is refused, not skipped,
+    // also a flag without a value (Review RC-8: a line without ':' was
+    // dropped before the metadata check saw it).
+    for (const std::string meta : {"#counter-bound:2\n", "#future-flag:1\n", "#require-tpm\n",
+                                   "#counter-bound\n", "#\n"}) {
         CAPTURE(meta);
         write_store_v1(t.path, t.key, 5, meta + "rx=peer&snd=-&sid=-:9\n");
         REQUIRE_THROWS_WITH(ReplayDB(t.path, t.key), ContainsSubstring("unsupported metadata"));
