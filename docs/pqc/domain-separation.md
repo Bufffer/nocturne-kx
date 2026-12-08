@@ -17,9 +17,9 @@ bound to another, and the AEAD silently failed at decryption time
 without the receiver ever knowing why.
 
 
-After the fix, both sides bind to `pqc::PROTOCOL_VERSION` (currently
-4). It is a separate constant from the packet `ver` byte, which is also
-4 today. See
+Today the hybrid KEM binds no out-of-band version at all: its ciphertext
+carries its own version byte (`HybridKEM::CIPHERTEXT_VERSION`, currently
+5) and its combiner label is fixed (`NOCTURNE-HYBRID-KEM-v2`). See
 [wire-format version policy](../guide/wire-format#version-policy).
 
 ## The labels
@@ -29,7 +29,7 @@ key.
 
 | Context | Construction |
 |---------|--------------|
-| Hybrid KEM combiner | `BLAKE2b-256(key = "nocturne-hybrid-kem-v1", x25519_ss ‖ mlkem_ss ‖ u32be(PROTOCOL_VERSION) ‖ "encapsulation")` |
+| Hybrid KEM combiner | `BLAKE2b-256(mlkem_ss ‖ x25519_ss ‖ x25519_eph_pk ‖ x25519_receiver_pk ‖ "NOCTURNE-HYBRID-KEM-v2")`, unkeyed, label last |
 | AEAD key, KEM modes | `BLAKE2b-256(key = "nocturne-kem-tx-v4", kem_secret)` |
 | AEAD key, X25519 mode | `BLAKE2b-256(key = "nocturne-tx-v3", crypto_kx session key)` |
 | `--ratchet` mix | `BLAKE2b-256(key = "nocturne-ratchet-v3", aead_key ‖ dh)` |
@@ -39,7 +39,7 @@ key.
 | Handshake v2 | transcript prefix `"NOCTURNE-HS-V2"`, KDF context `"NKXHS002"` |
 | Double Ratchet | `"NocturneDR-v2"` (AD), `"NocturneDR-v2-RK"` / `-CK` / `-MK` (KDFs) |
 
-Only `PROTOCOL_VERSION` is a variable input; the version suffixes in the
+No label takes a variable version input: the version suffixes in the
 labels are fixed strings.
 
 ## Why this matters
@@ -78,11 +78,13 @@ sanitizer jobs couldn't. The lesson is now permanent:
 
 ## When you'd revise this
 
+Bump the hybrid KEM's `CIPHERTEXT_VERSION` and its combiner label when:
+
+- The combiner construction changes.
+- The combiner inputs change (e.g. adding HQC alongside ML-KEM).
+
 Bump `PROTOCOL_VERSION` when:
 
-- The combiner construction changes (e.g. to bind the KEM ciphertexts,
-  NKX-AUD-008).
-- The combiner inputs change (e.g. adding HQC alongside ML-KEM).
 - The AEAD key derivation function changes.
 
 Bump the packet `ver` byte when:

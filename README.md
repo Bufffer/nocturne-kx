@@ -8,7 +8,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![C++23](https://img.shields.io/badge/C%2B%2B-23-blue)](#build)
 
-Nocturne-KX is a C++23 cryptographic communication toolkit built around a hybrid post-quantum KEM. It combines classical X25519 ECDH with ML-KEM-1024 (CRYSTALS-Kyber, NIST FIPS 203); the two shared secrets are hashed together with keyed BLAKE2b, so recovering a packet key needs both. Packets can be signed with Ed25519, ML-DSA-87 (CRYSTALS-Dilithium, NIST FIPS 204) or both concatenated, in which case both signatures must verify. Every primitive comes from libsodium or liboqs. The constructions built on top of them (the KEM combiner, the packet key schedule and format) are this project's own; they are not NIST SP 800-56C constructions and have not had an independent review.
+Nocturne-KX is a C++23 cryptographic communication toolkit built around a hybrid post-quantum KEM. It combines classical X25519 ECDH with ML-KEM-1024 (CRYSTALS-Kyber, NIST FIPS 203) through an X-Wing-style hash combiner, so recovering a packet key needs both. Packets can be signed with Ed25519, ML-DSA-87 (CRYSTALS-Dilithium, NIST FIPS 204) or both concatenated, in which case both signatures must verify. Every primitive comes from libsodium or liboqs. The constructions built on top of them (the KEM combiner, the packet key schedule and format) are this project's own; they are not NIST SP 800-56C constructions and have not had an independent review.
 
 It ships as one command-line binary, dynamically linked against libsodium, OpenSSL (TLS builds), the C++ runtime and liboqs (statically when CMake builds liboqs itself). Each invocation does one job and exits: there is no daemon, server mode or configuration file. It is a research prototype without an independent security audit.
 
@@ -156,7 +156,7 @@ cat plaintext
 | `hybrid` | `--kem hybrid` | 1601 B (1 B version + 32 B X25519 + 1568 B ML-KEM) | 32 B (combined) | Yes |
 | `mlkem` | `--kem mlkem` | 1568 B | 32 B | Yes (only) |
 
-Hybrid mode combines the two shared secrets as `BLAKE2b-256(key = "nocturne-hybrid-kem-v1", ss_x25519 || ss_mlkem || u32be(4) || "encapsulation")`, where 4 is `pqc::PROTOCOL_VERSION`. This combiner is project-specific: it is not the NIST SP 800-56C Rev. 2 KDF, and it does not bind the KEM ciphertexts or public keys (NKX-AUD-008). Inside a packet the KEM type and ciphertext are covered by the AEAD associated data, so a modified ciphertext is rejected; code that uses `HybridKEM` on its own must bind the ciphertext itself. `hybrid` is the recommended mode, but the CLI default is `x25519`.
+Hybrid mode derives the key with an X-Wing-style combiner, `BLAKE2b-256(ss_MLKEM || ss_X25519 || ct_X25519 || pk_X25519 || "NOCTURNE-HYBRID-KEM-v2")`, which binds the X25519 ephemeral key and the recipient's X25519 key (NKX-AUD-008). It is not the NIST SP 800-56C Rev. 2 KDF. The KEM ciphertext starts with its own version byte (5); ciphertexts from the earlier combiner (version 4) are rejected. Inside a packet the KEM type and ciphertext are also covered by the AEAD associated data. `hybrid` is the recommended mode, but the CLI default is `x25519`.
 
 
 ## HSM integration
@@ -229,7 +229,7 @@ CI (GitHub Actions) runs on pushes and pull requests to `main`. The `CMake` work
 
 ## Security
 
-Every cipher, hash, MAC, signature, KEM and RNG call is a libsodium or liboqs call. The constructions that combine them (the hybrid KEM combiner, the packet key schedule and format, the replay DB store, the handshake) are this project's own and have not had an independent review. `src/core/side_channel.cpp` also has a few small hand-written constant-time helpers (`ct_select`, `constant_time_conditional_copy`, the deprecated `constant_time_string_compare`). Treat any hand-rolled cipher, hash or MAC in `src/` as a bug.
+Every cipher, hash, MAC, signature, KEM and RNG call is a libsodium or liboqs call. The constructions that combine them (the X-Wing-style hybrid KEM combiner, the packet key schedule and format, the replay DB store, the handshake) are this project's own and have not had an independent review. Treat any hand-rolled cipher, hash or MAC in `src/` as a bug.
 
 To report a vulnerability, email **serdarogluibrahim@gmail.com**. Do not open a public issue.
 

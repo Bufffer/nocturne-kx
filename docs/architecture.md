@@ -52,7 +52,7 @@ after the packet authenticates. It writes no audit-log entry.
 Sender side:
 
 1. `KEMFactory::create(HYBRID_X25519_MLKEM1024)` → `encapsulate(receiver_pk)` returns a 1601 B ciphertext (1 B version, 32 B X25519 ephemeral key, 1568 B ML-KEM ciphertext) + 32 B shared secret.
-2. Inside `encapsulate`, `combine_secrets` computes `BLAKE2b-256(key = "nocturne-hybrid-kem-v1", x25519_ss || mlkem_ss || u32be(pqc::PROTOCOL_VERSION = 4) || "encapsulation")`. This is a project-specific combiner, not the SP 800-56C Rev. 2 KDF, and it does not bind the ciphertexts or public keys (NKX-AUD-008).
+2. Inside `encapsulate`, `HybridKEM::combine` derives that secret as `BLAKE2b-256(mlkem_ss || x25519_ss || x25519_eph_pk || x25519_receiver_pk || "NOCTURNE-HYBRID-KEM-v2")`: an X-Wing-style combiner, not an SP 800-56C R2 KDF.
 3. The AEAD key is `BLAKE2b-256(key = "nocturne-kem-tx-v4", combined secret)`. XChaCha20-Poly1305 with a fresh random nonce encrypts the plaintext; the associated data covers the header fields, the signer binding, the KEM type and ciphertext, and the caller's AAD. Output carries a 16 B Poly1305 tag.
 4. `SignatureFactory` signs the serialised packet with the signature fields cleared; the resulting signature lives in the packet's trailing block.
 5. `packet.cpp::serialize` writes the v4 wire format. Every step returns `Result<T>`; the first typed error short-circuits the chain.
@@ -108,9 +108,10 @@ CI against SoftHSM2, see `.github/workflows/cmake.yml` step
 
 > Never roll your own primitives. Every cipher, hash, MAC, signature,
 > KEM and RNG call in Nocturne-KX is a libsodium or liboqs call. The
-> constructions built from them (the hybrid KEM combiner, the packet key
-> schedule and format, the replay DB store, the handshake) are this
-> project's own and have not had an independent review.
+> constructions built from them (the X-Wing-style hybrid KEM combiner,
+> the packet key schedule and format, the replay DB store, the
+> handshake) are this project's own and have not had an independent
+> review.
 
 In practice that means:
 

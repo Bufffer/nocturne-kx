@@ -68,16 +68,18 @@ Oversized fields are rejected at `deserialize` time with
 
 ## Version policy
 
-`pqc::PROTOCOL_VERSION` (currently 4, in `src/pqc/pqc_config.hpp`) is
-**distinct** from the packet's `ver` byte (`VERSION`, also 4 since the
-header-authentication change). The protocol version is the value bound
-into the KDF combiner for hybrid KEM secret derivation; the packet
-version is the on-the-wire format tag. They evolve on different axes:
+The hybrid KEM ciphertext starts with its own version byte,
+`HybridKEM::CIPHERTEXT_VERSION` (currently 5), which is **distinct**
+from the packet's `ver` byte. It versions the KEM ciphertext layout and
+the combiner together; the packet version is the on-the-wire format
+tag. They evolve on different axes:
 
-- A new hybrid combiner bumps `pqc::PROTOCOL_VERSION` without touching
-  the wire format.
-- An incompatible wire change bumps `ver` without changing the combiner.
+- A new hybrid combiner bumps `CIPHERTEXT_VERSION` and the combiner
+  label without touching the packet format. Version 5 introduced the
+  X-Wing-style combiner; version 4 KEM ciphertexts are rejected.
+- A new wire field bumps `ver` without changing the combiner.
 
-Conflating these two surfaces silently (sender and receiver derive
-different secrets) was the bug fixed by commit `9b5c00b`, see
+Conflating two version values silently (sender and receiver derive
+different secrets) was the bug fixed by commit `9b5c00b`; the KEM now
+reads its version only from the ciphertext itself, see
 [lessons learned](https://github.com/Bufffer/nocturne-kx/blob/main/CHANGELOG.md).

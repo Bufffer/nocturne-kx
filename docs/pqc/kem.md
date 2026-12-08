@@ -43,27 +43,25 @@ use `-Werror`).
 ## Hybrid combiner
 
 ```
-combined_ss = BLAKE2b-256(
-    key = "nocturne-hybrid-kem-v1",
-    x25519_ss || mlkem_ss || u32be(PROTOCOL_VERSION) || "encapsulation"
-)
+ss = BLAKE2b-256(ss_M || ss_X || ct_X || pk_X || "NOCTURNE-HYBRID-KEM-v2")
 ```
 
-`PROTOCOL_VERSION` (`pqc::PROTOCOL_VERSION`, currently 4) is hashed in so
-that a future combiner change is a signalled break, not a silent one.
-The packet layer then derives the AEAD key as
-`BLAKE2b-256(key = "nocturne-kem-tx-v4", combined_ss)`.
+`ss_M` is the ML-KEM-1024 shared secret, `ss_X` the X25519 shared
+secret, `ct_X` the sender's ephemeral X25519 public key as sent and
+`pk_X` the receiver's X25519 public key. This is the X-Wing structure
+(draft-connolly-cfrg-xwing-kem) with BLAKE2b-256 in place of SHA3-256
+and ML-KEM-1024 in place of ML-KEM-768. It is not X-Wing itself, so
+X-Wing's test vectors do not apply, and it is not a NIST SP 800-56C R2
+KDF. Hashing `ct_X` and `pk_X` binds the X25519 half to its ciphertext
+and recipient. The hybrid ciphertext starts with a version byte (5);
+version 4 (the earlier combiner, which hashed neither) and any other
+value are rejected, so a combiner change is a signalled break, not a
+silent one.
 
-This is a project-specific construction, **not** the NIST SP 800-56C
-Rev. 2 KDF (no approved hash, no FixedInfo), and it has no published
-analysis. It also does not bind the KEM ciphertexts or public keys
-(NKX-AUD-008): X25519 ignores the top bit of a public key (RFC 7748), so
-flipping that bit in the ephemeral key gives a second ciphertext that
-decapsulates to the same secret. Inside a Nocturne packet this does not
-matter, because the KEM type and the whole ciphertext are part of the
-AEAD associated data and any change fails authentication. If you use
-`HybridKEM` on its own, put the ciphertext (and the recipient's public
-key) into your own transcript or key derivation.
+The packet layer then derives the AEAD key as
+`BLAKE2b-256(key = "nocturne-kem-tx-v4", ss)`. Inside a Nocturne packet the
+KEM type and the whole ciphertext are also part of the AEAD associated
+data, so any change to them fails authentication.
 
 ## Sizes at a glance
 
@@ -100,7 +98,7 @@ because it would complicate the constant-time analysis.
 | `KemTypeUnknown`       | Requested wire ID is not compiled in. Adversarial type byte from a malformed packet. |
 | `KemSizeMismatch`      | `receiver_pk` size doesn't match the declared KEM type. |
 | `KemEncapsulateFailed` | libsodium / liboqs internal failure (extremely rare; usually a build issue). |
-| `KemDecapsulateFailed` | Ciphertext doesn't decapsulate against this secret key. Either a wrong key or active tampering. |
+| `KemDecapsulateFailed` | Ciphertext doesn't decapsulate against this secret key. Either a wrong key, active tampering, or a hybrid ciphertext version this build does not accept (e.g. 4, from a build before the X-Wing-style combiner). |
 
 `KEMInterface` itself throws (`std::invalid_argument`,
 `std::runtime_error`); `encrypt_packet_kem` / `decrypt_packet_kem`
