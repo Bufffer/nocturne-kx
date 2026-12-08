@@ -30,8 +30,10 @@
 /**
  * @brief Enable Post-Quantum Cryptography support
  *
- * When enabled, Nocturne-KX will compile with liboqs and support PQC algorithms.
- * This flag is automatically set by CMake when ENABLE_PQC=ON.
+ * CMake defines it when ENABLE_PQC=ON. When it is undefined, this header
+ * defines it as 1, so a file that includes this header before testing the
+ * macro sees PQC as enabled even in an ENABLE_PQC=OFF build. That is latent
+ * today and tracked as NC-37 (fix planned with the library work, P2.7).
  */
 #ifndef NOCTURNE_ENABLE_PQC
 #define NOCTURNE_ENABLE_PQC 1

@@ -1287,7 +1287,7 @@ int main(int argc, char** argv) {
             std::cout << "  - Signatures: Ed25519, and ML-DSA-87 or hybrid through --pqc-sig-type\n";
             std::cout << "  - Replay protection: opt-in (--replay-db), only for a pinned signer\n";
             std::cout << "  - Rotation floor: --min-rotation against a sender-chosen rotation_id\n";
-            std::cout << "  - HSM: Ed25519 signing through PKCS#11, tested with SoftHSM2 only\n\n";
+            std::cout << "  - HSM: Ed25519 signing through PKCS#11; the PKCS11HSM class is tested with SoftHSM2 only, the CLI's hsm:// path is untested\n\n";
 
             std::cout << "What it does not do:\n";
             std::cout << "  - No independent security audit; research prototype\n";

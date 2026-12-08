@@ -136,7 +136,7 @@ struct AuditLoggerConfig {
     // File output
     std::optional<std::filesystem::path> log_file;        ///< Main log file (JSON Lines)
     std::optional<std::filesystem::path> chain_file;      ///< Chain state file
-    std::optional<std::filesystem::path> worm_dir;        ///< WORM directory (write-once)
+    std::optional<std::filesystem::path> worm_dir;        ///< Mirror directory: copies with the owner-write bit cleared; not WORM
 
     // Signing
     bool enable_signing = false;                          ///< Enable Ed25519 signatures
@@ -707,7 +707,7 @@ private:
     }
 
     /**
-     * @brief Write record to WORM storage
+     * @brief Copy the record into the mirror directory (best effort; not WORM)
      */
     void write_to_worm(const AuditRecord& record) {
         if (!config_.worm_dir) return;

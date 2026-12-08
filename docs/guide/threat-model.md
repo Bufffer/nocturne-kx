@@ -217,9 +217,10 @@ assumes a fundamentally cooperative network.
 
 Nocturne is open source. A malicious or mistaken commit that lands on
 `main` ships in the next release; nothing checks for it at run time.
-There is no CLA and no CONTRIBUTING process. The code is written by the
-maintainer with AI assistance and reviewed by the maintainer and AI
-agents; no review by a second person is on record (see `AI_USAGE.md`).
+There is no CLA and no CONTRIBUTING process. AI agents write most
+changes under the maintainer's direction and AI agents review them; the
+maintainer decides and merges. No independent human review is on record
+(see `AI_USAGE.md` in the repository root).
 CI tests, sanitizers and scanners are the automatic checks.
 
 ### Quantum adversaries who have already broken ML-KEM-1024

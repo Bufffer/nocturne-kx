@@ -341,7 +341,7 @@ public:
     }
 
     /**
-     * @brief Approve pending rotation (dual control)
+     * @brief Record an approver name for a pending rotation (unauthenticated; not dual control)
      * @param key_id Pending key ID
      * @param approver Approver ID
      * @return true if rotation completed

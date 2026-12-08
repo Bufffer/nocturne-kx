@@ -162,10 +162,13 @@ failures reach the CLI as plain messages (`ERR: <message>` or
 
 - Subcommand names: stable across the 4.x line.
 - Flag names: additive, new flags may appear; existing flags don't
-  change meaning.
+  change meaning. Exception: `encrypt --ratchet` was removed because it
+  never provided forward secrecy (NKX-AUD-007; see the CHANGELOG).
+  Further breaking changes are planned (for example, `decrypt` will
+  require a pinned sender), so this promise is under review (ADR-007).
 - Wire format: governed by the packet `ver` byte, not the CLI version.
 - Error codes (`src/core/error.hpp` integer values): never renumbered;
-  the SIEM contract depends on them.
+  scripts and log consumers may rely on them.
 
 Anything *not* on that list (output text, progress messages, internal
 JSON shapes) is best-effort.

@@ -125,9 +125,10 @@ Current practice, as it is (`AI_USAGE.md` describes how AI tools are
 used in this project):
 
 1. **Code Review**
-   - Code is written by the maintainer with AI assistance and reviewed
-     by the maintainer and by AI review agents. No rule requires a second
-     human reviewer, and no such review is on record.
+   - AI agents (Claude Code) write most changes under the maintainer's
+     direction, and AI review agents check them; the maintainer decides
+     and merges. No independent human review is on record, and no rule
+     requires one.
    - Static analysis runs in CI: the cppcheck step in `cmake.yml` fails
      the run on a finding; clang-tidy and CodeQL only report
    - Run the fuzzer on new parsing code
