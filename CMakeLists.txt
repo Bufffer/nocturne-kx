@@ -700,6 +700,12 @@ if(BUILD_FUZZER)
     message(STATUS "Fuzzer target configured with compiler: ${CMAKE_CXX_COMPILER_ID}")
 endif()
 
+# Per-module libFuzzer harnesses (fuzz-<name>, Clang + BUILD_FUZZER) and their
+# standalone CTest drivers (fuzz-<name>-driver, BUILD_TESTS).
+if(BUILD_FUZZER OR BUILD_TESTS)
+    include(tests/fuzz/fuzz_targets.cmake)
+endif()
+
 # ============================================================================
 # INSTALLATION
 # ============================================================================
