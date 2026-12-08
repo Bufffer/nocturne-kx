@@ -1527,9 +1527,10 @@ TEST_CASE("TcpTlsTransport::send puts a whole frame into one TLS record",
 
 TEST_CASE("frames kept for a retry parse back over TCP too", "[transport][tls]") {
     // send() handed the retry queue the bytes as they went on the wire,
-    // length prefix included, so due_retries() output did not parse and
-    // MemoryTransport's retransmission, send(parse_frame(raw)), threw
-    // "unknown frame type" over TCP (Review TLS-5).
+    // length prefix included, so due_retries() output did not parse
+    // (Review TLS-5). The queue keeps the serialized frame, under the number
+    // send() gave it, and resend() writes it again unchanged: a send() would
+    // number it anew (NKX014-R1).
     using nocturne::transport::parse_frame;
     using nocturne::transport::serialize_frame;
     EphemeralCert ec;
@@ -1550,12 +1551,14 @@ TEST_CASE("frames kept for a retry parse back over TCP too", "[transport][tls]")
     const Bytes ct{1, 2, 3};
     Session sess(2, FeatureSet{});
     TcpTlsTransport client(sess, "127.0.0.1", port, client_config(ec));
-    const Frame f = sess.make_data(aad, ct);
-    client.send(f);
+    const uint64_t seq = client.send(sess.make_data(aad, ct));
+    CHECK(seq == 1);
     const std::vector<Bytes> due = sess.due_retries(std::chrono::milliseconds(0));
     REQUIRE(due.size() == 1);
-    CHECK(due[0] == serialize_frame(f));  // what MemoryTransport keeps
-    client.send(parse_frame(due[0]));     // what MemoryTransport::pump_retries() does
+    const Frame kept = parse_frame(due[0]);  // no length prefix: it parses
+    CHECK(kept.header.seq == seq);
+    CHECK(due[0] == serialize_frame(kept));  // what MemoryTransport keeps
+    client.resend(due[0]);                   // what MemoryTransport::pump_retries() does
     client.close();
 
     REQUIRE(server.wait_for(10s) == std::future_status::ready);
@@ -1563,7 +1566,7 @@ TEST_CASE("frames kept for a retry parse back over TCP too", "[transport][tls]")
     const std::vector<Frame> got = server.get();
     REQUIRE(got.size() == 2);  // the frame, then its retransmission
     for (const Frame& g : got) {
-        CHECK(g.header.seq == f.header.seq);
+        CHECK(g.header.seq == seq);
         REQUIRE(g.data.has_value());
         CHECK(g.data->aad == aad);
         CHECK(g.data->ciphertext == ct);

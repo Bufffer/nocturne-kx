@@ -1375,6 +1375,37 @@ public:
     }
 
     /**
+     * @brief Write a frame from Session::due_retries() again, unchanged: the
+     *        same bytes under the same sequence number, as
+     *        MemoryTransport::pump_retries() does. It is neither numbered nor
+     *        kept for retry again; the retry queue counted the attempt.
+     *
+     * @throws std::length_error for a frame over kMaxFrameSize, before
+     *         anything is written. Otherwise as send(): TlsTimeoutError for a
+     *         frame not written within frame_timeout, TlsConnectionError for
+     *         other failures; both close the transport.
+     */
+    void resend(const Bytes& frame) {
+        if (!is_open()) throw std::runtime_error("TLS resend on closed transport");
+        check_connection_deadline();
+        const std::size_t n = frame.size();
+        if (n > kMaxFrameSize) {
+            throw std::length_error("TLS frame of " + std::to_string(n) + " bytes exceeds the " +
+                                    std::to_string(kMaxFrameSize) + "-byte cap");
+        }
+        // One buffer, so the frame still leaves in one SSL_write. The copy
+        // is ciphertext, and the queue keeps its own bytes for later resends.
+        Bytes wire;
+        wire.reserve(kLengthPrefix + n);
+        wire.push_back(static_cast<uint8_t>((n >> 24) & 0xFF));
+        wire.push_back(static_cast<uint8_t>((n >> 16) & 0xFF));
+        wire.push_back(static_cast<uint8_t>((n >> 8) & 0xFF));
+        wire.push_back(static_cast<uint8_t>(n & 0xFF));
+        wire.insert(wire.end(), frame.begin(), frame.end());
+        write_all(wire.data(), wire.size(), within(limits_.frame));
+    }
+
+    /**
      * @brief Block until one full frame is received and parsed. Returns
      *        std::nullopt on clean peer close (or on a closed transport).
      *
