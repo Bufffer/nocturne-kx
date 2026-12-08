@@ -19,10 +19,12 @@
 #include "../../src/pqc/kem/mlkem_wrapper.hpp"
 #include "../../src/pqc/kem/hybrid_kem.hpp"
 #include "../../src/pqc/kem/kem_factory.hpp"
+#include "../../src/core/secret.hpp"
 #include "../../src/core/side_channel.hpp"
 #include <sodium.h>
 #include <oqs/oqs.h>
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <optional>
@@ -54,6 +56,10 @@ std::string hex(std::span<const std::uint8_t> bytes) {
 
 bool same_secret(const KEMSharedSecret& a, const KEMSharedSecret& b) {
     return constant_time_compare(a.secret.data(), b.secret.data(), a.secret.size());
+}
+
+bool same_secret(const KEMSharedSecret& a, const nocturne::Secret<32>& b) {
+    return constant_time_compare(a.secret.data(), b.data(), b.size());
 }
 
 KEMCiphertext hybrid_ciphertext(std::vector<std::uint8_t> bytes) {
@@ -259,44 +265,47 @@ TEST_CASE("Hybrid KEM: the shared secret is the documented combiner hash",
           "[pqc][hybrid][combiner][regression]") {
     // Recompute the key from its parts with libsodium and liboqs directly,
     // without HybridKEM::combine. This pins the input order, the ct_X bytes
-    // and the pk_X source (the receiver's published X25519 key).
+    // and the pk_X source (the receiver's published X25519 key). The secret
+    // key is read in place, and every secret below lives in a Secret, which
+    // wipes it on every exit, a failed REQUIRE included.
     REQUIRE(sodium_init() >= 0);
     HybridKEM hybrid;
     auto kp = hybrid.generate_keypair();
     auto [ct, ss_enc] = hybrid.encapsulate(kp.public_key);
     auto ss_dec = hybrid.decapsulate(ct, kp.secret_key);
 
-    const auto& c = ct.ciphertext;
+    const std::span<const std::uint8_t> c{ct.ciphertext};
     REQUIRE(c.size() == 1 + 32 + MLKEMWrapper::CIPHERTEXT_BYTES);
     CHECK(c[0] == kHybridVersion);
+    const std::span<const std::uint8_t> sk{kp.secret_key};  // [sk_X || sk_M]
+    REQUIRE(sk.size() == 32 + MLKEMWrapper::SECRET_KEY_BYTES);
+    const std::span<const std::uint8_t> pk{kp.public_key};  // [pk_X || pk_M]
+    REQUIRE(pk.size() == 32 + MLKEMWrapper::PUBLIC_KEY_BYTES);
 
-    Bytes32 ss_x{};  // X25519(sk_X, ct_X)
-    REQUIRE(crypto_scalarmult(ss_x.data(), kp.secret_key.data(), c.data() + kCtX) == 0);
+    nocturne::Secret<crypto_scalarmult_BYTES> ss_x;  // X25519(sk_X, ct_X)
+    REQUIRE(crypto_scalarmult(ss_x.data(), sk.data(), c.data() + kCtX) == 0);
 
-    KEMCiphertext ct_m;  // ML-KEM-1024 decapsulation of ct_M with sk_M
-    ct_m.type = KEMType::PURE_MLKEM1024;
-    ct_m.ciphertext.assign(c.begin() + kCtX + 32, c.end());
-    std::vector<std::uint8_t> sk_m(kp.secret_key.begin() + 32, kp.secret_key.end());
-    auto ss_m = MLKEMWrapper{}.decapsulate(ct_m, sk_m);
-    sodium_memzero(sk_m.data(), sk_m.size());
+    nocturne::Secret<MLKEMWrapper::SHARED_SECRET_BYTES> ss_m;  // ML-KEM-1024: ct_M under sk_M
+    MLKEMWrapper{}.decapsulate_into(c.subspan<kCtX + 32, MLKEMWrapper::CIPHERTEXT_BYTES>(),
+                                    sk.subspan<32, MLKEMWrapper::SECRET_KEY_BYTES>(),
+                                    std::span<std::uint8_t, MLKEMWrapper::SHARED_SECRET_BYTES>{ss_m});
 
     static constexpr std::string_view kLabel = "NOCTURNE-HYBRID-KEM-v2";
-    std::vector<std::uint8_t> input;
-    input.insert(input.end(), ss_m.secret.begin(), ss_m.secret.end());
-    input.insert(input.end(), ss_x.begin(), ss_x.end());
-    input.insert(input.end(), c.begin() + kCtX, c.begin() + kCtX + 32);            // ct_X
-    input.insert(input.end(), kp.public_key.begin(), kp.public_key.begin() + 32);  // pk_X
-    input.insert(input.end(), kLabel.begin(), kLabel.end());
+    nocturne::Secret<4 * 32 + kLabel.size()> input;  // holds both secrets
+    std::uint8_t* out = input.data();
+    out = std::ranges::copy(ss_m, out).out;
+    out = std::ranges::copy(ss_x, out).out;
+    out = std::ranges::copy(c.subspan(kCtX, 32), out).out;  // ct_X
+    out = std::ranges::copy(pk.first(32), out).out;         // pk_X
+    out = std::ranges::copy(kLabel, out).out;
+    REQUIRE(out == input.end());
     REQUIRE(input.size() == 150);
 
-    Bytes32 expected{};
+    nocturne::Secret<32> expected;
     REQUIRE(crypto_generichash(expected.data(), expected.size(),
                                input.data(), input.size(), nullptr, 0) == 0);
-    REQUIRE(hex(ss_enc.secret) == hex(expected));
-    REQUIRE(hex(ss_dec.secret) == hex(expected));
-
-    sodium_memzero(ss_x.data(), ss_x.size());
-    sodium_memzero(input.data(), input.size());
+    REQUIRE(same_secret(ss_enc, expected));
+    REQUIRE(same_secret(ss_dec, expected));
 }
 
 TEST_CASE("Hybrid KEM: flipping bit 255 of ct_X changes the key",
