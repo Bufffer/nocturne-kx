@@ -113,6 +113,40 @@ owner_only perm/receiver_x25519_sk.bin || fail "regenerated secret key is readab
 [ "$(ls perm | wc -l)" -eq 4 ] || fail "unexpected files in perm/: $(ls perm)"
 pass "regenerating a key replaces a world-readable secret key file"
 
+# A directory that refuses new entries while its key files stay writable:
+# regenerating fails before either file changes, so the old pair still
+# works. It used to rewrite the public key in place first (Review CLI-7).
+lock_dir() {   # lock_dir <dir> on|off: refuse (or allow again) new entries
+    case "$(uname -s)" in
+        MINGW*|MSYS*|CYGWIN*)
+            if [ "$2" = on ]; then
+                MSYS_NO_PATHCONV=1 icacls "$(cygpath -w "$1")" /deny "$USERNAME:(WD)" >/dev/null
+            else
+                MSYS_NO_PATHCONV=1 icacls "$(cygpath -w "$1")" /remove:d "$USERNAME" >/dev/null
+            fi ;;
+        *)  if [ "$2" = on ]; then chmod 555 "$1"; else chmod 755 "$1"; fi ;;
+    esac
+}
+if [ "$(id -u)" -eq 0 ]; then
+    echo "  skip - root ignores directory permissions"
+else
+    "$BIN" gen-receiver locked >/dev/null
+    pair_before="$(cksum locked/receiver_x25519_pk.bin locked/receiver_x25519_sk.bin)"
+    lock_dir locked on
+    set +e
+    regen_out="$("$BIN" gen-receiver locked 2>&1)"; regen_rc=$?
+    set -e
+    lock_dir locked off
+    [ "$regen_rc" -ne 0 ] || fail "gen-receiver succeeded in a directory that refuses new files"
+    [ "$(cksum locked/receiver_x25519_pk.bin locked/receiver_x25519_sk.bin)" = "$pair_before" ] \
+        || { echo "$regen_out" >&2; fail "a failed gen-receiver changed the key pair"; }
+    "$BIN" encrypt --rx-pk locked/receiver_x25519_pk.bin --in msg.txt --out lk.bin >/dev/null
+    "$BIN" decrypt --rx-pk locked/receiver_x25519_pk.bin --rx-sk locked/receiver_x25519_sk.bin \
+        --in lk.bin --out lk.txt >/dev/null || fail "the key pair left by a failed gen-receiver does not match"
+    cmp -s msg.txt lk.txt || fail "locked-pair round trip mismatch"
+    pass "a failed regeneration leaves the old key pair intact and matching"
+fi
+
 # ---------------------------------------------------------------- basic round trip
 "$BIN" encrypt --rx-pk keys/receiver_x25519_pk.bin --aad "ctx" --in msg.txt --out c1.bin >/dev/null
 "$BIN" decrypt --rx-pk keys/receiver_x25519_pk.bin --rx-sk keys/receiver_x25519_sk.bin \

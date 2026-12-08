@@ -429,19 +429,22 @@ int main(int argc, char** argv) {
             }
             std::filesystem::create_directories(outdir);
 
-            // Secret keys are created owner-only (NKX-AUD-017).
+            // Secret keys are created owner-only (NKX-AUD-017). Both files
+            // are written before either replaces an old one, so a failure
+            // never leaves a new pk next to an old sk (Review CLI-7).
             const auto kem_type = kem_str_to_type(kem_str);
             if (kem_type == nocturne::pqc::KEMType::CLASSIC_X25519) {
                 auto kp = nocturne::gen_x25519();
-                write_all_raw(outdir / "receiver_x25519_pk.bin", kp.pk.data(), kp.pk.size());
-                write_secret_file(outdir / "receiver_x25519_sk.bin", kp.sk);
+                const ScopeExit wipe_sk{[&]() noexcept { wipe_secret(kp.sk); }};
+                nocturne::write_key_pair(outdir / "receiver_x25519_pk.bin", kp.pk,
+                                         outdir / "receiver_x25519_sk.bin", kp.sk);
                 std::cout << "Wrote X25519 receiver keys to " << outdir << "\n";
             } else {
                 auto kem = nocturne::pqc::KEMFactory{}.create(kem_type);
-                auto kp = kem->generate_keypair();
+                auto kp = kem->generate_keypair();  // KEMKeyPair wipes its secret key.
                 const std::string base = "receiver_" + std::string(kem_str);
-                write_all_raw(outdir / (base + "_pk.bin"), kp.public_key.data(), kp.public_key.size());
-                write_secret_file(outdir / (base + "_sk.bin"), kp.secret_key);
+                nocturne::write_key_pair(outdir / (base + "_pk.bin"), kp.public_key,
+                                         outdir / (base + "_sk.bin"), kp.secret_key);
                 std::cout << "Wrote " << kem->algorithm_name() << " receiver keys to " << outdir
                           << " (pk=" << kp.public_key.size() << "B, sk=" << kp.secret_key.size() << "B)\n";
             }
@@ -463,21 +466,22 @@ int main(int argc, char** argv) {
             }
             std::filesystem::create_directories(outdir);
 
-            // Secret keys are created owner-only (NKX-AUD-017).
+            // Secret keys are created owner-only (NKX-AUD-017), and the pair
+            // is written as a whole (Review CLI-7), as in gen-receiver.
             const auto sig_type = sig_str_to_type(sig_str);
             if (sig_type == nocturne::pqc::SigType::CLASSIC_ED25519) {
                 auto kp = nocturne::gen_ed25519();
-                write_all_raw(outdir / "sender_ed25519_pk.bin", kp.pk.data(), kp.pk.size());
-                write_secret_file(outdir / "sender_ed25519_sk.bin", kp.sk);
+                const ScopeExit wipe_sk{[&]() noexcept { wipe_secret(kp.sk); }};
+                nocturne::write_key_pair(outdir / "sender_ed25519_pk.bin", kp.pk,
+                                         outdir / "sender_ed25519_sk.bin", kp.sk);
                 std::cout << "Wrote Ed25519 signer keys to " << outdir << "\n";
             } else {
                 auto scheme = nocturne::pqc::SignatureFactory{}.create(sig_type);
-                auto kp = scheme->generate_keypair();
+                auto kp = scheme->generate_keypair();  // SigKeyPair wipes its secret key.
                 const std::string base = (sig_type == nocturne::pqc::SigType::HYBRID_ED25519_MLDSA87)
                     ? "sender_hybrid_sig" : "sender_mldsa87";
-                write_all_raw(outdir / (base + "_pk.bin"),
-                              kp.public_key.data(), kp.public_key.size());
-                write_secret_file(outdir / (base + "_sk.bin"), kp.secret_key);
+                nocturne::write_key_pair(outdir / (base + "_pk.bin"), kp.public_key,
+                                         outdir / (base + "_sk.bin"), kp.secret_key);
                 std::cout << "Wrote " << scheme->algorithm_name() << " signer keys to "
                           << outdir << " (pk=" << kp.public_key.size()
                           << "B, sk=" << kp.secret_key.size() << "B)\n";

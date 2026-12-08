@@ -50,11 +50,13 @@ nocturne-kx gen-receiver ./keys --kem mlkem
 
 - The secret key file is owner-only from the moment it exists: mode
   `0600` on POSIX, and on Windows a protected ACL that grants only the
-  current user. It is written to a temporary file and renamed into place,
-  replacing any older file. File systems without permissions (FAT, exFAT,
-  some network shares) cannot enforce either. `security-check` looks only
-  at `./receiver_x25519_sk.bin` and warns when the group or others can
-  read it.
+  current user. Both files are written to temporary files first and only
+  then renamed into place, replacing any older pair, so a failure while
+  writing (a full disk, a directory that refuses new files) leaves the old
+  pair as it was. File systems without permissions (FAT, exFAT, some
+  network shares) cannot enforce either. `security-check` looks only at
+  `./receiver_x25519_sk.bin` and warns when the group or others can read
+  it.
 - Generate the keypair on the eventual receiver box and never transfer
   the secret key.
 - Receiver keys are always raw files. The passphrase-protected `NCHSM2`

@@ -19,7 +19,8 @@
 ///   Every helper throws @ref IOError on failure. @ref write_all and
 ///   @ref write_all_raw truncate the target in place, so a failure part-way
 ///   through can leave it partly written. @ref write_secret_file is atomic:
-///   the target is either left untouched or fully replaced.
+///   the target is either left untouched or fully replaced, and
+///   @ref write_key_pair writes both files before replacing either.
 
 #pragma once
 
@@ -106,5 +107,21 @@ void write_all_raw(const std::filesystem::path& p,
 /// @par Exception safety: Strong. Throws @ref IOError; on failure @p p is
 ///                        unchanged and the temporary file is removed.
 void write_secret_file(const std::filesystem::path& p, BytesView data);
+
+/// @brief Write a key pair: the secret key as @ref write_secret_file does,
+///        the public key with the default permissions.
+///
+/// Both files are written in full to new sibling files first, and only
+/// then renamed over their targets, the secret key first. A failure while
+/// writing (a directory that refuses new entries, a full disk) therefore
+/// changes nothing on disk, so an old pair is never left half replaced
+/// (Review CLI-7). An existing file or symlink at either path is replaced,
+/// never written through.
+/// @par Exception safety: Throws @ref IOError. When writing fails, neither
+///                        target has changed. Only when the second rename
+///                        fails, after the secret key was replaced, do the
+///                        two files no longer match; the error then says so.
+void write_key_pair(const std::filesystem::path& pk_path, BytesView pk,
+                    const std::filesystem::path& sk_path, BytesView sk);
 
 }  // namespace nocturne

@@ -388,59 +388,113 @@ void write_all_raw(const std::filesystem::path& p,
     if (!f) throw IOError{"write failed: " + p.string()};
 }
 
-void write_secret_file(const std::filesystem::path& p, BytesView data) {
-    const std::filesystem::path tmp = temp_sibling(p);
-    TempFileGuard               guard{tmp};  // Declared first: runs after the file is closed.
+namespace {
 
+/// Who may open a file that StagedFile creates.
+enum class Access {
+    OwnerOnly,  ///< Mode 0600; on Windows a protected DACL for the current user alone.
+    Default,    ///< 0666 minus the umask; on Windows the directory's inherited ACL.
+};
+
+/// A file written in full, flushed and closed next to its target, and only
+/// then renamed over it by commit(), so the target is never seen
+/// half-written (NKX-AUD-017). It is created exclusively (O_EXCL,
+/// CREATE_NEW): never a file or symlink planted under its name. Removed
+/// again unless committed.
+class StagedFile {
+  public:
+    StagedFile(const std::filesystem::path& target, Access access, BytesView data)
+        : target_{target}, tmp_{temp_sibling(target)} {
 #ifdef _WIN32
-    OwnerOnlySecurity security;
-    // CREATE_NEW: a fresh file of our own, never one planted under that name.
-    HANDLE raw = ::CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, security.attributes(),
-                               CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (raw == INVALID_HANDLE_VALUE) throw_os_error("create", tmp, last_os_error());
-    UniqueHandle file{raw};
-    guard.arm();
+        std::optional<OwnerOnlySecurity> security;
+        if (access == Access::OwnerOnly) security.emplace();
+        HANDLE raw = ::CreateFileW(tmp_.c_str(), GENERIC_WRITE, 0,
+                                   security ? security->attributes() : nullptr, CREATE_NEW,
+                                   FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (raw == INVALID_HANDLE_VALUE) throw_os_error("create", tmp_, last_os_error());
+        UniqueHandle file{raw};  // A local: closed before guard_ removes the file.
+        guard_.arm();
 
-    for (std::size_t off = 0; off < data.size();) {
-        const DWORD chunk =
-            static_cast<DWORD>(std::min<std::size_t>(data.size() - off, DWORD{1} << 30));
-        DWORD written = 0;
-        if (!::WriteFile(file.get(), data.data() + off, chunk, &written, nullptr)) {
-            throw_os_error("write", tmp, last_os_error());
+        for (std::size_t off = 0; off < data.size();) {
+            const DWORD chunk =
+                static_cast<DWORD>(std::min<std::size_t>(data.size() - off, DWORD{1} << 30));
+            DWORD written = 0;
+            if (!::WriteFile(file.get(), data.data() + off, chunk, &written, nullptr)) {
+                throw_os_error("write", tmp_, last_os_error());
+            }
+            if (written == 0) throw IOError{"write '" + tmp_.string() + "' made no progress"};
+            off += written;
         }
-        if (written == 0) throw IOError{"write '" + tmp.string() + "' made no progress"};
-        off += written;
-    }
-    if (!::FlushFileBuffers(file.get())) throw_os_error("flush", tmp, last_os_error());
-    if (!::CloseHandle(file.release())) throw_os_error("close", tmp, last_os_error());
-    // A rename within the volume keeps the file's own owner-only DACL.
-    if (!::MoveFileExW(tmp.c_str(), p.c_str(),
-                       MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-        throw_os_error("replace", p, last_os_error());
-    }
+        if (!::FlushFileBuffers(file.get())) throw_os_error("flush", tmp_, last_os_error());
+        if (!::CloseHandle(file.release())) throw_os_error("close", tmp_, last_os_error());
 #else
-    // O_EXCL: a fresh file of our own, never a file or symlink planted under
-    // that name. Mode 0600 holds from creation, before any byte is written.
-    UniqueFd fd{::open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, S_IRUSR | S_IWUSR)};
-    if (fd.get() < 0) throw_os_error("create", tmp, last_os_error());
-    guard.arm();
+        // An owner-only mode holds from creation, before any byte is written.
+        const mode_t mode = access == Access::OwnerOnly ? (S_IRUSR | S_IWUSR) : 0666;
+        UniqueFd     fd{::open(tmp_.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, mode)};
+        if (fd.get() < 0) throw_os_error("create", tmp_, last_os_error());
+        guard_.arm();
 
-    for (std::size_t off = 0; off < data.size();) {
-        const ::ssize_t n = ::write(fd.get(), data.data() + off, data.size() - off);
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            throw_os_error("write", tmp, last_os_error());
+        for (std::size_t off = 0; off < data.size();) {
+            const ::ssize_t n = ::write(fd.get(), data.data() + off, data.size() - off);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                throw_os_error("write", tmp_, last_os_error());
+            }
+            if (n == 0) throw IOError{"write '" + tmp_.string() + "' made no progress"};
+            off += static_cast<std::size_t>(n);
         }
-        if (n == 0) throw IOError{"write '" + tmp.string() + "' made no progress"};
-        off += static_cast<std::size_t>(n);
-    }
-    if (::fsync(fd.get()) != 0) throw_os_error("fsync", tmp, last_os_error());
-    if (::close(fd.release()) != 0) throw_os_error("close", tmp, last_os_error());
-    // rename() replaces p atomically; a symlink at p is replaced, not followed.
-    if (std::rename(tmp.c_str(), p.c_str()) != 0) throw_os_error("rename", p, last_os_error());
+        if (::fsync(fd.get()) != 0) throw_os_error("fsync", tmp_, last_os_error());
+        if (::close(fd.release()) != 0) throw_os_error("close", tmp_, last_os_error());
 #endif
+    }
 
-    guard.disarm();
+    StagedFile(const StagedFile&)            = delete;
+    StagedFile& operator=(const StagedFile&) = delete;
+
+    /// Replace the target with the staged file.
+    void commit() {
+#ifdef _WIN32
+        // A rename within the volume keeps the file's own DACL.
+        if (!::MoveFileExW(tmp_.c_str(), target_.c_str(),
+                           MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            throw_os_error("replace", target_, last_os_error());
+        }
+#else
+        // rename() replaces the target atomically; a symlink there is
+        // replaced, not followed.
+        if (std::rename(tmp_.c_str(), target_.c_str()) != 0) {
+            throw_os_error("rename", target_, last_os_error());
+        }
+#endif
+        guard_.disarm();
+    }
+
+  private:
+    const std::filesystem::path& target_;  // The caller's: StagedFile is only ever a local.
+    std::filesystem::path        tmp_;
+    TempFileGuard                guard_{tmp_};  // After tmp_, which it refers to.
+};
+
+}  // namespace
+
+void write_secret_file(const std::filesystem::path& p, BytesView data) {
+    StagedFile file{p, Access::OwnerOnly, data};
+    file.commit();
+}
+
+void write_key_pair(const std::filesystem::path& pk_path, BytesView pk,
+                    const std::filesystem::path& sk_path, BytesView sk) {
+    // Both files are complete on disk before either target changes: a
+    // failure up to here leaves an old pair as it was (Review CLI-7).
+    StagedFile secret{sk_path, Access::OwnerOnly, sk};
+    StagedFile pub{pk_path, Access::Default, pk};
+    secret.commit();
+    try {
+        pub.commit();
+    } catch (const IOError& e) {
+        throw IOError{std::string{e.what()} + "; the secret key " + sk_path.string() +
+                      " was already replaced and no longer matches it: generate the pair again"};
+    }
 }
 
 }  // namespace nocturne

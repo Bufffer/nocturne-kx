@@ -215,6 +215,52 @@ TEST_CASE("write_secret_file replaces a symlink and leaves the file it points to
 }
 #endif
 
+TEST_CASE("write_key_pair writes the secret key owner-only and the public key normally",
+          "[file_io][secrets]") {
+    ScratchDir     dir;
+    const fs::path pk = dir.path() / "receiver_x25519_pk.bin";
+    const fs::path sk = dir.path() / "receiver_x25519_sk.bin";
+    write_plain_file(pk, Bytes(32, 0x01));  // An old pair, replaced as a whole.
+    write_plain_file(sk, Bytes(32, 0x02));
+    {
+#ifndef _WIN32
+        const Umask022 usual_umask;
+#endif
+        nocturne::write_key_pair(pk, Bytes(32, 0xAA), sk, Bytes(32, 0xBB));
+    }
+
+    CHECK(file_bytes(pk) == Bytes(32, 0xAA));
+    CHECK(file_bytes(sk) == Bytes(32, 0xBB));
+    CHECK(owner_only(sk));
+    CHECK_FALSE(owner_only(pk));
+    CHECK(entries_of(dir.path()) ==
+          std::vector<std::string>{"receiver_x25519_pk.bin", "receiver_x25519_sk.bin"});
+}
+
+TEST_CASE("write_key_pair changes neither file when either cannot be written",
+          "[file_io][secrets]") {
+    // gen-receiver/gen-signer used to replace the public key in place and
+    // only then try the secret key, so a failure there left a new pk next
+    // to the old sk (Review CLI-7).
+    ScratchDir     dir;
+    const fs::path pk      = dir.path() / "pk.bin";
+    const fs::path sk      = dir.path() / "sk.bin";
+    const fs::path missing = dir.path() / "missing-dir";
+    write_plain_file(pk, Bytes(32, 0x01));
+    write_plain_file(sk, Bytes(32, 0x02));
+
+    CHECK_THROWS_AS(nocturne::write_key_pair(pk, Bytes(32, 0xAA), missing / "sk.bin", Bytes(32, 0xBB)),
+                    nocturne::IOError);
+    CHECK(file_bytes(pk) == Bytes(32, 0x01));
+
+    CHECK_THROWS_AS(nocturne::write_key_pair(missing / "pk.bin", Bytes(32, 0xAA), sk, Bytes(32, 0xBB)),
+                    nocturne::IOError);
+    CHECK(file_bytes(sk) == Bytes(32, 0x02));
+
+    // No staged file is left behind either.
+    CHECK(entries_of(dir.path()) == std::vector<std::string>{"pk.bin", "sk.bin"});
+}
+
 TEST_CASE("write_secret_file fails without leaving anything behind",
           "[file_io][secrets]") {
     ScratchDir     dir;
