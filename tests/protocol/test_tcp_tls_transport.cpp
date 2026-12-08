@@ -1183,6 +1183,36 @@ TEST_CASE("no other socket can bind the port a TlsAcceptor listens on",
     expect_acceptor_serves(any, ec);
 }
 
+TEST_CASE("a TlsAcceptor on every interface reports a taken IPv6 wildcard port",
+          "[transport][tls]") {
+    // Any failure on [::] used to fall back to 0.0.0.0: the acceptor then
+    // listened on IPv4 alone while IPv6 clients reached whoever held [::]
+    // (Review TLS-12). IPv4 alone is now a fallback only without IPv6.
+    if (!ipv6_loopback_available()) SKIP("this host has no IPv6");
+    EphemeralCert ec;
+    RawSocket holder(::socket(AF_INET6, SOCK_STREAM, IPPROTO_TCP));  // [::], IPv6 only
+    REQUIRE(holder.valid());
+    int v6only = 1;
+    REQUIRE(::setsockopt(holder.get(), IPPROTO_IPV6, IPV6_V6ONLY,
+                         reinterpret_cast<const char*>(&v6only), sizeof(v6only)) == 0);
+    sockaddr_in6 a{};  // all zero: [::], an ephemeral port
+    a.sin6_family = AF_INET6;
+    REQUIRE(::bind(holder.get(), reinterpret_cast<const sockaddr*>(&a), sizeof(a)) == 0);
+    REQUIRE(::listen(holder.get(), 1) == 0);
+    socklen_t len = sizeof(a);
+    REQUIRE(::getsockname(holder.get(), reinterpret_cast<sockaddr*>(&a), &len) == 0);
+    const uint16_t port = ntohs(a.sin6_port);
+
+    try {
+        TlsAcceptor acceptor("", port, server_config(ec));
+        FAIL("listened on " << acceptor.local_address() << " although [::]:" << port
+                            << " is taken");
+    } catch (const std::runtime_error& e) {
+        INFO(e.what());
+        CHECK(std::string(e.what()).find("[::]:" + std::to_string(port)) != std::string::npos);
+    }
+}
+
 TEST_CASE("TcpTlsTransport tries every address a name resolves to",
           "[transport][tls]") {
     // "localhost" resolves to ::1 and 127.0.0.1 on most hosts (Windows lists

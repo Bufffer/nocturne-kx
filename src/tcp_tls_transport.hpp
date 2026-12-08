@@ -482,15 +482,28 @@ inline bool accept_error_is_transient(int err) noexcept {
 #endif
 }
 
+/// socket() / bind() errors that mean this host cannot use IPv6 at all, as
+/// opposed to a port that is taken or forbidden.
+inline bool ipv6_unavailable(int err) noexcept {
+#ifdef _WIN32
+    return err == WSAEAFNOSUPPORT || err == WSAEPROTONOSUPPORT || err == WSAEADDRNOTAVAIL;
+#else
+    return err == EAFNOSUPPORT || err == EPROTONOSUPPORT || err == EADDRNOTAVAIL;
+#endif
+}
+
 /**
  * @brief Listens on @p bind_host:@p port, trying each address it resolves
  *        to until one can be bound.
  *
  * An empty @p bind_host means every interface: IPv6 "::" with IPV6_V6ONLY
- * off, which takes IPv4 clients too, and "0.0.0.0" only where that is not
- * possible. The first getaddrinfo() result used to win, which is "::" with
- * V6ONLY on by default on Windows (IPv4 clients were refused) and
- * "0.0.0.0" with glibc (IPv6 clients were refused) (NKX-AUD-013).
+ * off, which takes IPv4 clients too, and "0.0.0.0" only on a host without
+ * IPv6 or without dual-stack sockets. Any other failure on "::" (a port
+ * another socket holds, say) is reported instead: listening on IPv4 alone
+ * would leave IPv6 clients to whoever holds "::" (Review TLS-12). The
+ * first getaddrinfo() result used to win, which is "::" with V6ONLY on by
+ * default on Windows (IPv4 clients were refused) and "0.0.0.0" with glibc
+ * (IPv6 clients were refused) (NKX-AUD-013).
  */
 inline Socket tcp_listen(const std::string& bind_host, uint16_t port) {
     ensure_winsock_initialized();
@@ -526,11 +539,18 @@ inline Socket tcp_listen(const std::string& bind_host, uint16_t port) {
         failures += endpoint_text(ai->ai_addr, static_cast<socklen_t>(ai->ai_addrlen)) +
                     ": " + why;
     };
+    // Notes why @p ai failed at @p step; true if the next candidate may be
+    // tried. For the wildcard, "::" may give way to IPv4 only for want of
+    // IPv6.
+    const auto failed = [&](const struct addrinfo* ai, const char* step, int err) {
+        note(ai, std::string(step) + ": " + socket_error_text(err));
+        return !bind_host.empty() || ai->ai_family != AF_INET6 || ipv6_unavailable(err);
+    };
     for (const struct addrinfo* ai : candidates) {
         Socket sock(::socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol));
         if (!sock.valid()) {
-            note(ai, "socket(): " + socket_error_text(last_socket_error()));
-            continue;
+            if (failed(ai, "socket()", last_socket_error())) continue;
+            break;
         }
 
 #ifdef _WIN32
@@ -543,8 +563,8 @@ inline Socket tcp_listen(const std::string& bind_host, uint16_t port) {
         int exclusive = 1;
         if (::setsockopt(sock.get(), SOL_SOCKET, SO_EXCLUSIVEADDRUSE,
                          reinterpret_cast<const char*>(&exclusive), sizeof(exclusive)) != 0) {
-            note(ai, "SO_EXCLUSIVEADDRUSE: " + socket_error_text(last_socket_error()));
-            continue;
+            if (failed(ai, "SO_EXCLUSIVEADDRUSE", last_socket_error())) continue;
+            break;
         }
 #else
         // Rebind a port whose old connections are still in TIME_WAIT.
@@ -564,12 +584,12 @@ inline Socket tcp_listen(const std::string& bind_host, uint16_t port) {
         }
 
         if (::bind(sock.get(), ai->ai_addr, static_cast<socklen_t>(ai->ai_addrlen)) != 0) {
-            note(ai, "bind(): " + socket_error_text(last_socket_error()));
-            continue;
+            if (failed(ai, "bind()", last_socket_error())) continue;
+            break;
         }
         if (::listen(sock.get(), 8) != 0) {
-            note(ai, "listen(): " + socket_error_text(last_socket_error()));
-            continue;
+            if (failed(ai, "listen()", last_socket_error())) continue;
+            break;
         }
         return sock;
     }

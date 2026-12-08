@@ -52,7 +52,7 @@ name checked defaults to `--host`.
 | `--cert`               | yes      | Server cert PEM. |
 | `--key`                | yes      | Server key PEM. |
 | `--out`                | yes      | Where to write the received packet. |
-| `--bind`               | no       | Listen address. Default: every interface, IPv4 and IPv6 (`[::]` dual-stack; `0.0.0.0` where IPv6 is unavailable). The startup line prints the address actually bound. |
+| `--bind`               | no       | Listen address. Default: every interface, IPv4 and IPv6 (`[::]` dual-stack; `0.0.0.0` where IPv6 is unavailable). A port already taken on `[::]` is an error, not a reason to listen on IPv4 alone. The startup line prints the address actually bound. |
 | `--ca`                 | no       | CA bundle to verify client certs against. |
 | `--require-client-cert`| no       | Demand a client cert. Pairs with `--ca`. |
 
