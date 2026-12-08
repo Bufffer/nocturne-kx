@@ -684,6 +684,29 @@ if(BUILD_TESTS)
 
             add_test(NAME pqc-comprehensive-test COMMAND pqc-comprehensive-test)
             message(STATUS "PQC comprehensive tests enabled")
+
+            # HybridSig secret-key hygiene (NKX-AUD-030-R4). It replaces the
+            # global operator new/delete to scan freed blocks, so it runs in
+            # its own executable.
+            add_executable(hybrid-sig-test
+                tests/pqc/test_hybrid_sig.cpp
+                src/core/side_channel.cpp
+                src/pqc/sig/sig_interface.cpp
+            )
+            target_link_libraries(hybrid-sig-test PRIVATE
+                Catch2::Catch2WithMain
+                ${SODIUM_LIBRARIES}
+                ${LIBOQS_LIBRARY}
+            )
+            target_include_directories(hybrid-sig-test PRIVATE
+                ${SODIUM_INCLUDE_DIRS}
+                ${LIBOQS_INCLUDE_DIR}
+                ${CMAKE_CURRENT_SOURCE_DIR}/src
+            )
+            if(WIN32)
+                target_link_libraries(hybrid-sig-test PRIVATE bcrypt)
+            endif()
+            add_test(NAME hybrid-sig-test COMMAND hybrid-sig-test)
         endif()
 
         message(STATUS "PQC tests enabled")
