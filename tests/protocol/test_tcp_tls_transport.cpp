@@ -986,6 +986,66 @@ TEST_CASE("a frame that stalls part-way times out and closes the transport",
     CHECK_FALSE(r.open_after);
 }
 
+TEST_CASE("receive_blocking refuses a frame length over the cap before reading the frame",
+          "[transport][tls]") {
+    // The cap is one packet in a DATA frame. It was 16 MiB, eight times the
+    // largest packet, and a declared length within it was allocated in full
+    // before any of the frame arrived (Review TLS-2).
+    CHECK(TcpTlsTransport::kMaxFrameSize == TcpTlsTransport::kMaxPayload + 22);
+    EphemeralCert ec;
+    TlsConfig server_cfg = server_config(ec);
+    server_cfg.io_timeout = 5s;  // the refusal must not wait for the frame
+    TlsAcceptor acceptor("127.0.0.1", 0, server_cfg);
+    const uint16_t port = acceptor.local_port();
+
+    struct Outcome {
+        bool refused = false;
+        bool timed_out = false;
+        bool open_after = true;
+        std::chrono::steady_clock::duration waited{};
+        std::string error;
+    };
+    std::future<Outcome> server;
+    std::optional<RawTlsClient> client;  // destroyed before `server`
+    AcceptUnblocker unblock(port);
+    server = std::async(std::launch::async, [&acceptor] {
+        Outcome r;
+        Session sess(1, FeatureSet{});
+        TcpTlsTransport srv = acceptor.accept(sess);
+        const auto start = std::chrono::steady_clock::now();
+        try {
+            (void)srv.receive_blocking();
+        } catch (const TlsTimeoutError& e) {
+            r.timed_out = true;
+            r.error = e.what();
+        } catch (const TlsConnectionError& e) {
+            r.refused = true;
+            r.error = e.what();
+        } catch (const std::exception& e) {
+            r.error = e.what();
+        }
+        r.waited = std::chrono::steady_clock::now() - start;
+        r.open_after = srv.is_open();
+        return r;
+    });
+    client.emplace(port);
+    // One byte more than a whole packet in a DATA frame: kMaxFrameSize + 1.
+    const std::size_t len = TcpTlsTransport::kMaxPayload + 22 + 1;
+    client->write(Bytes{static_cast<uint8_t>(len >> 24), static_cast<uint8_t>(len >> 16),
+                        static_cast<uint8_t>(len >> 8), static_cast<uint8_t>(len)});
+    const bool finished = server.wait_for(10s) == std::future_status::ready;
+    if (!finished) client.reset();  // only this ends a receive without a limit
+    REQUIRE(finished);
+    unblock.dismiss();
+    const Outcome r = server.get();
+    INFO(r.error);
+    CHECK(r.refused);
+    CHECK_FALSE(r.timed_out);
+    CHECK(r.waited < 3s);  // at once, not after waiting for the frame
+    CHECK_FALSE(r.open_after);
+    CHECK(r.error.find("cap") != std::string::npos);
+}
+
 TEST_CASE("a malformed frame closes the transport with TlsConnectionError",
           "[transport][tls]") {
     EphemeralCert ec;
@@ -1057,9 +1117,10 @@ TEST_CASE("TcpTlsTransport carries multi-megabyte frames both ways",
     TlsAcceptor acceptor("127.0.0.1", 0, server_config(ec));
     const uint16_t port = acceptor.local_port();
     // Larger than the socket buffers, so both ends go through WANT_WRITE /
-    // WANT_READ waits on their non-blocking sockets.
-    const Bytes up(3 * 1024 * 1024 + 17, 0xA5);
-    const Bytes down(2 * 1024 * 1024 + 3, 0x5A);
+    // WANT_READ waits on their non-blocking sockets. Up is the largest
+    // payload a frame may carry.
+    const Bytes up(TcpTlsTransport::kMaxPayload, 0xA5);
+    const Bytes down(TcpTlsTransport::kMaxPayload / 2 + 3, 0x5A);
 
     std::future<Bytes> server;
     AcceptUnblocker unblock(port);

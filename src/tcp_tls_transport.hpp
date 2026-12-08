@@ -48,6 +48,7 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -1027,8 +1028,21 @@ public:
 
     /// Each frame travels as a 4-byte big-endian length, then the frame.
     static constexpr std::size_t kLengthPrefix = 4;
-    /// Largest frame either side accepts, prefix excluded.
-    static constexpr std::size_t kMaxFrameSize = 16u * 1024u * 1024u;
+    /// Largest DATA payload (AAD plus ciphertext) one frame carries: one
+    /// Nocturne packet, which the CLI caps at 2 MiB (MAX_PACKET_FILE_SIZE).
+    static constexpr std::size_t kMaxPayload = 2u * 1024u * 1024u;
+    /// A DATA frame's fixed fields: type 1, flags 1, session id 4, sequence
+    /// number 8, then the AAD and ciphertext lengths, 4 each.
+    static constexpr std::size_t kDataFrameOverhead = 1 + 1 + 4 + 8 + 4 + 4;
+    /// Largest frame either side accepts, prefix excluded: one packet in a
+    /// DATA frame. It was 16 MiB, eight times that (Review TLS-2).
+    static constexpr std::size_t kMaxFrameSize = kMaxPayload + kDataFrameOverhead;
+
+    /// True if a DATA frame with @p aad_size bytes of AAD and @p ct_size
+    /// bytes of ciphertext fits in one frame.
+    static constexpr bool fits(std::size_t aad_size, std::size_t ct_size) noexcept {
+        return aad_size <= kMaxPayload && ct_size <= kMaxPayload - aad_size;
+    }
 
     bool is_open() const noexcept { return ssl_ != nullptr; }
 
@@ -1047,17 +1061,24 @@ public:
      * rest. The retry queue gets that buffer, i.e. the bytes as they went
      * on the wire.
      *
-     * @throws std::length_error for a frame over kMaxFrameSize, before
-     *         anything is written (the peer would refuse it).
+     * @throws std::length_error for a DATA payload over kMaxPayload (see
+     *         fits()), before anything is serialized or written (the peer
+     *         would refuse the frame).
      */
     void send(const Frame& f) {
         if (!is_open()) throw std::runtime_error("TLS send on closed transport");
-        Bytes wire = serialize_frame(f, kLengthPrefix);
-        const std::size_t n = wire.size() - kLengthPrefix;
-        if (n > kMaxFrameSize) {
-            throw std::length_error("TLS frame of " + std::to_string(n) +
-                                    " bytes exceeds the 16 MiB cap");
+        // Only a DATA frame carries a payload. It is measured before
+        // serialize_frame() copies it, whose 32-bit length fields would
+        // also wrap past 4 GiB (Review TLS-10).
+        if (static_cast<FrameType>(f.header.type) == FrameType::DATA && f.data &&
+            !fits(f.data->aad.size(), f.data->ciphertext.size())) {
+            throw std::length_error(
+                "TLS frame payload of " +
+                std::to_string(f.data->aad.size() + f.data->ciphertext.size()) +
+                " bytes exceeds the " + std::to_string(kMaxPayload) + "-byte cap");
         }
+        Bytes wire = serialize_frame(f, kLengthPrefix);
+        const std::size_t n = wire.size() - kLengthPrefix;  // at most kMaxFrameSize
         wire[0] = static_cast<uint8_t>((n >> 24) & 0xFF);
         wire[1] = static_cast<uint8_t>((n >> 16) & 0xFF);
         wire[2] = static_cast<uint8_t>((n >> 8) & 0xFF);
@@ -1073,9 +1094,9 @@ public:
      *
      * @throws TlsTimeoutError when no frame starts within io_timeout; the
      *         transport stays open, so the call can be repeated. Every
-     *         other failure (a frame that stalls part-way or does not
-     *         parse, a reset, a TLS error) closes the transport and throws
-     *         TlsConnectionError.
+     *         other failure (a frame over kMaxFrameSize, one that stalls
+     *         part-way or does not parse, a reset, a TLS error) closes the
+     *         transport and throws TlsConnectionError.
      */
     std::optional<Frame> receive_blocking() {
         if (!is_open()) return std::nullopt;
@@ -1085,20 +1106,31 @@ public:
             return std::nullopt;
         }
 
-        uint32_t len = (static_cast<uint32_t>(hdr[0]) << 24) |
-                       (static_cast<uint32_t>(hdr[1]) << 16) |
-                       (static_cast<uint32_t>(hdr[2]) << 8) |
-                       static_cast<uint32_t>(hdr[3]);
-        // Cap frame size to prevent a malicious peer from forcing a huge
-        // allocation. 16 MiB is well above any expected Nocturne frame.
+        const std::size_t len = (static_cast<uint32_t>(hdr[0]) << 24) |
+                                (static_cast<uint32_t>(hdr[1]) << 16) |
+                                (static_cast<uint32_t>(hdr[2]) << 8) |
+                                static_cast<uint32_t>(hdr[3]);
+        // The length is only the peer's claim. It must fit the cap, and the
+        // buffer grows with the bytes that actually arrive: a 4-byte header
+        // used to allocate (and zero) all of it up front (Review TLS-2).
         if (len > kMaxFrameSize) {
-            fail<TlsConnectionError>("TLS frame length exceeds 16 MiB cap");
+            fail<TlsConnectionError>("TLS frame of " + std::to_string(len) +
+                                     " bytes exceeds the " +
+                                     std::to_string(kMaxFrameSize) + "-byte cap");
         }
 
-        Bytes raw(len);
-        if (len > 0) read_exact(raw.data(), raw.size(), /*frame_start=*/false);
+        Bytes raw;
+        while (raw.size() < len) {
+            const std::size_t off = raw.size();
+            const std::size_t step = (std::min)(len - off, kReadChunk);
+            grow(raw, off + step, len);
+            read_exact(raw.data() + off, step, /*frame_start=*/false);
+        }
         try {
             return parse_frame(raw);
+        } catch (const std::bad_alloc&) {
+            fail<TlsConnectionError>("TLS receive: out of memory for a frame of " +
+                                     std::to_string(len) + " bytes");
         } catch (const std::runtime_error& e) {
             // A peer that sends malformed frames is dropped like any other
             // misbehaving one, so a server can tell it from its own faults.
@@ -1139,6 +1171,25 @@ private:
         sock_.reset();
         ctx_.reset();
         throw Error(what);
+    }
+
+    /// receive_blocking() reads a frame in steps of at most this much.
+    static constexpr std::size_t kReadChunk = 64u * 1024u;
+
+    // Makes @p buf @p size bytes long on its way to @p total: the capacity
+    // at most doubles and never passes @p total, so memory follows the
+    // bytes received. Out of memory, the half-read frame cannot be
+    // finished, so the connection is dropped instead of left out of step.
+    void grow(Bytes& buf, std::size_t size, std::size_t total) {
+        try {
+            if (size > buf.capacity()) {
+                buf.reserve((std::min)(total, (std::max)(size, 2 * buf.capacity())));
+            }
+            buf.resize(size);
+        } catch (const std::bad_alloc&) {
+            fail<TlsConnectionError>("TLS receive: out of memory for a frame of " +
+                                     std::to_string(total) + " bytes");
+        }
     }
 
     // Waits (up to io_timeout) for what SSL_get_error() asked for.

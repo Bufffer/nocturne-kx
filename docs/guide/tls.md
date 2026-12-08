@@ -80,7 +80,7 @@ mTLS client cert:
 | TLS version       | 1.3 only          | No              |
 | Cipher policy     | OpenSSL default 1.3 | No            |
 | Framing           | 4-byte BE length prefix | No        |
-| Max frame size    | 16 MiB            | No              |
+| Max frame size    | one 2 MiB packet + 22 B of frame fields | No |
 | Auto retry        | `SSL_MODE_AUTO_RETRY` | No          |
 | Compression       | Disabled          | No              |
 | Server verification (`tls-send`) | On: chain against `--ca` (or the system trust store), name against `--sni` (or `--host`) | `--insecure-skip-verify` (testing only) |

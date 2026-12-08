@@ -102,7 +102,8 @@ nocturne-kx tls-send \
 
 - TLS version (1.3 only).
 - Cipher suite (OpenSSL default 1.3 list).
-- Length framing (4-byte BE prefix, 16 MiB cap).
+- Length framing (4-byte BE prefix; a frame carries at most one 2 MiB
+  packet, the largest `encrypt` output the CLI accepts).
 - `SSL_MODE_AUTO_RETRY` (always on).
 - Compression (always off).
 - Time limits: 10 s per TCP connect attempt, 10 s for the whole TLS

@@ -880,6 +880,8 @@ int main(int argc, char** argv) {
                     std::cerr << "WARN: --insecure-skip-verify: the server certificate is NOT verified\n";
                 }
                 auto pkt = read_all(in, MAX_PACKET_FILE_SIZE);
+                static_assert(MAX_PACKET_FILE_SIZE <= TcpTlsTransport::kMaxPayload,
+                              "every packet the CLI accepts must fit in one TLS frame");
 
                 Session sess(1, FeatureSet{});
                 TcpTlsTransport t(sess, host, port, cfg);
