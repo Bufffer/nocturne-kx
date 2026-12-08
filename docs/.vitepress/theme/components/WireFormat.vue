@@ -1,6 +1,6 @@
 <script setup lang="ts">
 /* --------------------------------------------------------------------------
-   WireFormat, interactive visualisation of the Nocturne-KX v3 packet
+   WireFormat, interactive visualisation of the Nocturne-KX v4 packet
    layout. Hover a field to surface its description; click to deep-link
    into the architecture page. The byte ribbons are drawn from a
    declarative spec so adding a future version is a single data change.
@@ -16,23 +16,26 @@ interface Field {
 }
 
 const fields: Field[] = [
-  { name: 'ver',       size: '1 B',  description: 'Packet version (=3). Bumped on incompatible wire changes.', group: 'header' },
-  { name: 'flags',     size: '1 B',  description: 'Bit set: HAS_SIG (0x01), HAS_RATCHET (0x02), HAS_PQC_KEM (0x04), HAS_PQC_SIG (0x08).', group: 'header' },
-  { name: 'rotation_id', size: '4 B', description: 'Key-rotation counter; receiver rejects packets below --min-rotation.', group: 'header' },
+  { name: 'ver',       size: '1 B',  description: 'Packet version (=4). Bumped on incompatible wire changes.', group: 'header' },
+  { name: 'flags',     size: '1 B',  description: 'Bit set: HAS_SIG (0x01), HAS_RATCHET (0x02), HAS_PQC_KEM (0x04), HAS_PQC_SIG (0x08), HAS_SIGNER_ED (0x10), HAS_SIGNER_PQC (0x20). Any other bit is rejected.', group: 'header' },
+  { name: 'rotation_id', size: '4 B', description: 'Sender-chosen epoch number; a receiver with --min-rotation rejects lower values. It does not identify a key.', group: 'header' },
   { name: 'eph_pk',    size: '32 B', description: 'X25519 ephemeral public key. Zeroed when HAS_PQC_KEM is set.', group: 'header' },
-  { name: 'nonce',     size: '24 B', description: 'XChaCha20-Poly1305 nonce. Derived deterministically per session.', group: 'header' },
-  { name: 'counter',   size: '8 B',  description: 'Monotonic per-receiver counter; replay DB enforces strict ordering.', group: 'header' },
+  { name: 'nonce',     size: '24 B', description: 'XChaCha20-Poly1305 nonce, random for every packet.', group: 'header' },
+  { name: 'counter',   size: '8 B',  description: 'The sender\'s replay-DB counter + 1, or a random value when the sender has no replay DB. A receiver with --replay-db rejects values at or below the last one it accepted from that signer.', group: 'header' },
   { name: 'ratchet_pk', size: '32 B', description: 'Optional second ephemeral key (--ratchet, HAS_RATCHET). Its DH is with the receiver\'s long-term key, so it adds no forward secrecy.', optional: true, group: 'header' },
+  { name: 'signer_ed25519_pk', size: '32 B', description: 'Ed25519 signer public key (HAS_SIGNER_ED). Covered by the AEAD and by every signature, so the packet is tied to its signer.', optional: true, group: 'header' },
+  { name: 'signer_pqc_id', size: '32 B', description: 'BLAKE2b key id of the PQC signer (HAS_SIGNER_PQC), bound the same way.', optional: true, group: 'header' },
   { name: 'kem_type',  size: '1 B',  description: 'KEMType byte: HYBRID_X25519_MLKEM1024 (1) or PURE_MLKEM1024 (2).', optional: true, group: 'kem' },
-  { name: 'kem_ct_len', size: '4 B', description: 'KEM ciphertext length (1568 for ML-KEM-1024 alone, 1600 for hybrid).', optional: true, group: 'kem' },
-  { name: 'kem_ct',    size: '1568–1600 B', description: 'KEM ciphertext. Receiver decapsulates with sk; sender derives via encapsulate.', optional: true, group: 'kem' },
+  { name: 'kem_ct_len', size: '4 B', description: 'KEM ciphertext length (1568 for ML-KEM-1024 alone, 1601 for hybrid).', optional: true, group: 'kem' },
+  { name: 'kem_ct',    size: '1568–1601 B', description: 'KEM ciphertext. Receiver decapsulates with sk; sender derives via encapsulate.', optional: true, group: 'kem' },
   { name: 'aad_len',   size: '4 B', description: 'Associated-data length (LE u32).', group: 'aead' },
   { name: 'ct_len',    size: '4 B', description: 'AEAD ciphertext length (LE u32).', group: 'aead' },
   { name: 'aad',       size: 'aad_len',  description: 'Associated data, authenticated, not encrypted.', group: 'aead' },
   { name: 'ct',        size: 'ct_len',   description: 'XChaCha20-Poly1305 ciphertext + 16 B Poly1305 tag.', group: 'aead' },
-  { name: 'ed25519_sig', size: '64 B', description: 'Optional Ed25519 detached signature (HAS_SIG).', optional: true, group: 'sig' },
   { name: 'pqc_sig_type', size: '1 B', description: 'Optional PQ SigType byte (HAS_PQC_SIG).', optional: true, group: 'sig' },
-  { name: 'pqc_sig',   size: '64–8192 B', description: 'Variable-length PQ signature; ML-DSA-87 is 4627 B, hybrid is 4691 B.', optional: true, group: 'sig' }
+  { name: 'pqc_sig_len', size: '4 B', description: 'PQ signature length (LE u32).', optional: true, group: 'sig' },
+  { name: 'pqc_sig',   size: '64–8192 B', description: 'Variable-length PQ signature; ML-DSA-87 is 4627 B, hybrid is 4691 B.', optional: true, group: 'sig' },
+  { name: 'ed25519_sig', size: '64 B', description: 'Optional Ed25519 detached signature (HAS_SIG), last in the packet.', optional: true, group: 'sig' }
 ]
 
 const active = ref<Field | null>(null)

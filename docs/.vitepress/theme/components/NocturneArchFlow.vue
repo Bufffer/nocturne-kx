@@ -36,10 +36,10 @@ const nodes: Node[] = [
   { id: 'sig',      label: 'Signature Factory', sublabel: 'Ed25519 ⊕ ML-DSA-87',  accent: 'violet', x: 600,  y: 70,  w: 120, h: 40 },
   { id: 'aead',     label: 'AEAD',              sublabel: 'XChaCha20-Poly1305',   accent: 'amber',  x: 840,  y: 110, w: 110, h: 40 },
 
-  { id: 'core',     label: 'Nocturne-KX',       sublabel: 'v3 wire · Result<T>', accent: 'cyan',   x: 600,  y: 340, w: 150, h: 60 },
+  { id: 'core',     label: 'Nocturne-KX',       sublabel: 'v4 wire · Result<T>', accent: 'cyan',   x: 600,  y: 340, w: 150, h: 60 },
 
   { id: 'hsm',      label: 'PKCS#11 HSM',       sublabel: 'CKM_EDDSA · session pool', accent: 'rose',  x: 320,  y: 580, w: 120, h: 40 },
-  { id: 'replay',   label: 'ReplayDB',          sublabel: 'MAC-protected · atomic',  accent: 'rose',  x: 600,  y: 620, w: 110, h: 40 },
+  { id: 'replay',   label: 'ReplayDB',          sublabel: 'AEAD-encrypted · opt-in',  accent: 'rose',  x: 600,  y: 620, w: 110, h: 40 },
   { id: 'audit',    label: 'Audit Log',         sublabel: 'BLAKE2b chain · Ed25519',  accent: 'rose',  x: 880,  y: 580, w: 120, h: 40 },
 
   { id: 'receiver', label: 'Receiver CLI',      sublabel: 'decrypt · audit-verify', accent: 'cyan',   x: 1070, y: 340, w: 100, h: 38 }

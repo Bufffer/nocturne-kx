@@ -20,7 +20,7 @@ features: []
 
 <section class="nx-section nx-section--narrow">
 
-## Wire format <span class="nx-badge nx-badge--violet">v3</span>
+## Wire format <span class="nx-badge nx-badge--violet">v4</span>
 
 Every Nocturne packet is a length-prefixed, version-tagged binary frame.
 Hover any field for its role and size; everything optional is hatched.
