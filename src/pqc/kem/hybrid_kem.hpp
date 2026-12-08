@@ -38,7 +38,7 @@
 #include "mlkem_wrapper.hpp"
 #include "../pqc_config.hpp"
 #include "../../core/flags.hpp"
-#include "../../core/side_channel.hpp"
+#include "../../core/secret.hpp"
 
 #ifdef NOCTURNE_ENABLE_PQC
 #include <sodium.h>
@@ -81,16 +81,14 @@ private:
     static_assert(HYBRID_CT_SIZE <= MAX_PQC_KEM_CT_SIZE,
                   "hybrid KEM ciphertext exceeds MAX_PQC_KEM_CT_SIZE");
 
-    /// Fixed-size secret buffer, wiped when it goes out of scope (also on
-    /// the exception paths). Not copyable, so the secret cannot be duplicated.
+    /// Every secret intermediate below lives in a nocturne::Secret: wiped
+    /// when it goes out of scope (also on the exception paths), and not
+    /// copyable. This views one as the fixed-extent span that
+    /// MLKEMWrapper's *_into cores and combine() take; no copy is made.
     template <std::size_t N>
-    struct WipedArray {
-        std::array<uint8_t, N> bytes{};
-        WipedArray() = default;
-        WipedArray(const WipedArray&)            = delete;
-        WipedArray& operator=(const WipedArray&) = delete;
-        ~WipedArray() { side_channel::secure_zero_memory(bytes.data(), bytes.size()); }
-    };
+    [[nodiscard]] static std::span<uint8_t, N> span_of(Secret<N>& secret) noexcept {
+        return std::span<uint8_t, N>{secret};
+    }
 
 public:
     /// First byte of every hybrid ciphertext; it versions the ciphertext
@@ -129,9 +127,9 @@ public:
             crypto_scalarmult_BYTES + 2 * X25519_PK_SIZE + COMBINER_LABEL.size();
         static_assert(input_size == 4 * 32 + 22, "combiner input: 4 x 32 bytes, then the label");
 
-        // The input holds both secrets; WipedArray wipes it on every exit.
-        WipedArray<input_size> input;
-        uint8_t* out = input.bytes.data();
+        // The input holds both secrets; Secret wipes it on every exit.
+        Secret<input_size> input;
+        uint8_t* out = input.data();
         out = std::ranges::copy(ss_m, out).out;
         out = std::ranges::copy(ss_x, out).out;
         out = std::ranges::copy(ct_x, out).out;
@@ -141,7 +139,7 @@ public:
         KEMSharedSecret ss;
         ss.type = KEMType::HYBRID_X25519_MLKEM1024;
         if (crypto_generichash(ss.secret.data(), ss.secret.size(),
-                               input.bytes.data(), input.bytes.size(),
+                               input.data(), input.size(),
                                nullptr, 0) != 0) {
             throw std::runtime_error("Hybrid KEM combiner (BLAKE2b-256) failed");
         }
@@ -231,26 +229,26 @@ public:
         const auto mlkem_ct = ct.subspan<1 + X25519_PK_SIZE>();
 
         // 1. X25519: Generate ephemeral keypair + compute DH
-        WipedArray<X25519_SK_SIZE> x25519_eph_sk;
-        WipedArray<crypto_scalarmult_BYTES> x25519_shared;
+        Secret<X25519_SK_SIZE> x25519_eph_sk;
+        Secret<crypto_scalarmult_BYTES> x25519_shared;
 
-        if (crypto_box_keypair(x25519_eph_pk.data(), x25519_eph_sk.bytes.data()) != 0) {
+        if (crypto_box_keypair(x25519_eph_pk.data(), x25519_eph_sk.data()) != 0) {
             throw std::runtime_error("X25519 ephemeral keypair generation failed");
         }
 
         // libsodium rejects an all-zero shared secret (low-order peer key).
-        if (crypto_scalarmult(x25519_shared.bytes.data(),
-                             x25519_eph_sk.bytes.data(),
+        if (crypto_scalarmult(x25519_shared.data(),
+                             x25519_eph_sk.data(),
                              x25519_peer_pk.data()) != 0) {
             throw std::runtime_error("X25519 key exchange failed (invalid public key?)");
         }
 
         // 2. ML-KEM-1024: Encapsulate
-        WipedArray<MLKEMWrapper::SHARED_SECRET_BYTES> mlkem_shared;
-        mlkem_.encapsulate_into(mlkem_pk, mlkem_ct, mlkem_shared.bytes);
+        Secret<MLKEMWrapper::SHARED_SECRET_BYTES> mlkem_shared;
+        mlkem_.encapsulate_into(mlkem_pk, mlkem_ct, span_of(mlkem_shared));
 
         // 3. Combine over ct_X exactly as transmitted and the receiver's pk_X.
-        auto hybrid_ss = combine(mlkem_shared.bytes, x25519_shared.bytes,
+        auto hybrid_ss = combine(span_of(mlkem_shared), span_of(x25519_shared),
                                  x25519_eph_pk, x25519_peer_pk);
 
         if (Config::instance().verbose_logging) {
@@ -322,23 +320,23 @@ public:
 
         // 1. X25519: Compute DH. libsodium rejects an all-zero shared secret
         //    (low-order ephemeral key).
-        WipedArray<crypto_scalarmult_BYTES> x25519_shared;
-        if (crypto_scalarmult(x25519_shared.bytes.data(),
+        Secret<crypto_scalarmult_BYTES> x25519_shared;
+        if (crypto_scalarmult(x25519_shared.data(),
                              x25519_sk.data(),
                              x25519_eph_pk.data()) != 0) {
             throw std::runtime_error("X25519 key exchange failed (invalid ephemeral key?)");
         }
 
         // 2. ML-KEM-1024: Decapsulate
-        WipedArray<MLKEMWrapper::SHARED_SECRET_BYTES> mlkem_shared;
-        mlkem_.decapsulate_into(mlkem_ct, mlkem_sk, mlkem_shared.bytes);
+        Secret<MLKEMWrapper::SHARED_SECRET_BYTES> mlkem_shared;
+        mlkem_.decapsulate_into(mlkem_ct, mlkem_sk, span_of(mlkem_shared));
 
         if (Config::instance().verbose_logging) {
             std::cerr << "[PQC] Hybrid decaps: ss=32B" << std::endl;
         }
 
         // 3. Combine over ct_X exactly as received and the receiver's own pk_X.
-        return combine(mlkem_shared.bytes, x25519_shared.bytes, x25519_eph_pk, x25519_pk);
+        return combine(span_of(mlkem_shared), span_of(x25519_shared), x25519_eph_pk, x25519_pk);
     }
 
     // Metadata methods
