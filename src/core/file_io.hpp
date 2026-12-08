@@ -6,7 +6,11 @@
 /// that I/O failures are unambiguous and so call sites don't repeat the
 /// open-then-check-then-read pattern.
 ///
-/// @version 1.1.0
+/// The readers use the OS's own calls (`open`/`read`, `CreateFileW`/
+/// `ReadFile`), never stdio or iostreams, whose internal buffers would keep
+/// a copy of a key file and free it unwiped (NKX-AUD-017).
+///
+/// @version 1.2.0
 /// @par Thread safety
 ///   Each call is independent of every other; concurrent reads of the
 ///   same file are safe, concurrent reads/writes follow filesystem
@@ -28,12 +32,15 @@
 
 namespace nocturne {
 
-/// @brief Read the whole contents of @p p as a byte vector.
-/// @par Pre  @p p refers to a file readable by the caller.
-/// @par Exception safety: Throws @ref IOError when the file cannot be
-///                        opened or read.
-/// @note Unbounded: input that a user or a peer controls goes through the
-///       capped overload below.
+/// The most the one-argument @ref read_all reads (64 MiB). Callers that
+/// know their input's size pass their own, tighter cap.
+inline constexpr std::size_t kReadAllDefaultMaxBytes = std::size_t{64} * 1024 * 1024;
+
+/// @brief Read the whole of @p p, refusing it when it holds more than
+///        @ref kReadAllDefaultMaxBytes (NKX-AUD-031): the same as
+///        `read_all(p, kReadAllDefaultMaxBytes)`.
+/// @par Exception safety: Throws @ref IOError when @p p cannot be opened or
+///                        read, or holds more than the cap.
 [[nodiscard]] Bytes read_all(const std::filesystem::path& p);
 
 /// @brief Read the whole of @p p, refusing it before anything is allocated
@@ -42,9 +49,27 @@ namespace nocturne {
 /// A regular file is refused on its size alone. A pipe or a device, whose
 /// size is not known up front, is read until it passes the limit, so no
 /// more than @p max_bytes + 1 bytes are ever buffered.
+///
+/// The bytes go straight from the OS into the returned buffer, and every
+/// buffer that is not returned (on failure, or the smaller one a growing
+/// stream leaves behind) is wiped before it is freed. The result is then
+/// the only copy in memory: a caller holding key material in it wipes it
+/// once done.
 /// @par Exception safety: Throws @ref IOError when @p p cannot be opened or
 ///                        read, or holds more than @p max_bytes bytes.
 [[nodiscard]] Bytes read_all(const std::filesystem::path& p, std::size_t max_bytes);
+
+/// @brief Read the whole of @p p into @p dst, refusing it when it holds
+///        more than `dst.size()` bytes.
+///
+/// For key material that must stay in memory the caller controls, such as
+/// a `memory_protection::SecureMemory` block: no other copy is made.
+/// @return The number of bytes read, at most `dst.size()`. The rest of
+///         @p dst is left as it was.
+/// @par Exception safety: Throws @ref IOError when @p p cannot be opened or
+///                        read, or holds more than `dst.size()` bytes.
+///                        @p dst is then wiped.
+[[nodiscard]] std::size_t read_all_into(const std::filesystem::path& p, MutableBytesView dst);
 
 /// @brief Write @p data to @p p, truncating any existing contents.
 /// @par Exception safety: Throws @ref IOError on open / write failure.

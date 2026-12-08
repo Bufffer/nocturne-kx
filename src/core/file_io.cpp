@@ -6,10 +6,11 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <cstdint>
 #include <cstdio>
 #include <fstream>
-#include <limits>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -183,34 +184,149 @@ class UniqueFd {
 
 #endif
 
+/// A file opened for reading with the OS's own calls. No stdio or iostream
+/// buffer sits in between, so nothing but the caller's buffer ever holds
+/// what is read (NKX-AUD-017).
+class InputFile {
+  public:
+    explicit InputFile(const std::filesystem::path& p) : path_{p}, file_{open_file(p)} {}
+
+    /// The size of a regular file. Empty for a pipe, a device or anything
+    /// else whose size is not known up front.
+    [[nodiscard]] std::optional<std::uint64_t> regular_file_size() const {
+#ifdef _WIN32
+        LARGE_INTEGER size{};
+        if (::GetFileType(file_.get()) == FILE_TYPE_DISK && ::GetFileSizeEx(file_.get(), &size)) {
+            return static_cast<std::uint64_t>(size.QuadPart);
+        }
+        return std::nullopt;
+#else
+        struct stat st{};
+        if (::fstat(file_.get(), &st) != 0) throw_os_error("stat", path_, last_os_error());
+        if (!S_ISREG(st.st_mode)) return std::nullopt;
+        return static_cast<std::uint64_t>(st.st_size);
+#endif
+    }
+
+    /// Read up to @p n bytes into @p dst; fewer only at the end of the input.
+    [[nodiscard]] std::size_t read(std::uint8_t* dst, std::size_t n) {
+        constexpr std::size_t kMaxCall = std::size_t{1} << 30;  // Within every OS's per-call limit.
+        std::size_t got = 0;
+        while (got < n) {
+            const std::size_t want = std::min(n - got, kMaxCall);
+#ifdef _WIN32
+            DWORD r = 0;
+            if (!::ReadFile(file_.get(), dst + got, static_cast<DWORD>(want), &r, nullptr)) {
+                const std::error_code ec = last_os_error();
+                // The writer of a pipe closed its end: the end of the input.
+                if (ec.value() == ERROR_BROKEN_PIPE || ec.value() == ERROR_HANDLE_EOF) break;
+                throw_os_error("read", path_, ec);
+            }
+#else
+            const ::ssize_t r = ::read(file_.get(), dst + got, want);
+            if (r < 0) {
+                if (errno == EINTR) continue;
+                throw_os_error("read", path_, last_os_error());
+            }
+#endif
+            if (r == 0) break;
+            got += static_cast<std::size_t>(r);
+        }
+        return got;
+    }
+
+  private:
+#ifdef _WIN32
+    static UniqueHandle open_file(const std::filesystem::path& p) {
+        // Others may read, write, rename or delete the file meanwhile, as
+        // they could while a std::ifstream had it open. The handle is not
+        // inherited by child processes.
+        HANDLE raw = ::CreateFileW(p.c_str(), GENERIC_READ,
+                                   FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                   nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (raw == INVALID_HANDLE_VALUE) throw_os_error("open", p, last_os_error());
+        return UniqueHandle{raw};
+    }
+#else
+    static int open_file(const std::filesystem::path& p) {
+        int fd = -1;
+        do {
+            fd = ::open(p.c_str(), O_RDONLY | O_CLOEXEC | O_NOCTTY);
+        } while (fd < 0 && errno == EINTR);
+        if (fd < 0) throw_os_error("open", p, last_os_error());
+        return fd;
+    }
+#endif
+
+    const std::filesystem::path& path_;  // The caller's: InputFile is only ever a local.
+#ifdef _WIN32
+    UniqueHandle file_;
+#else
+    UniqueFd file_;
+#endif
+};
+
+/// Read the @p n bytes a regular file held when it was opened, and check
+/// that nothing has been appended since.
+void read_exactly(InputFile& f, std::uint8_t* dst, std::size_t n, const std::filesystem::path& p) {
+    std::uint8_t probe   = 0;
+    const bool   changed = f.read(dst, n) != n || f.read(&probe, 1) != 0;
+    sodium_memzero(&probe, sizeof probe);
+    if (changed) throw IOError{"file changed while it was read: " + p.string()};
+}
+
+/// Make room for @p n bytes in @p buf, but never past @p limit unless @p n
+/// needs it. A growing vector frees its old block as it is, with the bytes
+/// read so far still in it, so it is grown by hand here: copied into a
+/// block twice the size, then the old block is wiped.
+void reserve_wiped(Bytes& buf, std::size_t n, std::size_t limit) {
+    if (n <= buf.capacity()) return;
+    const std::size_t doubled = buf.capacity() <= limit / 2 ? 2 * buf.capacity() : limit;
+    Bytes bigger;
+    bigger.reserve(std::max(n, doubled));
+    bigger.assign(buf.begin(), buf.end());
+    sodium_memzero(buf.data(), buf.size());
+    buf.swap(bigger);  // `bigger` now owns the old, wiped block and frees it.
+}
+
+/// Wipes a buffer of bytes read from a file when it goes out of scope,
+/// unless it is kept: it may hold key material. It holds the buffer by
+/// reference, so it wipes whatever the buffer holds by then.
+template <class Buffer>
+class WipeUnlessKept {
+  public:
+    explicit WipeUnlessKept(Buffer& buf) noexcept : buf_{buf} {}
+    ~WipeUnlessKept() {
+        if (!kept_) sodium_memzero(buf_.data(), buf_.size());
+    }
+    WipeUnlessKept(const WipeUnlessKept&)            = delete;
+    WipeUnlessKept& operator=(const WipeUnlessKept&) = delete;
+
+    void keep() noexcept { kept_ = true; }
+
+  private:
+    Buffer& buf_;
+    bool    kept_ = false;
+};
+
 }  // namespace
 
 Bytes read_all(const std::filesystem::path& p) {
-    return read_all(p, std::numeric_limits<std::size_t>::max());
+    return read_all(p, kReadAllDefaultMaxBytes);
 }
 
 Bytes read_all(const std::filesystem::path& p, std::size_t max_bytes) {
-    std::ifstream f{p, std::ios::binary};
-    if (!f) throw IOError{"open failed: " + p.string()};
-    const auto read_into = [&](std::uint8_t* dst, std::size_t n) {
-        f.read(reinterpret_cast<char*>(dst), static_cast<std::streamsize>(n));
-        if (f.bad()) throw IOError{"read failed: " + p.string()};
-        return static_cast<std::size_t>(f.gcount());
-    };
-
-    std::error_code ec;
-    const std::uintmax_t size = std::filesystem::file_size(p, ec);
-    if (!ec) {
+    InputFile      f{p};
+    Bytes          out;
+    WipeUnlessKept wipe{out};
+    if (const auto size = f.regular_file_size()) {
         // Regular file: refused on its size before anything is allocated,
         // then read with one allocation of exactly that size, so key
         // material is never copied by a reallocation.
-        if (size > max_bytes) throw_too_large(p, max_bytes);
-        Bytes        out(static_cast<std::size_t>(size));
-        std::uint8_t probe = 0;
-        if ((!out.empty() && read_into(out.data(), out.size()) != out.size()) ||
-            read_into(&probe, 1) != 0) {
-            throw IOError{"file changed while it was read: " + p.string()};
-        }
+        if (*size > max_bytes) throw_too_large(p, max_bytes);
+        out.resize(static_cast<std::size_t>(*size));
+        read_exactly(f, out.data(), out.size(), p);
+        wipe.keep();
         return out;
     }
 
@@ -218,16 +334,39 @@ Bytes read_all(const std::filesystem::path& p, std::size_t max_bytes) {
     // soon as the input passes the limit, so at most max_bytes + 1 bytes are
     // ever held.
     constexpr std::size_t kChunk = 64 * 1024;
-    Bytes out;
+    const std::size_t     limit  = max_bytes < SIZE_MAX ? max_bytes + 1 : max_bytes;
     for (;;) {
         const std::size_t room = max_bytes - out.size();
         const std::size_t want = room < kChunk ? room + 1 : kChunk;
         const std::size_t old  = out.size();
+        reserve_wiped(out, old + want, limit);
         out.resize(old + want);
-        out.resize(old + read_into(out.data() + old, want));
+        out.resize(old + f.read(out.data() + old, want));
         if (out.size() > max_bytes) throw_too_large(p, max_bytes);
-        if (out.size() < old + want) return out;  // End of input.
+        if (out.size() < old + want) {  // End of input.
+            wipe.keep();
+            return out;
+        }
     }
+}
+
+std::size_t read_all_into(const std::filesystem::path& p, MutableBytesView dst) {
+    InputFile      f{p};
+    WipeUnlessKept wipe{dst};
+    std::size_t    n = 0;
+    if (const auto size = f.regular_file_size()) {
+        if (*size > dst.size()) throw_too_large(p, dst.size());
+        n = static_cast<std::size_t>(*size);
+        read_exactly(f, dst.data(), n, p);
+    } else {
+        n = f.read(dst.data(), dst.size());
+        std::uint8_t probe = 0;
+        const bool   more  = n == dst.size() && f.read(&probe, 1) != 0;
+        sodium_memzero(&probe, sizeof probe);
+        if (more) throw_too_large(p, dst.size());
+    }
+    wipe.keep();
+    return n;
 }
 
 void write_all(const std::filesystem::path& p, const Bytes& data) {

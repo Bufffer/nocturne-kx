@@ -1,7 +1,7 @@
 /// @file test_file_io.cpp
 /// @brief write_secret_file(): owner-only, atomic key files (NKX-AUD-017).
-///        read_all(path, max_bytes): inputs refused before they are buffered
-///        (NKX-AUD-031).
+///        read_all() / read_all_into(): inputs refused before they are
+///        buffered (NKX-AUD-031), read without a library buffer.
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
@@ -17,6 +17,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <thread>
 #include <vector>
 
 #include <sodium.h>
@@ -232,7 +233,7 @@ TEST_CASE("read_all with a cap reads up to the cap and refuses one byte more",
     CHECK(nocturne::read_all(p, 100) == Bytes(100, 0x42));
     CHECK_THROWS_WITH(nocturne::read_all(p, 99), ContainsSubstring("exceeds the 99-byte limit"));
     CHECK_THROWS_AS(nocturne::read_all(p, 99), nocturne::IOError);
-    CHECK(nocturne::read_all(p) == Bytes(100, 0x42));  // The uncapped overload is unchanged.
+    CHECK(nocturne::read_all(p) == Bytes(100, 0x42));  // Within the default cap.
 
     const fs::path empty = dir.path() / "empty.bin";
     write_plain_file(empty, Bytes{});
@@ -240,6 +241,88 @@ TEST_CASE("read_all with a cap reads up to the cap and refuses one byte more",
 
     CHECK_THROWS_AS(nocturne::read_all(dir.path() / "absent.bin", 100), nocturne::IOError);
 }
+
+TEST_CASE("the one-argument read_all is capped too", "[file_io][limits]") {
+    ScratchDir     dir;
+    const fs::path p = dir.path() / "large.bin";
+    { std::ofstream create{p, std::ios::binary}; }
+    std::error_code ec;
+    fs::resize_file(p, nocturne::kReadAllDefaultMaxBytes + 1, ec);
+    if (ec) SKIP("cannot create a " << nocturne::kReadAllDefaultMaxBytes + 1 << "-byte file: " << ec.message());
+
+    // It used to read a file of any size, and a stream until it ended or
+    // memory ran out (Review CLI-5 / XC-6).
+    CHECK_THROWS_WITH(nocturne::read_all(p), ContainsSubstring("exceeds the 67108864-byte limit"));
+}
+
+TEST_CASE("read_all_into reads a file into the caller's buffer and refuses one byte more",
+          "[file_io][limits][secrets]") {
+    ScratchDir     dir;
+    const fs::path p = dir.path() / "key.bin";
+    write_plain_file(p, Bytes{1, 2, 3, 4});
+
+    std::array<std::uint8_t, 4> exact{};
+    CHECK(nocturne::read_all_into(p, exact) == 4);
+    CHECK(exact == std::array<std::uint8_t, 4>{1, 2, 3, 4});
+
+    std::array<std::uint8_t, 6> roomy{};
+    roomy.fill(0xEE);
+    CHECK(nocturne::read_all_into(p, roomy) == 4);
+    CHECK(roomy == std::array<std::uint8_t, 6>{1, 2, 3, 4, 0xEE, 0xEE});  // The rest is left alone.
+
+    std::array<std::uint8_t, 3> small{};
+    small.fill(0xEE);
+    CHECK_THROWS_WITH(nocturne::read_all_into(p, small), ContainsSubstring("exceeds the 3-byte limit"));
+    CHECK(small == std::array<std::uint8_t, 3>{});  // Wiped on failure.
+
+    const fs::path empty = dir.path() / "empty.bin";
+    write_plain_file(empty, Bytes{});
+    CHECK(nocturne::read_all_into(empty, exact) == 0);
+    CHECK_THROWS_AS(nocturne::read_all_into(dir.path() / "absent.bin", exact), nocturne::IOError);
+}
+
+#ifdef _WIN32
+TEST_CASE("read_all reads a pipe to its end and bounds it", "[file_io][limits]") {
+    // A named pipe whose server writes `data` and then closes its end: the
+    // client sees the end of the input as ERROR_BROKEN_PIPE.
+    const auto serve = [](const std::wstring& name, const Bytes& data) {
+        HANDLE pipe = ::CreateNamedPipeW(name.c_str(), PIPE_ACCESS_OUTBOUND,
+                                         PIPE_TYPE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS, 1,
+                                         64 * 1024, 64 * 1024, 0, nullptr);
+        REQUIRE(pipe != INVALID_HANDLE_VALUE);
+        return std::thread{[pipe, &data] {
+            if (::ConnectNamedPipe(pipe, nullptr) || ::GetLastError() == ERROR_PIPE_CONNECTED) {
+                for (std::size_t off = 0; off < data.size();) {
+                    DWORD       written = 0;
+                    const DWORD chunk   = static_cast<DWORD>(std::min<std::size_t>(data.size() - off, 4096));
+                    if (!::WriteFile(pipe, data.data() + off, chunk, &written, nullptr)) break;
+                    off += written;
+                }
+                ::FlushFileBuffers(pipe);
+            }
+            ::CloseHandle(pipe);
+        }};
+    };
+    std::array<std::uint8_t, 8> rnd{};
+    randombytes_buf(rnd.data(), rnd.size());
+    std::wstring name = LR"(\\.\pipe\nkx-file-io-)";
+    for (const std::uint8_t b : rnd) name += static_cast<wchar_t>(L'a' + (b % 26));
+
+    Bytes data(200 * 1024);  // Several chunks: the buffer has to grow.
+    for (std::size_t i = 0; i < data.size(); ++i) data[i] = static_cast<std::uint8_t>(i * 7);
+
+    std::thread server = serve(name, data);
+    CHECK(nocturne::read_all(name, data.size()) == data);
+    server.join();
+
+    server = serve(name + L"-over", data);
+    CHECK_THROWS_WITH(nocturne::read_all(name + L"-over", data.size() - 1),
+                      ContainsSubstring("exceeds the 204799-byte limit"));
+    server.join();
+
+    CHECK(nocturne::read_all("NUL", 16).empty());
+}
+#endif
 
 #ifndef _WIN32
 TEST_CASE("read_all refuses a huge file before allocating for it", "[file_io][limits]") {
@@ -259,6 +342,11 @@ TEST_CASE("read_all bounds a stream that reports no size", "[file_io][limits]") 
     // /dev/zero never ends, so only the bounded read stops it.
     CHECK_THROWS_WITH(nocturne::read_all("/dev/zero", 4096),
                       ContainsSubstring("exceeds the 4096-byte limit"));
+    CHECK_THROWS_WITH(nocturne::read_all("/dev/zero"), ContainsSubstring("exceeds the 67108864-byte limit"));
     CHECK(nocturne::read_all("/dev/null", 4096).empty());
+
+    std::array<std::uint8_t, 64> key{};
+    CHECK_THROWS_WITH(nocturne::read_all_into("/dev/zero", key), ContainsSubstring("exceeds the 64-byte limit"));
+    CHECK(nocturne::read_all_into("/dev/null", key) == 0);
 }
 #endif
