@@ -139,9 +139,12 @@ owner-only (mode 0600, or an owner-only ACL on Windows).
   P2.1-04).
 - Anyone who can open a replay DB's lock file can hold it and stall the
   DB (NKX-AUD-005).
-- Library only: `RatchetSessionManager` writes Double Ratchet session
-  state, private keys included, in plaintext with default permissions
-  (NKX-AUD-010).
+- Library only: Double Ratchet session persistence is disabled until
+  sealed storage lands (NKX-AUD-010), because `RatchetSessionManager`
+  wrote session state, private keys included, in plaintext with default
+  permissions. It no longer writes or reads such files, but it does not
+  remove the ones earlier versions left: they keep their keys until you
+  delete them.
 
 ### Audit-log tampering
 

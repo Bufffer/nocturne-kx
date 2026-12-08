@@ -45,9 +45,20 @@ audit. What it implements, and where it stops:
   Ratchet algorithm, which is designed for forward secrecy. Here that is a
   design goal, not an established property: nothing keys it from an
   authenticated handshake (`dr-demo` uses an unauthenticated exchange),
-  its session files hold the state in plaintext (NKX-AUD-010), there are
-  no conformance vectors, and it has not been reviewed. Packets do not use
-  it. An authenticated session is planned for Phase 3.
+  there are no conformance vectors, and it has not been reviewed. Packets
+  do not use it. An authenticated session is planned for Phase 3.
+- Double Ratchet session persistence is disabled (fail closed) until
+  sealed storage lands (NKX-AUD-010). `RatchetSessionManager` used to
+  write each session, including its ratchet private key, root and chain
+  keys and skipped message keys, to `<id>.dr` in plaintext with default
+  permissions, also from its destructor, and to load such files back
+  without an integrity check: whoever could read a file had the session's
+  keys, and whoever could replace it could substitute keys of their own.
+  Sessions now stay in memory. A storage path is refused, nothing is
+  written, and plaintext session files are refused, never read as state,
+  changed or deleted. An opt-in migration to sealed storage is planned;
+  until then, re-establish those sessions. Files left by earlier versions
+  still hold key material until you remove them.
 - Opt-in replay protection (`--replay-db`): per-signer monotonic counters in
   an encrypted on-disk DB; needs a pinned signer. Restoring an older DB copy
   is detected only with `--tpm-counter`, a plain counter file (not a TPM)
