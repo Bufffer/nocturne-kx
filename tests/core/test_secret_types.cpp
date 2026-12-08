@@ -189,3 +189,49 @@ TEST_CASE("Classical key pairs: a move wipes the source's secret key", "[secret]
         CHECK(derived == pk);
     }
 }
+
+// ---------------------------------------------------------------------------
+// Handshake identity
+// ---------------------------------------------------------------------------
+
+static_assert(kMoveOnlyNoThrow<nocturne::handshake::Ed25519KeyPair>);
+// The handshake refers to the caller's identity; a temporary one is refused.
+static_assert(std::is_constructible_v<nocturne::handshake::InitiatorHandshake,
+                                      const nocturne::handshake::Ed25519KeyPair&,
+                                      const nocturne::handshake::IdentityPk&>);
+static_assert(!std::is_constructible_v<nocturne::handshake::InitiatorHandshake,
+                                       nocturne::handshake::Ed25519KeyPair&&,
+                                       const nocturne::handshake::IdentityPk&>);
+static_assert(!std::is_constructible_v<nocturne::handshake::ResponderHandshake,
+                                       nocturne::handshake::Ed25519KeyPair&&,
+                                       const nocturne::handshake::IdentityPk&>);
+
+TEST_CASE("Handshake identity: a move wipes the source's secret key", "[secret][handshake]") {
+    init_sodium();
+    auto kp = nocturne::handshake::generate_identity_ed25519();
+    const Bytes sk = bytes_of(kp.sk);
+    nocturne::handshake::Ed25519KeyPair moved{std::move(kp)};
+    CHECK(all_zero(kp.sk));
+    CHECK(bytes_of(moved.sk) == sk);
+}
+
+TEST_CASE("Handshake: uses the caller's identity in place and leaves it intact",
+          "[secret][handshake]") {
+    init_sodium();
+    using namespace nocturne::handshake;
+    const Ed25519KeyPair i = generate_identity_ed25519();
+    const Ed25519KeyPair r = generate_identity_ed25519();
+    const Bytes i_sk = bytes_of(i.sk);
+    const Bytes r_sk = bytes_of(r.sk);
+    {
+        InitiatorHandshake initiator(i, r.pk);
+        ResponderHandshake responder(r, i.pk);
+        responder.finalize(initiator.process_hello2(responder.process_hello1(initiator.create_hello1())));
+        REQUIRE(initiator.is_complete());
+        REQUIRE(responder.is_complete());
+        CHECK(initiator.tx_key() == responder.rx_key());
+    }
+    // Destroying the handshakes must not touch the identities they used.
+    CHECK(bytes_of(i.sk) == i_sk);
+    CHECK(bytes_of(r.sk) == r_sk);
+}
