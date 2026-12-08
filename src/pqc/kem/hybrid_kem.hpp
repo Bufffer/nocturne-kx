@@ -38,8 +38,10 @@
 #ifdef NOCTURNE_ENABLE_PQC
 #include <sodium.h>
 #include <array>
+#include <cstdint>
 #include <cstring>
 #include <iostream>
+#include <span>
 
 namespace nocturne {
 namespace pqc {
@@ -57,6 +59,10 @@ private:
     // X25519 key sizes
     static constexpr size_t X25519_PK_SIZE = crypto_scalarmult_BYTES;  // 32
     static constexpr size_t X25519_SK_SIZE = crypto_scalarmult_SCALARBYTES;  // 32
+    // crypto_box_keypair writes a raw X25519 keypair of exactly these sizes.
+    static_assert(crypto_box_PUBLICKEYBYTES == X25519_PK_SIZE &&
+                  crypto_box_SECRETKEYBYTES == X25519_SK_SIZE,
+                  "crypto_box_keypair must produce a raw X25519 keypair");
 
     // Combined sizes — ML-KEM halves derived from the wrapper's FIPS 203
     // constants so the two layers can never drift apart.
@@ -67,6 +73,17 @@ private:
     // Wire contract: the hybrid ciphertext must fit the packet field cap.
     static_assert(HYBRID_CT_SIZE <= MAX_PQC_KEM_CT_SIZE,
                   "hybrid KEM ciphertext exceeds MAX_PQC_KEM_CT_SIZE");
+
+    /// Fixed-size secret buffer, wiped when it goes out of scope (also on
+    /// the exception paths). Not copyable, so the secret cannot be duplicated.
+    template <std::size_t N>
+    struct WipedArray {
+        std::array<uint8_t, N> bytes{};
+        WipedArray() = default;
+        WipedArray(const WipedArray&)            = delete;
+        WipedArray& operator=(const WipedArray&) = delete;
+        ~WipedArray() { side_channel::secure_zero_memory(bytes.data(), bytes.size()); }
+    };
 
     /**
      * @brief Combine two shared secrets using domain-separated KDF
@@ -160,37 +177,22 @@ public:
         hybrid_kp.type = KEMType::HYBRID_X25519_MLKEM1024;
         hybrid_kp.created_at = std::chrono::system_clock::now();
 
-        // 1. Generate X25519 keypair
-        std::array<uint8_t, X25519_PK_SIZE> x25519_pk;
-        std::array<uint8_t, X25519_SK_SIZE> x25519_sk;
+        // pk = [x25519_pk || mlkem_pk], sk = [x25519_sk || mlkem_sk]. Both
+        // halves are generated straight into the result, so no secret key
+        // passes through a temporary; if a step throws, ~KEMKeyPair wipes
+        // whatever was already written.
+        hybrid_kp.public_key.resize(HYBRID_PK_SIZE);
+        hybrid_kp.secret_key.resize(HYBRID_SK_SIZE);
+        const std::span<uint8_t, HYBRID_PK_SIZE> pk{hybrid_kp.public_key};
+        const std::span<uint8_t, HYBRID_SK_SIZE> sk{hybrid_kp.secret_key};
 
-        if (crypto_box_keypair(x25519_pk.data(), x25519_sk.data()) != 0) {
+        // 1. X25519 keypair
+        if (crypto_box_keypair(pk.data(), sk.data()) != 0) {
             throw std::runtime_error("X25519 keypair generation failed");
         }
 
-        // 2. Generate ML-KEM-1024 keypair
-        auto mlkem_kp = mlkem_.generate_keypair();
-
-        // 3. Combine public keys: [x25519_pk || mlkem_pk]
-        hybrid_kp.public_key.reserve(HYBRID_PK_SIZE);
-        hybrid_kp.public_key.insert(hybrid_kp.public_key.end(),
-                                    x25519_pk.begin(), x25519_pk.end());
-        hybrid_kp.public_key.insert(hybrid_kp.public_key.end(),
-                                    mlkem_kp.public_key.begin(),
-                                    mlkem_kp.public_key.end());
-
-        // 4. Combine secret keys: [x25519_sk || mlkem_sk]
-        hybrid_kp.secret_key.reserve(HYBRID_SK_SIZE);
-        hybrid_kp.secret_key.insert(hybrid_kp.secret_key.end(),
-                                    x25519_sk.begin(), x25519_sk.end());
-        hybrid_kp.secret_key.insert(hybrid_kp.secret_key.end(),
-                                    mlkem_kp.secret_key.begin(),
-                                    mlkem_kp.secret_key.end());
-
-        // Secure cleanup of temporary keys
-        side_channel::secure_zero_memory(x25519_sk.data(), x25519_sk.size());
-        side_channel::secure_zero_memory(
-            mlkem_kp.secret_key.data(), mlkem_kp.secret_key.size());
+        // 2. ML-KEM-1024 keypair
+        mlkem_.keypair_into(pk.subspan<X25519_PK_SIZE>(), sk.subspan<X25519_SK_SIZE>());
 
         if (Config::instance().verbose_logging) {
             std::cerr << "[PQC] Hybrid keypair: pk=" << hybrid_kp.public_key.size()
@@ -219,66 +221,49 @@ public:
                 std::to_string(public_key.size()) + " bytes");
         }
 
-        // Parse hybrid public key
-        std::array<uint8_t, X25519_PK_SIZE> x25519_peer_pk;
-        std::memcpy(x25519_peer_pk.data(), public_key.data(), X25519_PK_SIZE);
+        // Read the receiver key in place: [x25519_pk || mlkem_pk].
+        const std::span<const uint8_t, HYBRID_PK_SIZE> pk{public_key};
+        const auto x25519_peer_pk = pk.first<X25519_PK_SIZE>();
+        const auto mlkem_pk = pk.subspan<X25519_PK_SIZE>();
 
-        std::vector<uint8_t> mlkem_pk(
-            public_key.begin() + X25519_PK_SIZE,
-            public_key.end()
-        );
+        // The hybrid ciphertext [version || x25519_eph_pk || mlkem_ct] is
+        // filled in place: the ephemeral key and the ML-KEM ciphertext are
+        // written straight into it.
+        KEMCiphertext hybrid_ct;
+        hybrid_ct.type = KEMType::HYBRID_X25519_MLKEM1024;
+        hybrid_ct.version = PROTOCOL_VERSION;
+        hybrid_ct.ciphertext.resize(HYBRID_CT_SIZE);
+        const std::span<uint8_t, HYBRID_CT_SIZE> ct{hybrid_ct.ciphertext};
+        ct[0] = static_cast<uint8_t>(PROTOCOL_VERSION);
+        const auto x25519_eph_pk = ct.subspan<1, X25519_PK_SIZE>();
+        const auto mlkem_ct = ct.subspan<1 + X25519_PK_SIZE>();
 
         // 1. X25519: Generate ephemeral keypair + compute DH
-        std::array<uint8_t, X25519_PK_SIZE> x25519_eph_pk;
-        std::array<uint8_t, X25519_SK_SIZE> x25519_eph_sk;
-        std::array<uint8_t, 32> x25519_shared;
+        WipedArray<X25519_SK_SIZE> x25519_eph_sk;
+        WipedArray<crypto_scalarmult_BYTES> x25519_shared;
 
-        if (crypto_box_keypair(x25519_eph_pk.data(), x25519_eph_sk.data()) != 0) {
+        if (crypto_box_keypair(x25519_eph_pk.data(), x25519_eph_sk.bytes.data()) != 0) {
             throw std::runtime_error("X25519 ephemeral keypair generation failed");
         }
 
-        if (crypto_scalarmult(x25519_shared.data(),
-                             x25519_eph_sk.data(),
+        if (crypto_scalarmult(x25519_shared.bytes.data(),
+                             x25519_eph_sk.bytes.data(),
                              x25519_peer_pk.data()) != 0) {
-            side_channel::secure_zero_memory(x25519_eph_sk.data(), X25519_SK_SIZE);
-            side_channel::secure_zero_memory(x25519_shared.data(), 32);
             throw std::runtime_error("X25519 key exchange failed (invalid public key?)");
         }
 
         // 2. ML-KEM-1024: Encapsulate
-        auto [mlkem_ct, mlkem_ss] = mlkem_.encapsulate(mlkem_pk);
+        WipedArray<MLKEMWrapper::SHARED_SECRET_BYTES> mlkem_shared;
+        mlkem_.encapsulate_into(mlkem_pk, mlkem_ct, mlkem_shared.bytes);
 
         // 3. Combine secrets
         auto combined_secret = combine_secrets(
-            x25519_shared, mlkem_ss.secret, PROTOCOL_VERSION, "encapsulation");
+            x25519_shared.bytes, mlkem_shared.bytes, PROTOCOL_VERSION, "encapsulation");
 
-        // 4. Build hybrid ciphertext: [version || x25519_eph_pk || mlkem_ct]
-        KEMCiphertext hybrid_ct;
-        hybrid_ct.type = KEMType::HYBRID_X25519_MLKEM1024;
-        hybrid_ct.version = PROTOCOL_VERSION;
-        hybrid_ct.ciphertext.reserve(HYBRID_CT_SIZE);
-
-        // Version byte
-        hybrid_ct.ciphertext.push_back(static_cast<uint8_t>(PROTOCOL_VERSION));
-
-        // X25519 ephemeral public key
-        hybrid_ct.ciphertext.insert(hybrid_ct.ciphertext.end(),
-                                    x25519_eph_pk.begin(), x25519_eph_pk.end());
-
-        // ML-KEM ciphertext
-        hybrid_ct.ciphertext.insert(hybrid_ct.ciphertext.end(),
-                                    mlkem_ct.ciphertext.begin(),
-                                    mlkem_ct.ciphertext.end());
-
-        // 5. Build shared secret
+        // 4. Build shared secret
         KEMSharedSecret hybrid_ss;
         hybrid_ss.type = KEMType::HYBRID_X25519_MLKEM1024;
         std::memcpy(hybrid_ss.secret.data(), combined_secret.data(), 32);
-
-        // Secure cleanup
-        side_channel::secure_zero_memory(x25519_eph_sk.data(), X25519_SK_SIZE);
-        side_channel::secure_zero_memory(x25519_shared.data(), 32);
-        side_channel::secure_zero_memory(mlkem_ss.secret.data(), 32);
         side_channel::secure_zero_memory(combined_secret.data(), 32);
 
         if (Config::instance().verbose_logging) {
@@ -323,17 +308,12 @@ public:
                 std::to_string(secret_key.size()) + " bytes");
         }
 
-        // Parse hybrid secret key
-        std::array<uint8_t, X25519_SK_SIZE> x25519_sk;
-        std::memcpy(x25519_sk.data(), secret_key.data(), X25519_SK_SIZE);
-
-        std::vector<uint8_t> mlkem_sk(
-            secret_key.begin() + X25519_SK_SIZE,
-            secret_key.end()
-        );
+        // Read the key and the ciphertext in place: no secret-key copies.
+        const std::span<const uint8_t, HYBRID_SK_SIZE> sk{secret_key};
+        const std::span<const uint8_t, HYBRID_CT_SIZE> ct{ciphertext.ciphertext};
 
         // Parse hybrid ciphertext
-        uint8_t version = ciphertext.ciphertext[0];
+        uint8_t version = ct[0];
         if (version != PROTOCOL_VERSION) {
             throw std::runtime_error(
                 "Protocol version mismatch: expected " +
@@ -341,44 +321,31 @@ public:
                 std::to_string(version));
         }
 
-        std::array<uint8_t, X25519_PK_SIZE> x25519_eph_pk;
-        std::memcpy(x25519_eph_pk.data(), ciphertext.ciphertext.data() + 1, X25519_PK_SIZE);
-
-        KEMCiphertext mlkem_ct;
-        mlkem_ct.type = KEMType::PURE_MLKEM1024;
-        mlkem_ct.version = ciphertext.version;
-        mlkem_ct.ciphertext.assign(
-            ciphertext.ciphertext.begin() + 1 + X25519_PK_SIZE,
-            ciphertext.ciphertext.end()
-        );
+        const auto x25519_sk = sk.first<X25519_SK_SIZE>();
+        const auto mlkem_sk = sk.subspan<X25519_SK_SIZE>();
+        const auto x25519_eph_pk = ct.subspan<1, X25519_PK_SIZE>();
+        const auto mlkem_ct = ct.subspan<1 + X25519_PK_SIZE>();
 
         // 1. X25519: Compute DH
-        std::array<uint8_t, 32> x25519_shared;
-        if (crypto_scalarmult(x25519_shared.data(),
+        WipedArray<crypto_scalarmult_BYTES> x25519_shared;
+        if (crypto_scalarmult(x25519_shared.bytes.data(),
                              x25519_sk.data(),
                              x25519_eph_pk.data()) != 0) {
-            side_channel::secure_zero_memory(x25519_sk.data(), X25519_SK_SIZE);
-            side_channel::secure_zero_memory(x25519_shared.data(), 32);
             throw std::runtime_error("X25519 key exchange failed (invalid ephemeral key?)");
         }
 
         // 2. ML-KEM-1024: Decapsulate
-        auto mlkem_ss = mlkem_.decapsulate(mlkem_ct, mlkem_sk);
+        WipedArray<MLKEMWrapper::SHARED_SECRET_BYTES> mlkem_shared;
+        mlkem_.decapsulate_into(mlkem_ct, mlkem_sk, mlkem_shared.bytes);
 
         // 3. Combine secrets
         auto combined_secret = combine_secrets(
-            x25519_shared, mlkem_ss.secret, ciphertext.version, "encapsulation");
+            x25519_shared.bytes, mlkem_shared.bytes, ciphertext.version, "encapsulation");
 
         // 4. Build shared secret
         KEMSharedSecret hybrid_ss;
         hybrid_ss.type = KEMType::HYBRID_X25519_MLKEM1024;
         std::memcpy(hybrid_ss.secret.data(), combined_secret.data(), 32);
-
-        // Secure cleanup
-        side_channel::secure_zero_memory(x25519_sk.data(), X25519_SK_SIZE);
-        side_channel::secure_zero_memory(x25519_shared.data(), 32);
-        side_channel::secure_zero_memory(mlkem_ss.secret.data(), 32);
-        side_channel::secure_zero_memory(mlkem_sk.data(), mlkem_sk.size());
         side_channel::secure_zero_memory(combined_secret.data(), 32);
 
         if (Config::instance().verbose_logging) {
