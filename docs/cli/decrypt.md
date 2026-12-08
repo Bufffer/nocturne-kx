@@ -7,7 +7,17 @@ description: Decrypt a Nocturne-KX packet. KEM mode is auto-detected from the fl
 
 The receiver-side counterpart to [`encrypt`](./encrypt). Auto-detects
 the KEM mode from the packet header, runs replay + rotation checks,
-and verifies any pinned signatures before returning plaintext.
+and verifies the signatures of pinned signers before returning
+plaintext.
+
+::: warning Sender authentication is opt-in
+Without `--expect-signer` / `--expect-pqc-signer`, `decrypt`
+authenticates nothing and does not check any signature the packet
+carries, not even an invalid one: anyone who has the receiver's public
+key can make a packet that decrypts. With only one of the two pinned,
+the other kind of signature is not checked either. Pin every signer you
+expect. Planned: a pinned sender required by default (P2.1-02).
+:::
 
 ## Synopsis
 
@@ -39,7 +49,7 @@ decapsulation.
 
 | Flag                    | Effect |
 |-------------------------|--------|
-| `--expect-signer`       | Pin an Ed25519 public key. Missing or wrong-signer packets fail. |
+| `--expect-signer`       | Pin an Ed25519 public key. Missing or wrong-signer packets fail. Without it (and without `--expect-pqc-signer`) no signature is checked. |
 | `--min-rotation`        | Reject packets with `rotation_id` below this floor: a whole number from 0 to 4294967295 (a sign, trailing characters or a larger value are a usage error, exit 1). |
 | `--expect-pqc-signer`   | Pin a PQ signer PK. Pairs with `--pqc-sig-type`. |
 | `--pqc-sig-type`        | Required when `--expect-pqc-signer` is set. |
@@ -64,7 +74,8 @@ nocturne-kx decrypt \
 ### Classical X25519, no signature pinning (development only)
 
 Without a pinned signer the sender is not authenticated: anyone with the
-receiver's public key can produce a packet that decrypts.
+receiver's public key can produce a packet that decrypts, and a
+signature in the packet is not checked, even when it is invalid.
 
 ```bash
 nocturne-kx decrypt \

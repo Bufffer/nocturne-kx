@@ -1,6 +1,7 @@
 /**
  * @file nocturne-kx.cpp
- * @brief Nocturne-KX: Post-Quantum Secure Key Exchange and Messaging Protocol
+ * @brief Nocturne-KX CLI: X25519, hybrid X25519+ML-KEM-1024 or ML-KEM-1024
+ *        packets; post-quantum only with --kem hybrid or --kem mlkem
  *
  * Copyright (c) 2025-2026 Halil İbrahim Serdaroğlu
  *
@@ -116,14 +117,19 @@ constexpr size_t MAX_KEY_FILE_SIZE = 8 * 1024;
  What the CLI provides, and where it stops:
 
  1) Replay DB: XChaCha20-Poly1305-encrypted with a key derived from the MAC
-    key, written to <db>.tmp and renamed over the old file (no fsync). Restoring
-    an older copy is caught only with --tpm-counter, which names a plain
-    counter file in the same trust domain, not a TPM.
+    key alone, so a DB is bound only to that key: give every DB its own. Each
+    write goes to a new temporary file that is flushed and renamed over the
+    old one, and the DB is locked against other processes while in use.
+    Restoring an older copy is caught only with --tpm-counter, which names a
+    plain counter file in the same trust domain, not a TPM.
  2) Key rotation: packets carry a sender-chosen rotation_id that decrypt can
     floor with --min-rotation. The CLI has no rotation management.
- 3) --ratchet mixes a second ephemeral DH against the receiver's long-term key;
-    it gives no forward secrecy (NKX-AUD-007). The Double Ratchet in
-    src/double_ratchet.hpp is used only by dr-demo.
+ 3) encrypt refuses --ratchet (NKX-AUD-007): its second ephemeral DH was with
+    the receiver's same long-term key, so it never gave forward secrecy.
+    decrypt still reads v4 packets made with it. The Double Ratchet in
+    src/double_ratchet.hpp is used only by dr-demo, keyed from an
+    unauthenticated key exchange; nothing connects it to packets or to the
+    authenticated handshake, and it has not been reviewed.
  4) HSM: hsm:// signs through PKCS#11; file:// is a development FileHSM. Only
     the Ed25519 signing key can live in an HSM.
  5) --audit-log records only replay-DB rollback / counter failures and an
@@ -253,7 +259,7 @@ Subcommands:
 
   encrypt --rx-pk <file> [--kem x25519|hybrid|mlkem]
           [--sign-hsm-uri file://<skfile> | hsm://<token_label>:<key_label>]
-          [--aad <str>] [--rotation-id <n>] [--ratchet]
+          [--aad <str>] [--rotation-id <n>]
           [--pqc-sign-key <file> --pqc-sign-pk <file> --pqc-sig-type ed25519|hybrid|mldsa]
           --in <pt> --out <pkt> [--replay-db <path> --mac-key <file>]
       The default KEM is x25519, which is not post-quantum.
@@ -270,7 +276,8 @@ Subcommands:
       KEM mode is auto-detected from the packet header. The rx-pk/rx-sk file
       sizes must match the mode: 32B for X25519, 1600B/3200B for hybrid,
       1568B/3168B for mlkem. Without --expect-signer / --expect-pqc-signer
-      the sender is not authenticated, and --replay-db is refused.
+      the sender is not authenticated: no signature in the packet is
+      checked, not even an invalid one, and --replay-db is refused.
 
   tls-send --host <h> --port <n> --in <pkt>
            [--ca <pem>] [--sni <name>] [--cert <pem> --key <pem>]
@@ -305,7 +312,7 @@ Subcommands:
          environment variables nocturne-kx reads are set.
 
   audit-log
-      -> Prints a fixed summary of features, warnings and recommendations.
+      -> Prints a fixed summary of what this build does and does not do.
          It does not read any audit log (see audit-verify).
 
   audit-verify <log-path> [--expect-signer <pk-file>]
@@ -320,8 +327,11 @@ Subcommands:
       -> Creates an empty replay DB. Required once before --replay-db is used:
          encrypt/decrypt refuse a missing DB rather than restart every replay
          counter at zero. The MAC key is an existing 32-byte file that you
-         create, e.g. from /dev/urandom. Refuses to overwrite an existing DB,
-         and with --tpm-counter refuses while the counter shows earlier history.
+         create, e.g. from /dev/urandom, readable only by you. Give every DB
+         its own MAC key: a DB is bound only to its key, so any DB sealed
+         under the same key can replace it. Refuses to overwrite an existing
+         DB, and with --tpm-counter refuses while the counter shows earlier
+         history.
          A DB written with --tpm-counter is bound to it: every later
          encrypt/decrypt must pass the same --tpm-counter.
 
@@ -330,6 +340,10 @@ Subcommands:
 
   dr-demo
       -> Demonstrates Double Ratchet encrypt/decrypt over in-memory transport.
+         Demo only: the ratchet is keyed from an unauthenticated X25519
+         exchange, not from the authenticated handshake, and the Double
+         Ratchet code has not been reviewed. An authenticated session is
+         planned work (Phase 3), not a feature of this build.
 
   hs-demo
       -> Demonstrates authenticated handshake (initiator/responder) and derives session keys.
@@ -362,9 +376,10 @@ Notes:
    replay-db-init. decrypt also needs a pinned signer. The sender needs its
    own replay DB for counters that survive restarts; without one it uses a
    strictly increasing clock counter (microseconds since the Unix epoch).
- - Ratchet: --ratchet mixes in a second ephemeral DH against the receiver's
-   long-term key. It gives no forward secrecy (NKX-AUD-007), and packets have
-   none either way.
+ - Packets have no forward secrecy: whoever obtains a receiver's secret key
+   can decrypt every packet sent to it. encrypt refuses --ratchet, which never
+   provided forward secrecy (NKX-AUD-007); decrypt still reads packets made
+   with it.
  - HSM: hsm:// signs through PKCS#11 (PKCS11_LIB, NOCTURNE_HSM_PIN); file:// is
    a development FileHSM. Only the Ed25519 signing key can live in an HSM.
    NOCTURNE_HSM_FIPS=1 is a reported label; no FIPS mode is enforced.
@@ -493,7 +508,7 @@ int main(int argc, char** argv) {
         if (cmd == "encrypt") {
             std::filesystem::path rxpk, in, out, replaydb_path, mac_key_path;
             std::string aad_str, signer_uri;
-            uint32_t rotation_id = 0; bool use_ratchet = false;
+            uint32_t rotation_id = 0;
             std::string kem_str = "x25519"; // x25519 (classic) | hybrid | mlkem
             std::filesystem::path pqc_sign_key_path;
             std::filesystem::path pqc_sign_pk_path;
@@ -515,7 +530,17 @@ int main(int argc, char** argv) {
                         }
                         rotation_id = *v;
                     }
-                    else if (a=="--ratchet") use_ratchet = true;
+                    else if (a=="--ratchet") {
+                        // A usage error, raised while parsing: the keys and
+                        // --in are never read, and --out is never created or
+                        // truncated. Ignoring the flag with a warning would
+                        // let a name that suggests forward secrecy succeed.
+                        throw std::runtime_error(
+                            "--ratchet was removed because it never provided forward secrecy "
+                            "(NKX-AUD-007): its extra DH used the receiver's long-term key. "
+                            "Drop the option; nothing else changes, and decrypt still reads "
+                            "packets made with it");
+                    }
                     else if (a=="--kem") kem_str = cli_next_arg(i, args, a);
                     else if (a=="--in") in = cli_next_arg(i, args, a);
                     else if (a=="--out") out = cli_next_arg(i, args, a);
@@ -690,7 +715,6 @@ int main(int argc, char** argv) {
             nocturne::EncryptOptions enc_opts{
                 .aad         = aad,
                 .rotation_id = rotation_id,
-                .use_ratchet = use_ratchet,
                 .signer      = signer.get(),
                 .replay_db   = rdbp,
                 .pqc_signer  = pqc_ptr,
@@ -703,9 +727,6 @@ int main(int argc, char** argv) {
                           << (pqc_ptr ? std::string(" + ") + nocturne::pqc::sig_type_to_string(pqc_ptr->type) : "")
                           << ") -> " << out << " (" << pkt.size() << " bytes)\n";
             } else {
-                if (use_ratchet) {
-                    std::cerr << "WARNING: --ratchet ignored in PQC/KEM mode (DR uses its own key path)\n";
-                }
                 pkt = cli_unwrap(nocturne::encrypt_packet_kem(kem_type, rxpk_bytes, pt, enc_opts));
                 const char* algo = (kem_type == nocturne::pqc::KEMType::HYBRID_X25519_MLKEM1024)
                                    ? "Hybrid X25519+ML-KEM-1024" : "ML-KEM-1024";
@@ -1094,9 +1115,13 @@ int main(int argc, char** argv) {
             using namespace nocturne;
             using namespace nocturne::transport;
             nocturne::check_sodium();
-            std::cout << "Running Double Ratchet + transport demo...\n";
-            // Simulated key agreement: both sides end up with the same 32-byte
-            // secret (in production this comes from the authenticated handshake).
+            std::cout << "Running Double Ratchet + transport demo...\n"
+                      << "  Demo only: keyed from an unauthenticated X25519 exchange, not from the\n"
+                      << "  authenticated handshake; the Double Ratchet code has not been reviewed.\n";
+            // Demo only: both sides get the same 32-byte secret from an
+            // unauthenticated crypto_kx exchange between two keys made here.
+            // Nothing connects the authenticated handshake (hs-demo) to the
+            // ratchet; an authenticated session is Phase 3 work.
             auto a = gen_x25519(); auto b = gen_x25519();
             std::array<uint8_t, crypto_kx_SESSIONKEYBYTES> a_rx{}, a_tx{}, b_rx{}, b_tx{};
             if (crypto_kx_client_session_keys(a_rx.data(), a_tx.data(), a.pk.data(), a.sk.data(), b.pk.data()) != 0 ||
@@ -1246,44 +1271,37 @@ int main(int argc, char** argv) {
         }
 
         if (cmd == "audit-log") {
-            std::cout << "Nocturne-KX Audit Log\n";
-            std::cout << "====================\n\n";
-            
-            // Log system information
-            std::cout << "System Information:\n";
-            std::cout << "  Timestamp: " << std::chrono::system_clock::now().time_since_epoch().count() << "\n";
+            // A fixed summary of what this build does and does not do. It
+            // reads no audit log (audit-verify does) and states only what
+            // the code backs (NKX-AUD-019, NKX-AUD-027).
+            std::cout << "Nocturne-KX feature summary (fixed text; reads no log, see audit-verify)\n\n";
+
+            std::cout << "Build:\n";
             std::cout << "  libsodium version: " << sodium_version_string() << "\n";
-            std::cout << "  Nocturne-KX version: " << static_cast<int>(nocturne::VERSION) << "\n\n";
-            
-            // Log security features
-            std::cout << "Security Features:\n";
-            std::cout << "  ✓ X25519 key exchange\n";
-            std::cout << "  ✓ ChaCha20-Poly1305 AEAD encryption\n";
-            std::cout << "  ✓ Ed25519 digital signatures\n";
-            std::cout << "  ✓ Replay protection with MAC\n";
-            std::cout << "  ✓ Key rotation enforcement\n";
-            std::cout << "  ✓ HSM integration support\n";
-            std::cout << "  ✓ Double Ratchet scaffolding\n";
-            std::cout << "  ✓ Memory protection with secure allocator\n\n";
-            
-            // Log warnings
-            std::cout << "Security Warnings:\n";
-            std::cout << "  ⚠ This is prototype software - not for production use\n";
-            std::cout << "  ⚠ FileHSM is for development only - use real HSM in production\n";
-            std::cout << "  ⚠ Double Ratchet implementation is basic - not full Signal Protocol\n";
-            std::cout << "  ⚠ Limited side-channel protection\n";
-            std::cout << "  ⚠ No formal security audit completed\n\n";
-            
-            // Log recommendations
-            std::cout << "Security Recommendations:\n";
-            std::cout << "  1. Obtain formal security audit before production use\n";
-            std::cout << "  2. Implement proper HSM integration\n";
-            std::cout << "  3. Add comprehensive audit logging\n";
-            std::cout << "  4. Implement proper key management\n";
-            std::cout << "  5. Add real-time security monitoring\n";
-            std::cout << "  6. Conduct penetration testing\n";
-            std::cout << "  7. Follow secure development lifecycle\n";
-            
+            std::cout << "  Packet format version: " << static_cast<int>(nocturne::VERSION) << "\n\n";
+
+            std::cout << "What it does:\n";
+            std::cout << "  - Key agreement: X25519 by default; hybrid X25519+ML-KEM-1024 or\n"
+                         "    ML-KEM-1024 with --kem (post-quantum only in those two modes)\n";
+            std::cout << "  - XChaCha20-Poly1305 AEAD, with the packet header as associated data\n";
+            std::cout << "  - Signatures: Ed25519, and ML-DSA-87 or hybrid through --pqc-sig-type\n";
+            std::cout << "  - Replay protection: opt-in (--replay-db), only for a pinned signer\n";
+            std::cout << "  - Rotation floor: --min-rotation against a sender-chosen rotation_id\n";
+            std::cout << "  - HSM: Ed25519 signing through PKCS#11; the PKCS11HSM class is tested with SoftHSM2 only, the CLI's hsm:// path is untested\n\n";
+
+            std::cout << "What it does not do:\n";
+            std::cout << "  - No independent security audit; research prototype\n";
+            std::cout << "  - Sender authentication is opt-in: without --expect-signer or\n"
+                         "    --expect-pqc-signer, decrypt checks no signature\n";
+            std::cout << "  - Packets have no forward secrecy\n";
+            std::cout << "  - The Double Ratchet is used only by dr-demo: keyed from an\n"
+                         "    unauthenticated exchange and not reviewed\n";
+            std::cout << "  - No side-channel protection beyond the constant-time code in\n"
+                         "    libsodium and liboqs\n";
+            std::cout << "  - FileHSM (file://) is for development only\n";
+            std::cout << "  - The audit log records only replay-DB rollback and counter-file\n"
+                         "    failures and an optional anchor, not encrypt or decrypt\n";
+
             return 0;
         }
 

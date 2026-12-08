@@ -365,8 +365,17 @@ TEST_CASE("packet v4: unsigned X25519 packet header tampering is detected", "[pa
 
     for (bool ratchet : {false, true}) {
         CAPTURE(ratchet);
+        // The deprecated use_ratchet (NKX-AUD-007) is honored until the next
+        // packet version, so its header field is still covered here.
+#if defined(__GNUC__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+#endif
         auto wire = encrypt_packet(rx.pk, kPlain,
                                    EncryptOptions{.aad = kAad, .rotation_id = 5, .use_ratchet = ratchet});
+#if defined(__GNUC__)
+#pragma GCC diagnostic pop
+#endif
         REQUIRE(wire.has_value());
         auto ok = decrypt_packet(rx.pk, rx.sk.bytes(), *wire);
         REQUIRE(ok.has_value());
@@ -400,7 +409,16 @@ TEST_CASE("packet v4: unsigned X25519 packet header tampering is detected", "[pa
 TEST_CASE("packet v4: every single-bit flip of the wire bytes is rejected", "[packet][security]") {
     init_once();
     auto rx = gen_x25519();
+    // The deprecated use_ratchet (NKX-AUD-007) on purpose: its packets carry
+    // the most header bytes.
+#if defined(__GNUC__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+#endif
     auto wire = encrypt_packet(rx.pk, kPlain, EncryptOptions{.aad = kAad, .use_ratchet = true});
+#if defined(__GNUC__)
+#pragma GCC diagnostic pop
+#endif
     REQUIRE(wire.has_value());
     for (size_t i = 0; i < wire->size(); ++i) {
         for (int bit = 0; bit < 8; ++bit) {

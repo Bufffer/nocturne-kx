@@ -18,7 +18,6 @@ nocturne-kx encrypt \
   [--sign-hsm-uri file://<skfile> | hsm://<token_id>:<key_label>]
   [--aad <string>]
   [--rotation-id <u32>]
-  [--ratchet]
   [--pqc-sign-key <file> --pqc-sign-pk <file> --pqc-sig-type ed25519|hybrid|mldsa]
   --in <plaintext> --out <packet>
   [--replay-db <path>]
@@ -41,7 +40,6 @@ nocturne-kx encrypt \
 | `--sign-hsm-uri`      | unset   | URI selecting an Ed25519 signer. `file://` reads a raw or `NCHSM2` SK file (an `NCHSM2` file takes its passphrase from `--hsm-pass-file` or `NOCTURNE_HSM_PASSPHRASE`); `hsm://` drives `PKCS11HSM`. |
 | `--aad`               | empty   | Associated authenticated data, covered by the AEAD tag. |
 | `--rotation-id`       | `0`     | Sender-chosen epoch number, a whole number from 0 to 4294967295 (anything else is a usage error, exit 1), authenticated with the packet. The receiver can floor it with `--min-rotation`. It does not identify a key. |
-| `--ratchet`           | off     | X25519 mode only (ignored with a warning for `--kem hybrid` / `mlkem`). Mixes a second ephemeral DH share into the AEAD key. It gives **no forward secrecy**: that DH is with the receiver's same long-term key, so whoever gets the receiver's secret key can still decrypt every recorded packet (NKX-AUD-007). Adds 32 B and extra X25519 work per packet. |
 | `--pqc-sign-key`      | unset   | Path to a PQ signer SK file (matches `--pqc-sig-type`'s SK size). |
 | `--pqc-sign-pk`       | unset   | Matching PQ signer PK file. Required with `--pqc-sign-key`; its key id is bound into the packet, and a PK that does not match the SK is refused (`SignerBindingMismatch`). |
 | `--pqc-sig-type`      | unset   | PQ signature algorithm. Required if `--pqc-sign-key` is set. |
@@ -103,12 +101,26 @@ the field-by-field breakdown. Size is deterministic from the flags;
 | ML-KEM-1024, unsigned | 1667 + n (1568 B KEM ciphertext) |
 | Hybrid, hybrid sig  | 6428 + n (adds the 32 B signer key id and the 5 B prefix + 4691 B signature) |
 
-`--ratchet` adds 32 B.
+A packet made with the removed `--ratchet` (below) is 32 B larger.
 
 ## Exit codes
 
 | Code | Meaning |
 |------|---------|
 | 0    | Packet written successfully.                            |
-| 1    | Unknown or missing flag, missing `--rx-pk` / `--in` file, HSM URI or HSM set-up error, inconsistent `--pqc-sign-*` flags. |
+| 1    | Unknown or missing flag, `--ratchet`, missing `--rx-pk` / `--in` file, HSM URI or HSM set-up error, inconsistent `--pqc-sign-*` flags. |
 | 2    | Everything else: bad `--kem` value, key-size mismatch, missing replay DB or MAC key, cryptographic failures. |
+
+## Removed: `--ratchet`
+
+`--ratchet` mixed a second ephemeral X25519 share into the AEAD key. That
+DH was with the receiver's same long-term key, so whoever obtains the
+receiver's secret key recomputes it from the packet, and nothing carried
+over from one packet to the next: it never gave forward secrecy and was
+no ratchet (NKX-AUD-007). `encrypt` now refuses it with a usage error
+(exit 1) while parsing its arguments, before it reads `--in` or writes
+`--out`. Drop it from scripts;
+nothing else changes. [`decrypt`](./decrypt) still reads v4 packets made
+with it until the next packet version removes the flag.
+
+Packets have no forward secrecy, with or without it.

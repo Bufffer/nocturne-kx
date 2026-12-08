@@ -552,9 +552,11 @@ if(BUILD_TESTS)
         add_test(NAME handshake-test COMMAND handshake-test)
 
         # Packet v4 header authentication + replay-DB semantics, exercised
-        # through the production encrypt/decrypt entry points.
+        # through the production encrypt/decrypt entry points, and the stored
+        # golden packets that decrypt must keep reading.
         add_executable(packet-security-test
             tests/protocol/test_packet_security.cpp
+            tests/protocol/test_packet_golden.cpp
             src/core/side_channel.cpp
             src/core/file_io.cpp
             src/protocol/packet.cpp

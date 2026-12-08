@@ -25,7 +25,8 @@ A typical layout looks like:
   auditor_sk.bin              # secret, raw 64-byte Ed25519 key (0600)
 
 /var/lib/nocturne/
-  replay.db                   # AEAD-encrypted; temp file + rename, no fsync
+  replay.db                   # AEAD-encrypted; flushed temp file + rename
+  replay.db.lock              # held by the process using the DB; never delete it while one runs
 
 /var/log/nocturne/
   audit.log                   # JSONL, appended to by the CLI
@@ -62,8 +63,9 @@ Description=Nocturne-KX decrypt %f
 Type=oneshot
 User=nocturne
 Group=nocturne
-# flock serialises the instances: nothing in nocturne-kx locks the replay DB
-# between processes. Lock a separate file; the DB itself is replaced by rename.
+# nocturne-kx locks the replay DB itself (replay.db.lock), but a second
+# instance waits only 5 seconds for it and then fails. flock on a separate
+# file queues the instances instead.
 ExecStart=/usr/bin/flock /var/lib/nocturne/replay.lock \
   /usr/local/bin/nocturne-kx decrypt \
   --rx-pk /etc/nocturne/receiver_hybrid_pk.bin \
@@ -81,7 +83,7 @@ ProtectSystem=strict
 ReadWritePaths=/var/lib/nocturne /var/log/nocturne /var/spool/nocturne
 ```
 
-The replay DB must exist before the first run (`nocturne-kx replay-db-init --replay-db /var/lib/nocturne/replay.db --mac-key /etc/nocturne/replay.macsk`), and `--replay-db` requires the pinned signer. Without the `flock` wrapper, two instances that decrypt the same packet at the same time can both succeed. The audit log records only replay-DB rollback and counter-file failures; see [Audit log](./guide/audit).
+The replay DB must exist before the first run (`nocturne-kx replay-db-init --replay-db /var/lib/nocturne/replay.db --mac-key /etc/nocturne/replay.macsk`), and `--replay-db` requires the pinned signer. Two instances never use the DB at the same time: the second waits for the first, up to 5 seconds without the `flock` wrapper, and then fails. The audit log records only replay-DB rollback and counter-file failures; see [Audit log](./guide/audit).
 
 For `encrypt --sign-hsm-uri`, set the HSM variables with an `EnvironmentFile`, never on the command line. Systemd does not allow a comment after a value, so keep comments on their own lines:
 
@@ -138,14 +140,14 @@ Restoring a backup rolls the counters back: every packet accepted since the back
 :::
 
 ::: warning One process per DB, never shared across hosts
-Nothing locks the DB file between processes. Two processes using it each load the file and the last writer wins: a recorded counter can be lost, and the same packet can be accepted by both. Use one process at a time per DB, and a separate DB per host.
+A process holds `<db>.lock` while it uses the DB; another one waits up to 5 seconds and then fails with `replay db is in use by another process`. Anyone who can open the lock file can hold it and stall the DB, so keep the directory private. Use one process at a time per DB, and a separate DB, with its own MAC key, per host. A DB is bound only to its MAC key, so never let two DBs share one.
 :::
 
 ::: danger Losing the replay DB
 With `--replay-db`, `encrypt` and `decrypt` refuse a missing DB. Recreating it with `replay-db-init` starts every counter at zero, which lets an attacker replay every packet delivered so far; with `--tpm-counter`, `replay-db-init` refuses while the counter file shows earlier history. If the DB is lost, rotate all receiver keys before you recreate it, so that pre-rotation packets cannot decrypt.
 :::
 
-Writes go to `replay.db.tmp`, which is then renamed over the DB, without `fsync`. After a power loss the DB can be missing, empty or older; check it before resuming.
+Every write goes to a new temporary file (`replay.db.tmp-<hex>`) that is flushed to disk and renamed over the DB, and the directory is synced. After a power loss the DB is the previous version or the new one, at worst next to a stray temporary file that can be deleted once no process uses the DB.
 
 ## Audit log rotation
 

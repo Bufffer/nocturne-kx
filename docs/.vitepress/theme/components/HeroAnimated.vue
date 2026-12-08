@@ -145,7 +145,7 @@ onUnmounted(() => {
 
       <p class="nx-hero__tagline">
         Nocturne-KX is a C++23 cryptographic communication toolkit built on libsodium and ML-KEM-1024.
-        Hybrid PQC key exchange, opt-in replay protection,
+        Opt-in hybrid PQC key exchange (the default is classical X25519), opt-in replay protection,
         and PKCS#11 HSM signing in a single binary. Research prototype, not independently audited.
       </p>
 

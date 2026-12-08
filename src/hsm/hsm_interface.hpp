@@ -23,7 +23,7 @@ struct KeyPolicy {
     bool sensitive = true;                   ///< Sensitive key (never export)
     uint32_t max_operations = 0;             ///< 0 = unlimited
     std::chrono::seconds max_lifetime{0};    ///< 0 = no expiration
-    bool require_dual_control = false;       ///< Require 2+ approvals
+    bool require_dual_control = false;       ///< Not enforced: nothing reads it, so setting it changes nothing
 };
 
 /**

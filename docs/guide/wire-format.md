@@ -17,7 +17,7 @@ without re-parsing the rest.
 | Bit  | Constant            | Meaning                                          |
 |------|---------------------|--------------------------------------------------|
 | 0x01 | `FLAG_HAS_SIG`      | Detached Ed25519 signature at the tail.          |
-| 0x02 | `FLAG_HAS_RATCHET`  | `ratchet_pk` present (`--ratchet`). Its DH is with the receiver's long-term key: no forward secrecy. |
+| 0x02 | `FLAG_HAS_RATCHET`  | `ratchet_pk` present (the removed `--ratchet`). Its DH is with the receiver's long-term key: no forward secrecy. `encrypt` no longer sets it; `decrypt` still reads it until the next packet version. |
 | 0x04 | `FLAG_HAS_PQC_KEM`  | `eph_pk` is zeroed; KEM block present after head.|
 | 0x08 | `FLAG_HAS_PQC_SIG`  | Variable-length PQ signature block, before the Ed25519 signature. |
 | 0x10 | `FLAG_HAS_SIGNER_ED`  | 32-byte Ed25519 signer public key (signer binding). |

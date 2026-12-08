@@ -216,7 +216,16 @@ class Fixture {
         EncryptOptions all;
         all.aad         = as_bytes("fuzz-aad");
         all.rotation_id = kRotationFloor + 2;
+        // use_ratchet is deprecated (NKX-AUD-007) but honored until the
+        // next packet version, so the fuzzer still covers its packets.
+#if defined(__GNUC__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+#endif
         all.use_ratchet = true;
+#if defined(__GNUC__)
+#pragma GCC diagnostic pop
+#endif
         all.signer      = &signer;
         all.session_id  = kSession;
         all.pqc_signer  = &pqc_signer;

@@ -32,7 +32,7 @@ key.
 | Hybrid KEM combiner | `BLAKE2b-256(mlkem_ss ‖ x25519_ss ‖ x25519_eph_pk ‖ x25519_receiver_pk ‖ "NOCTURNE-HYBRID-KEM-v2")`, unkeyed, label last |
 | AEAD key, KEM modes | `BLAKE2b-256(key = "nocturne-kem-tx-v4", kem_secret)` |
 | AEAD key, X25519 mode | `BLAKE2b-256(key = "nocturne-tx-v3", crypto_kx session key)` |
-| `--ratchet` mix | `BLAKE2b-256(key = "nocturne-ratchet-v3", aead_key ‖ dh)` |
+| `--ratchet` extra DH (deprecated; decrypt only) | `BLAKE2b-256(key = "nocturne-ratchet-v3", aead_key ‖ dh)` |
 | Packet associated data | prefix `"nocturne-pkt-aad-v4"` |
 | PQC signer key id | `BLAKE2b-256("nocturne-pqc-signer-id-v1" ‖ type ‖ u32le(len) ‖ pk)` |
 | ReplayDB encryption key | `BLAKE2b-256(key = "replaydb-enc", mac_key)` |
@@ -48,9 +48,9 @@ Without explicit domain separation, two correctly-implemented KDFs
 that happen to take the same input would produce the same output.
 That sounds benign until you realise:
 
-- An attacker who captures a packet and watches a subsequent ratchet
-  step could correlate ciphertexts in ways the protocol didn't
-  intend.
+- Two contexts that derive a key from the same secret would end up
+  with the same key, so ciphertexts from one could be correlated
+  with, or moved into, the other.
 - A future protocol revision that reuses the combiner under a new
   context (say, audit log encryption) would silently key the same
   bytes as the KEM combiner, a related-key attack waiting to happen.

@@ -101,7 +101,7 @@ metadata:
     app: nocturne-kx
     version: v3.0.0
 spec:
-  replicas: 1  # Do not scale: nothing locks the replay DB between processes
+  replicas: 1  # Do not scale: one process at a time per replay DB (others wait 5 s on its lock, then fail)
   strategy:
     type: RollingUpdate
     rollingUpdate:

@@ -63,7 +63,7 @@ inline constexpr std::size_t MAX_PQC_SIG_SIZE = 8 * 1024;
 /// | Bit  | Name      | Payload semantics                                          |
 /// |------|-----------|-------------------------------------------------------------|
 /// | 0x01 | HasSig    | Fixed 64-byte Ed25519 signature trails the packet.          |
-/// | 0x02 | HasRatchet| 32-byte ephemeral X25519 ratchet pk after the header.       |
+/// | 0x02 | HasRatchet| 32-byte X25519 key of the deprecated --ratchet extra DH.    |
 /// | 0x04 | HasPqcKem | [1B kem_type][4B LE len][N bytes ct] block after counter.   |
 /// | 0x08 | HasPqcSig | [1B sig_type][4B LE len][N bytes sig] block before HasSig.  |
 /// | 0x10 | HasSignerEd | 32-byte Ed25519 signer public key (signer binding).       |

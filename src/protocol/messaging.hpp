@@ -3,9 +3,10 @@
 ///
 /// Bridges the wire format in @c packet.hpp with the crypto primitives in
 /// @c kdf.hpp / @c aead.hpp / @c signing.hpp into a single one-call API
-/// that handles AEAD key derivation, optional ratchet mixing, optional
-/// classical and/or PQC signatures, and optional replay-DB counter
-/// tracking.
+/// that handles AEAD key derivation, optional classical and/or PQC
+/// signatures, and optional replay-DB counter tracking. Packets have no
+/// forward secrecy; the deprecated @c EncryptOptions::use_ratchet never
+/// changed that.
 ///
 /// Two pairs:
 ///   - @ref encrypt_packet / @ref decrypt_packet for the classical
@@ -50,6 +51,17 @@
 
 namespace nocturne {
 
+// EncryptOptions keeps the deprecated use_ratchet member until the next
+// packet version. GCC and Clang report a use of it inside every implicitly
+// defined copy or move of the struct, so code that only copies the options
+// would be warned about a member it never named. Those implicit members are
+// reported at this definition, which is all the pragma below covers: naming
+// use_ratchet anywhere else still warns.
+#if defined(__GNUC__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+#endif
+
 /// @brief Optional knobs for @ref encrypt_packet and @ref encrypt_packet_kem.
 ///
 /// All fields are optional; the default-constructed value produces an
@@ -63,11 +75,18 @@ struct EncryptOptions {
     /// @c DecryptOptions::min_rotation_id on the receive side.
     std::uint32_t rotation_id{0};
 
-    /// Mix a second ephemeral DH share into the AEAD key. This gives NO
-    /// forward secrecy (NKX-AUD-007): the extra DH is with the receiver's
-    /// same long-term X25519 key, so whoever obtains that key recomputes
-    /// it from the public ratchet_pk in the packet. Honored by
+    /// Deprecated (NKX-AUD-007); removed with the next packet version.
+    /// Mixes a second ephemeral DH share into the AEAD key and sets
+    /// @c FLAG_HAS_RATCHET. Despite the name it is not a ratchet and gives
+    /// NO forward secrecy: the extra DH is with the receiver's same
+    /// long-term X25519 key, so whoever obtains that key recomputes it from
+    /// the public ratchet_pk in the packet, and nothing carries over from
+    /// one packet to the next. Leave it false: that changes nothing else.
+    /// The CLI no longer sets it (encrypt refuses --ratchet); decrypt keeps
+    /// reading v4 packets that carry the flag. Honored by
     /// @ref encrypt_packet; ignored by @ref encrypt_packet_kem.
+    [[deprecated("use_ratchet never gave forward secrecy (NKX-AUD-007) and is "
+                 "removed with the next packet version; leave it false")]]
     bool use_ratchet{false};
 
     /// Optional classical Ed25519 signer. When set, the packet is bound to
@@ -127,6 +146,10 @@ struct EncryptOptions {
     /// secret key (@c SignerBindingMismatch otherwise).
     const PqcSignerConfig* pqc_signer{nullptr};
 };
+
+#if defined(__GNUC__)
+#pragma GCC diagnostic pop
+#endif
 
 /// @brief Optional knobs for @ref decrypt_packet and @ref decrypt_packet_kem.
 ///

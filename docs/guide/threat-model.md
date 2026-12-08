@@ -9,22 +9,28 @@ A cryptographic tool without an explicit threat model is just a kit of
 parts. This page enumerates what Nocturne-KX is designed to resist,
 what it assumes is already solved, and where its assumptions fail.
 
-## Adversary map
+## How this page is organised
 
-
-Each leaf is a specific mitigation in code. Branches Nocturne-KX does
-not defend ("network metadata", "endpoint compromise") are absent on
-purpose, they live in the [Out of scope](#out-of-scope-explicitly-not-defended)
-section below.
+Threats are grouped as defended, partially defended and not defended.
+Each entry names its mitigation and, where there is one, its limit.
+"Defended" means that a mitigation exists in code. It does not mean the
+mitigation has been reviewed, or that it is on by default: several are
+opt-in, as their entries say. What Nocturne-KX does not defend
+("network metadata", "endpoint compromise") is listed under
+[Out of scope](#out-of-scope-explicitly-not-defended).
 
 ## In scope: defended
 
 ### "Harvest now, decrypt later" by a future quantum adversary
 
 A nation-state collects ciphertexts today and runs Shor against them
-in 2032. With hybrid X25519 ⊕ ML-KEM-1024 plus hybrid Ed25519 ⊕ ML-DSA-87,
-both the symmetric key and the signature stay confidential / unforgeable
-even when the classical layer falls, and vice versa.
+once a large quantum computer exists. Hybrid X25519 ⊕ ML-KEM-1024 is
+meant to keep the packet key confidential while either X25519 or
+ML-KEM-1024 holds, and hybrid Ed25519 ⊕ ML-DSA-87 (both signatures must
+verify) to keep signatures unforgeable while either scheme holds. For
+the KEM combiner this is argued by analogy to X-Wing, not separately
+proven. XChaCha20, Poly1305, BLAKE2b and the random number generators
+are shared by every mode: a failure there breaks hybrid mode too.
 
 **Mitigation:** Hybrid KEM + hybrid signature modes, as used in the
 quickstart. They are opt-in: the CLI defaults to classical X25519 with
@@ -46,18 +52,30 @@ replay protection.
 
 **Limits:** restoring an older copy of the DB re-opens the replay window
 unless the `--tpm-counter` file (a plain file, not a TPM) is kept out of
-the attacker's reach; writes have no `fsync`; and two processes sharing
-a DB can both accept the same packet (NKX-AUD-005).
+the attacker's reach. A DB is bound only to its MAC key, so another DB
+sealed under the same key can replace it and reset the counters: give
+every DB its own key (NKX-AUD-004). Writes are flushed and renamed
+atomically, and a process holds the DB's lock file while it uses it, so
+two processes cannot both accept the same packet; anyone who can open
+the lock file can stall the DB, though (NKX-AUD-005).
 
 ### Pinned-signer impersonation
 
 Mallory swaps in their own key pair and tries to sign packets that
 appear to come from Alice.
 
-**Mitigation:** `--expect-signer` and `--expect-pqc-signer` pin a
+**Mitigation (opt-in):** `--expect-signer` and `--expect-pqc-signer` pin a
 specific public key on the receiver. A signature from any other key
 is `ErrorCode::SignatureVerifyFailed`; a packet missing a signature
 when one is expected is `ErrorCode::SignatureMissing`.
+
+**Limits:** sender authentication is opt-in today. Without
+`--expect-signer` / `--expect-pqc-signer`, `decrypt` authenticates
+nothing and does not check any signature the packet carries, not even
+an invalid one: anyone who has the receiver's public key can make a
+packet it accepts. With only one of the two pinned, the other kind of
+signature is not checked either. Planned: a pinned sender required by
+default (P2.1-02).
 
 ### Stale key rotation
 
@@ -84,6 +102,8 @@ the detached signature covers the canonical bytes of everything that
 precedes it; libsodium's `crypto_aead_xchacha20poly1305_ietf_decrypt`
 fails closed in constant time on any tag mismatch.
 
+## In scope: partially defended
+
 ### Side-channel observation
 
 A co-resident process on the same host (or a malicious admin) watches
@@ -95,12 +115,33 @@ primitives in libsodium and liboqs. Most secret buffers are
 `sodium_memzero`'d when they go out of scope, though not every copy
 (NKX-AUD-017).
 
+**Limits:** the project's own code has not been analysed for timing or
+cache side channels, and no constant-time analysis of it has been done.
+
 **Removed:** random delays (averaging over many samples cancels them
 out) and the cache-line flushes with their paired memory fences (a flush
 covered a single 64-byte line, was only a fence on ARM64, and cannot stop
 cache-timing attacks; only constant-time code does) (NKX-AUD-018).
 
-## In scope: partially defended
+### Other users on the same host
+
+A local user without access to the service account tries to read
+plaintext or keys, or to interfere with the replay DB.
+
+**Mitigation:** `gen-receiver` and `gen-signer` create secret keys
+owner-only (mode 0600, or an owner-only ACL on Windows).
+
+**Limits:**
+- `decrypt --out` creates the plaintext file with default permissions
+  (0644 under umask 022 on POSIX), follows a symlink at that path and
+  does not write it atomically (planned: P2.1-03).
+- Replay MAC key files are read without a permission check (planned:
+  P2.1-04).
+- Anyone who can open a replay DB's lock file can hold it and stall the
+  DB (NKX-AUD-005).
+- Library only: `RatchetSessionManager` writes Double Ratchet session
+  state, private keys included, in plaintext with default permissions
+  (NKX-AUD-010).
 
 ### Audit-log tampering
 
@@ -142,8 +183,8 @@ Nocturne can't help, it never sees the secret key material.
 **Mitigation:** Use a FIPS 140-3 Level 3+ device with documented
 side-channel resistance. Nocturne-KX cannot tell you whether the token
 is one: `PKCS11HSM::get_status().fips_mode` only repeats the
-`require_fips` value the caller passed in (class default `true`; the CLI
-passes `false` unless `NOCTURNE_HSM_FIPS=1`), and nothing queries the
+`require_fips` value the caller passed in (class default `false`; the
+CLI passes `true` only with `NOCTURNE_HSM_FIPS=1`), and nothing queries the
 token or refuses a slot.
 
 ## Out of scope: explicitly NOT defended
@@ -172,11 +213,15 @@ library does not rate-limit; callers must enforce limits at the transport
 or service layer (per connection or per authenticated peer). The protocol
 assumes a fundamentally cooperative network.
 
-### Insider with the right CLA-signed commit
+### A malicious or mistaken commit
 
-Nocturne is open source. A malicious commit that lands on `main` and
-ships in a release ships. The defence is the [CONTRIBUTING](https://github.com/Bufffer/nocturne-kx/blob/main/CONTRIBUTORS.md)
-process plus code review, not a runtime check.
+Nocturne is open source. A malicious or mistaken commit that lands on
+`main` ships in the next release; nothing checks for it at run time.
+There is no CLA and no CONTRIBUTING process. AI agents write most
+changes under the maintainer's direction and AI agents review them; the
+maintainer decides and merges. No independent human review is on record
+(see `AI_USAGE.md` in the repository root).
+CI tests, sanitizers and scanners are the automatic checks.
 
 ### Quantum adversaries who have already broken ML-KEM-1024
 
@@ -195,10 +240,12 @@ That's the limit; nothing in our gift fixes it.
 | XChaCha20 keystream is PRF   | Symmetric encryption secrecy |
 | Poly1305 is a universal MAC  | AEAD integrity |
 | BLAKE2b is collision-resistant | Audit chain integrity, transcript binding |
-| libsodium's RNG is unpredictable | Every nonce / ephemeral / key |
+| libsodium's RNG, and liboqs's own RNG for ML-KEM and ML-DSA, are unpredictable | Every nonce / ephemeral / key |
 
-If any of these falls in isolation, hybrid mode buys time. If two fall
-simultaneously, Nocturne-KX (and almost every other tool) is in trouble.
+Hybrid mode helps only if one of the first two assumptions fails while
+the other holds; for the KEM combiner that is argued by analogy to
+X-Wing, not separately proven. A failure of any other row breaks every
+mode, hybrid included.
 
 ## What to read next
 

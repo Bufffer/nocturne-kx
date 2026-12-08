@@ -1,6 +1,7 @@
 /// @file pkcs11_adapter.hpp
 /// @brief Thin adapter binding the CLI's inline @ref HSMInterface to
-///        the production-grade @c nocturne::hsm::PKCS11HSM.
+///        @c nocturne::hsm::PKCS11HSM, the PKCS#11 v2.40 client (Ed25519
+///        through CKM_EDDSA; tested with SoftHSM2 only).
 ///
 /// **CLI URI.** `hsm://<token_label>:<key_label>`. The token label
 /// selects the PKCS#11 slot; the key label identifies the on-token
@@ -17,10 +18,10 @@
 ///                         (default: 0). It is reported, never enforced:
 ///                         no slot or mechanism is refused.
 ///
-/// **Why an adapter.** The enterprise `nocturne::hsm::PKCS11HSM` has a
-/// richer surface (audit trail, dual-control approvals, key
-/// generation) than the inline interface needs. The adapter exposes
-/// only the four CLI-facing methods.
+/// **Why an adapter.** `nocturne::hsm::PKCS11HSM` has a richer surface
+/// (an in-memory audit trail and key generation) than the
+/// inline interface needs. The adapter exposes only the four CLI-facing
+/// methods.
 ///
 /// @par Thread safety
 ///   The underlying enterprise PKCS11HSM is internally synchronized.

@@ -27,15 +27,15 @@ Every primitive is a libsodium or liboqs call. The constructions built from them
 ## Hardening checklist
 
 **Key material**
-- [ ] Secret keys stored at mode 0600, owned by the nocturne service account. `gen-receiver` and `gen-signer` write them with your default permissions, so set this yourself.
+- [ ] Secret keys stored at mode 0600, owned by the nocturne service account. `gen-receiver` and `gen-signer` create them owner-only (mode 0600, or an owner-only ACL on Windows); set the same on keys you copy in, and check the owner.
 - [ ] The Ed25519 signing key kept on a PKCS#11 token (`hsm://`). It is the only key an HSM can hold: the KEM, PQC, replay MAC and audit keys are files, so protect those files. See [HSM guide](./guide/hsm).
 - [ ] FileHSM passphrase given with `--hsm-pass-file` or `NOCTURNE_HSM_PASSPHRASE` (set via `EnvironmentFile`), never with `--hsm-pass` on the command line (it would appear in `ps` output).
 - [ ] Audit signing key (`--audit-sign-key`) readable only by the service account. The CLI reads it as a raw file on every run, so it cannot stay offline or in an HSM, and a compromised server exposes it.
 
 **Replay database**
-- [ ] The replay MAC key file (`--mac-key`) at mode 0600, in a different directory from the DB file.
+- [ ] Each replay DB has its own MAC key file (`--mac-key`), at mode 0600, in a different directory from the DB file. A DB is bound only to its key: any DB sealed under the same key can replace it.
 - [ ] A recovery plan that accounts for rollback: restoring an older DB re-opens the replay window (detected only with `--tpm-counter`), so rotate keys after a restore. See the [operations guide](./OPERATIONS#replay-database).
-- [ ] Single-writer enforced (for example with `flock`): nothing in nocturne-kx stops two processes from sharing the same DB path.
+- [ ] One process at a time per DB. nocturne-kx holds `<db>.lock` while it uses the DB (a second process waits up to 5 seconds, then fails); keep the directory private, since anyone who can open the lock file can stall the DB.
 
 **Audit log**
 - [ ] Log copied off the host to append-only or object-locked storage (for example S3 Object Lock). Do not make `<log>.chain` append-only: the CLI rewrites it after every record.
@@ -53,7 +53,7 @@ Every primitive is a libsodium or liboqs call. The constructions built from them
 ## What Nocturne-KX does not protect against
 
 - **Endpoint compromise.** If the process's memory is readable by an attacker, session keys are exposed. Secure enclaves (SGX, TrustZone) are out of scope.
-- **Compromise of a receiver's long-term key.** Packets have no forward secrecy: whoever obtains a receiver's secret key can decrypt every packet ever sent to it. `--ratchet` adds a second ephemeral DH, but with the same long-term key, so it changes nothing (NKX-AUD-007). The Double Ratchet in `src/double_ratchet.hpp` has forward secrecy but is not used by packets.
+- **Compromise of a receiver's long-term key.** Packets have no forward secrecy: whoever obtains a receiver's secret key can decrypt every packet ever sent to it. `encrypt` refuses `--ratchet`: its second ephemeral DH used the same long-term key, so it never changed this (NKX-AUD-007); `decrypt` still reads packets made with it. The Double Ratchet in `src/double_ratchet.hpp` is designed for forward secrecy, but nothing keys it from an authenticated handshake, its session files are plaintext and it has not been reviewed: forward secrecy is a Phase 3 design goal, not an established property. Packets do not use it.
 - **Network metadata.** Packet sizes and timing are observable. Traffic analysis is not addressed.
 - **Denial of service.** The library does not rate-limit. Callers must enforce limits at the transport or service layer, per connection or per authenticated peer. `MAX_PACKET_SIZE` bounds the work done for a single packet.
 - **Compromised HSM PIN.** If an attacker obtains the HSM PIN and physical/network access to the token, they can sign arbitrary messages. Nothing in Nocturne-KX limits this: the CLI has no rotation command, and the two approvals `KeyRotationManager` collects are unauthenticated names that the requester can supply itself, not two-person control (NKX-AUD-022).

@@ -2,7 +2,8 @@
  * @file mlkem_wrapper.hpp
  * @brief ML-KEM-1024 (CRYSTALS-Kyber) wrapper using liboqs
  *
- * NIST FIPS 203 compliant Key Encapsulation Mechanism.
+ * Wraps liboqs's ML-KEM-1024, the FIPS 203 algorithm. Neither liboqs nor
+ * this wrapper is CAVP/CMVP-validated, and no NIST KAT is run here.
  * Security level: NIST PQC Level 5 (equivalent to AES-256)
  *
  * Wire format compatibility:

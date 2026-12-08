@@ -66,6 +66,14 @@ namespace nocturne {
  * from the authenticated handshake). The responder cannot send until it has
  * received the initiator's first message.
  *
+ * Status: used only by tests and the dr-demo command. Nothing in this
+ * repository keys it from the authenticated handshake (dr-demo uses an
+ * unauthenticated crypto_kx exchange), RatchetSessionManager writes the
+ * state in plaintext (NKX-AUD-010), there are no conformance vectors, and
+ * the code has not been reviewed. The algorithm is designed for forward
+ * secrecy and post-compromise security; here they are design goals for the
+ * Phase 3 authenticated session, not established properties.
+ *
  * Thread safety: a DoubleRatchet instance is NOT thread-safe; serialize
  * access externally (RatchetSessionManager does so).
  */
