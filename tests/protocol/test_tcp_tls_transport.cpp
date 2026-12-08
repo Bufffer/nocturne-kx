@@ -30,6 +30,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <future>
@@ -1785,21 +1786,34 @@ TEST_CASE("TlsAcceptor pauses and keeps listening when accept() runs out of desc
     bool busy = false;
     std::string error;
     std::chrono::steady_clock::duration took{};
+    std::exception_ptr failure;
     {
         DescriptorExhaustion no_descriptors(queued.get());
         if (!no_descriptors.exhausted()) SKIP("could not use up the descriptors");
         Session sess(1, FeatureSet{});
         const auto start = std::chrono::steady_clock::now();
+        // Only capture the exception here. Calling e.what() while no
+        // descriptor is free trips UBSan's vptr check: it tests the vtable
+        // pointer through a pipe, which cannot be opened, reports a false
+        // "not an object of type std::runtime_error" and then aborts while
+        // writing the report. Inspect it once the descriptors are back.
         try {
             (void)acceptor.accept(sess);
+        } catch (...) {
+            failure = std::current_exception();
+        }
+        took = std::chrono::steady_clock::now() - start;
+    }  // the descriptors are back
+    if (failure) {
+        try {
+            std::rethrow_exception(failure);
         } catch (const TlsAcceptorBusy& e) {
             busy = true;
             error = e.what();
         } catch (const std::exception& e) {
             error = e.what();
         }
-        took = std::chrono::steady_clock::now() - start;
-    }  // the descriptors are back
+    }
     INFO(error);
     CHECK(busy);  // a TlsConnectionError: "log it and accept again"
     CHECK(took >= TlsAcceptor::kBusyBackoff * 9 / 10);  // paused, so no busy loop
