@@ -29,6 +29,18 @@
 
 #ifdef NOCTURNE_ENABLE_PQC
 
+// ThreadSanitizer's runtime defines the global operator new/delete itself, so
+// replacing them fails to link ("multiple definition", clang-19
+// -fsanitize=thread). Under TSan the hooks are left out and the two tests that
+// need them are skipped; the in-place round-trip test still runs.
+#if defined(__SANITIZE_THREAD__)
+#  define NOCTURNE_NO_HEAP_HOOKS 1
+#elif defined(__has_feature)
+#  if __has_feature(thread_sanitizer)
+#    define NOCTURNE_NO_HEAP_HOOKS 1
+#  endif
+#endif
+
 namespace heap {
 
 struct Block {
@@ -78,6 +90,7 @@ void on_free(void* p) noexcept {
 
 }  // namespace heap
 
+#ifndef NOCTURNE_NO_HEAP_HOOKS
 void* operator new(std::size_t n) {
     if (heap::watching && ++heap::allocations == heap::fail_at) throw std::bad_alloc{};
     void* p = std::malloc(n != 0 ? n : 1);
@@ -99,6 +112,7 @@ void operator delete(void* p, std::size_t) noexcept {
     heap::on_free(p);
     std::free(p);
 }
+#endif  // NOCTURNE_NO_HEAP_HOOKS
 
 namespace {
 
@@ -143,6 +157,9 @@ const std::vector<std::uint8_t> kMessage(100, 0x42);
 
 TEST_CASE("HybridSig::sign leaves no copy of the secret key in freed memory, on any path",
           "[pqc][pqc-sig][security]") {
+#ifdef NOCTURNE_NO_HEAP_HOOKS
+    SKIP("ThreadSanitizer owns operator new/delete here: the heap hooks are disabled");
+#endif
     REQUIRE(sodium_init() >= 0);
     HybridSig scheme;
     const SigKeyPair kp = scheme.generate_keypair();
@@ -185,6 +202,9 @@ TEST_CASE("HybridSig::sign leaves no copy of the secret key in freed memory, on 
 
 TEST_CASE("HybridSig::generate_keypair leaves no Ed25519 secret key in freed memory, on any path",
           "[pqc][pqc-sig][security]") {
+#ifdef NOCTURNE_NO_HEAP_HOOKS
+    SKIP("ThreadSanitizer owns operator new/delete here: the heap hooks are disabled");
+#endif
     REQUIRE(sodium_init() >= 0);
     HybridSig scheme;
 
