@@ -533,9 +533,25 @@ inline Socket tcp_listen(const std::string& bind_host, uint16_t port) {
             continue;
         }
 
+#ifdef _WIN32
+        // No other socket, of any user, may bind this port while it is
+        // ours. SO_REUSEADDR, set here before, means something else on
+        // Windows than on POSIX: it let any later socket that set it too,
+        // another user's included, share the port and take some of its
+        // connections (Review TLS-3). Windows rebinds a port whose old
+        // connections are in TIME_WAIT without help.
+        int exclusive = 1;
+        if (::setsockopt(sock.get(), SOL_SOCKET, SO_EXCLUSIVEADDRUSE,
+                         reinterpret_cast<const char*>(&exclusive), sizeof(exclusive)) != 0) {
+            note(ai, "SO_EXCLUSIVEADDRUSE: " + socket_error_text(last_socket_error()));
+            continue;
+        }
+#else
+        // Rebind a port whose old connections are still in TIME_WAIT.
         int yes = 1;
         ::setsockopt(sock.get(), SOL_SOCKET, SO_REUSEADDR,
                      reinterpret_cast<const char*>(&yes), sizeof(yes));
+#endif
         if (ai->ai_family == AF_INET6) {
             int v6only = 0;
             if (::setsockopt(sock.get(), IPPROTO_IPV6, IPV6_V6ONLY,

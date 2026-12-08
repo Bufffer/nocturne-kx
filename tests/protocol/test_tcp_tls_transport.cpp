@@ -435,6 +435,25 @@ bool ipv6_loopback_available() {
     return ::bind(s.get(), reinterpret_cast<const sockaddr*>(&a), sizeof(a)) == 0;
 }
 
+// True if a plain socket can bind 127.0.0.1:@p port and listen on it; it
+// sets SO_REUSEADDR first when @p reuse. The socket is closed again.
+bool can_listen_on_loopback(uint16_t port, bool reuse) {
+    nocturne::transport::tls::detail::ensure_winsock_initialized();
+    RawSocket s(::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
+    REQUIRE(s.valid());
+    if (reuse) {
+        int yes = 1;
+        REQUIRE(::setsockopt(s.get(), SOL_SOCKET, SO_REUSEADDR,
+                             reinterpret_cast<const char*>(&yes), sizeof(yes)) == 0);
+    }
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    a.sin_port = htons(port);
+    return ::bind(s.get(), reinterpret_cast<const sockaddr*>(&a), sizeof(a)) == 0 &&
+           ::listen(s.get(), 1) == 0;
+}
+
 // A TLS client driven by OpenSSL directly, for byte streams TcpTlsTransport
 // never produces (a frame cut off half-way). It does not verify the server.
 class RawTlsClient {
@@ -1141,6 +1160,27 @@ TEST_CASE("TlsAcceptor reports the address it is bound to", "[transport][tls]") 
     TlsAcceptor any("", 0, server_config(ec));
     const std::string port = ":" + std::to_string(any.local_port());
     CHECK((any.local_address() == "[::]" + port || any.local_address() == "0.0.0.0" + port));
+}
+
+TEST_CASE("no other socket can bind the port a TlsAcceptor listens on",
+          "[transport][tls]") {
+    // On Windows the listening socket used to set SO_REUSEADDR. Any later
+    // socket that set it too, another user's included, could then share
+    // the port and take some of its connections, and a socket of the same
+    // user could take a specific address under the wildcard listener with
+    // no option at all. SO_EXCLUSIVEADDRUSE forbids both (Review TLS-3).
+    // POSIX refuses both binds either way.
+    EphemeralCert ec;
+    TlsAcceptor loopback("127.0.0.1", 0, server_config(ec));
+    CHECK_FALSE(can_listen_on_loopback(loopback.local_port(), /*reuse=*/true));
+
+    TlsAcceptor any("", 0, server_config(ec));
+    INFO("bound to " << any.local_address());
+    CHECK_FALSE(can_listen_on_loopback(any.local_port(), /*reuse=*/false));
+
+    // Both acceptors still serve their clients.
+    expect_acceptor_serves(loopback, ec);
+    expect_acceptor_serves(any, ec);
 }
 
 TEST_CASE("TcpTlsTransport tries every address a name resolves to",
