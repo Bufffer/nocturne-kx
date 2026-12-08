@@ -307,7 +307,7 @@ Result<Bytes> encrypt_packet(
     auto eph = gen_x25519();
     SecretGuard eph_guard{eph.sk.data(), eph.sk.size()};
 
-    auto key = derive_tx_key_client(eph.pk, eph.sk, receiver_x25519_pk);
+    auto key = derive_tx_key_client(eph.pk, eph.sk.bytes(), receiver_x25519_pk);
     if (!key) {
         return std::unexpected{key.error()};
     }
@@ -619,14 +619,9 @@ Result<Bytes> decrypt_packet_kem(
 
     pqc::KEMCiphertext ct;
     ct.type = kem_type;
-    // HybridKEM::combine_secrets binds the derived shared secret to
-    // pqc::PROTOCOL_VERSION (the PQC protocol version, 4), NOT to the
-    // outer Nocturne packet version (still 3 for backward compat). The
-    // sender's encapsulate() uses pqc::PROTOCOL_VERSION here, so the
-    // receiver must mirror it — otherwise sender and receiver derive
-    // different combined secrets and the AEAD tag fails to authenticate
-    // even though the KEM math is correct.
-    ct.version = pqc::PROTOCOL_VERSION;
+    // No out-of-band version: the hybrid KEM ciphertext carries its own
+    // version byte, which decapsulate() checks (a stale one is a
+    // KemDecapsulateFailed below).
     ct.ciphertext = p.pqc_kem_ct;
 
     pqc::KEMSharedSecret kem_ss;

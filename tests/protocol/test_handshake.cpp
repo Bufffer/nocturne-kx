@@ -5,8 +5,12 @@
 
 #include <sodium.h>
 
+#include <algorithm>
+#include <cstdint>
 #include <stdexcept>
 #include <type_traits>
+#include <utility>
+#include <vector>
 
 #include "handshake.hpp"
 
@@ -21,6 +25,28 @@ struct Ids {
     Ed25519KeyPair r = generate_identity_ed25519();
     Ed25519KeyPair e = generate_identity_ed25519();  // A third, also trusted identity.
 };
+
+template <typename Range>
+bool all_zero(const Range& r) {
+    return std::all_of(std::begin(r), std::end(r), [](std::uint8_t b) { return b == 0; });
+}
+
+/// Runs the three messages; returns normally only if both sides complete.
+void run(InitiatorHandshake& I, ResponderHandshake& R) {
+    R.finalize(I.process_hello2(R.process_hello1(I.create_hello1())));
+    REQUIRE(I.is_complete());
+    REQUIRE(R.is_complete());
+    CHECK(I.tx_key() == R.rx_key());
+    CHECK(I.rx_key() == R.tx_key());
+}
+
+/// Builds a handshake from an identity that dies when this returns. The
+/// non-movable handshake is returned by guaranteed copy elision.
+InitiatorHandshake make_initiator(const IdentityPk& responder_pk, IdentityPk& own_pk) {
+    const Ed25519KeyPair id = generate_identity_ed25519();
+    own_pk = id.pk;
+    return InitiatorHandshake(id, responder_pk);
+}
 
 }  // namespace
 
@@ -183,4 +209,94 @@ TEST_CASE("handshake v2: a failed step poisons the handshake", "[handshake][secu
     // The genuine Hello3 is not accepted afterwards: no retries against one object.
     REQUIRE_THROWS_AS(R.finalize(good), std::logic_error);
     REQUIRE_FALSE(R.is_complete());
+}
+
+TEST_CASE("handshake v2: the caller's identity may move, reallocate or die mid-handshake",
+          "[handshake][security]") {
+    // NKX-AUD-030-R2: the handshakes held a reference to the caller's
+    // identity. A move zeroes the source's secret key, so moving the identity
+    // away while a handshake was pending made it sign with an all-zero key
+    // (the peer refused the signature after the local side had reported
+    // completion), and a reallocating container or a returned handshake left
+    // the reference dangling. Each handshake now keeps its own copy.
+    init_sodium();
+
+    SECTION("the initiator's identity is moved away after Hello1") {
+        Ed25519KeyPair id_i = generate_identity_ed25519();
+        const Ed25519KeyPair id_r = generate_identity_ed25519();
+        InitiatorHandshake I(id_i, id_r.pk);
+        ResponderHandshake R(id_r, id_i.pk);
+        const Hello2 h2 = R.process_hello1(I.create_hello1());
+
+        std::vector<Ed25519KeyPair> stored;
+        stored.push_back(std::move(id_i));
+        REQUIRE(all_zero(id_i.sk));
+
+        R.finalize(I.process_hello2(h2));
+        REQUIRE(I.is_complete());
+        REQUIRE(R.is_complete());
+        CHECK(I.tx_key() == R.rx_key());
+    }
+    SECTION("the responder's identity is moved away before Hello1 arrives") {
+        const Ed25519KeyPair id_i = generate_identity_ed25519();
+        Ed25519KeyPair id_r = generate_identity_ed25519();
+        InitiatorHandshake I(id_i, id_r.pk);
+        ResponderHandshake R(id_r, id_i.pk);
+
+        const Ed25519KeyPair moved = std::move(id_r);
+        REQUIRE(all_zero(id_r.sk));
+        run(I, R);
+    }
+    SECTION("the identities live in a std::vector that reallocates") {
+        std::vector<Ed25519KeyPair> ids;
+        ids.push_back(generate_identity_ed25519());
+        ids.push_back(generate_identity_ed25519());
+        InitiatorHandshake I(ids[0], ids[1].pk);
+        ResponderHandshake R(ids[1], ids[0].pk);
+
+        // New storage is allocated before the old is freed, so the address
+        // changes on the first reallocation.
+        const Ed25519KeyPair* const before = ids.data();
+        while (ids.data() == before) ids.push_back(generate_identity_ed25519());
+        run(I, R);
+    }
+    SECTION("a handshake outlives the identity it was built from") {
+        const Ed25519KeyPair id_r = generate_identity_ed25519();
+        IdentityPk pk_i{};
+        InitiatorHandshake I = make_initiator(id_r.pk, pk_i);
+        ResponderHandshake R(id_r, pk_i);
+        run(I, R);
+    }
+    SECTION("an identity handed over as an rvalue is moved in, not copied") {
+        Ed25519KeyPair id_i = generate_identity_ed25519();
+        Ed25519KeyPair id_r = generate_identity_ed25519();
+        const IdentityPk pk_i = id_i.pk;
+        const IdentityPk pk_r = id_r.pk;
+        InitiatorHandshake I(std::move(id_i), pk_r);
+        ResponderHandshake R(std::move(id_r), pk_i);
+        CHECK(all_zero(id_i.sk));
+        CHECK(all_zero(id_r.sk));
+        run(I, R);
+    }
+}
+
+TEST_CASE("handshake v2: an identity that cannot sign is refused at construction",
+          "[handshake][security]") {
+    init_sodium();
+    const Ids ids;
+
+    Ed25519KeyPair spent = generate_identity_ed25519();
+    const Ed25519KeyPair taken = std::move(spent);  // spent.sk is now all zero
+    CHECK_THROWS_AS(InitiatorHandshake(spent, ids.r.pk), std::invalid_argument);
+    CHECK_THROWS_AS(ResponderHandshake(spent, ids.i.pk), std::invalid_argument);
+    CHECK_THROWS_AS(InitiatorHandshake(Ed25519KeyPair{}, ids.r.pk), std::invalid_argument);
+
+    // A secret key whose embedded public half is another identity's.
+    const Ed25519KeyPair mixed{ids.e.pk, taken.sk.clone()};
+    CHECK_THROWS_AS(InitiatorHandshake(mixed, ids.r.pk), std::invalid_argument);
+    CHECK_THROWS_AS(ResponderHandshake(mixed, ids.i.pk), std::invalid_argument);
+
+    // The intact identity is accepted.
+    InitiatorHandshake I(taken, ids.r.pk);
+    CHECK_FALSE(I.is_complete());
 }

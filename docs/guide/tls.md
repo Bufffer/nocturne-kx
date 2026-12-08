@@ -122,10 +122,23 @@ that ciphertext is independent of transport.
 
 ## Design notes
 
-- `tls-send` / `tls-recv` skip the `NEGOTIATE` frame. `Session::on_receive`
-  resets `remote_seq_=0` on NEGOTIATE but NEGOTIATE itself consumes
-  seq 1, so a following `DATA(seq=2)` would draw a `NAK`. The CLI
-  uses `DATA(seq=1) + CLOSE(seq=2)` for a clean one-shot.
+- `tls-send` / `tls-recv` skip the `NEGOTIATE` frame and use
+  `DATA(seq=1) + CLOSE(seq=2)` for a clean one-shot. `Session::on_receive`
+  sequences `DATA`, `NEGOTIATE` and `CLOSE` frames and never rewinds the
+  peer's sequence. Its verdict decides delivery: a duplicate or a frame
+  that skips ahead is never delivered. `ACK` and `NAK` frames are
+  feedback outside the sequence: they carry `seq=0`, are applied whenever
+  they arrive, and are never answered.
+- A frame takes its sequence number when it is sent, not when
+  `Session::make_*` builds it: `TcpTlsTransport::send` numbers the frame
+  just before writing it and returns that number, so a frame it refuses
+  with `std::length_error` leaves no gap. A `Session` serves one
+  connection; give each connection a fresh one (`tls-recv` does).
+- An `ACK` confirms that a frame arrived in sequence, not that it was
+  stored. `tls-recv` writes the first packet a client delivers; a further
+  `DATA` frame on that connection is ACKed like any frame in sequence but
+  not written, and only a `WARN` on the receiver's stderr says so. Send
+  one packet per connection, as `tls-send` does.
 - Certificates are loaded from disk per invocation; no global state
   is shared across runs.
 - Without `--ca`, OpenSSL's default store is the system trust store on

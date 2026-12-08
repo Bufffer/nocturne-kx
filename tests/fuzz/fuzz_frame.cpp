@@ -88,12 +88,15 @@ void check_session(const tp::Frame& frame) {
     tp::Session session{1, tp::FeatureSet{}};
     // Two DATA frames in flight, so an incoming ACK or NAK has retry
     // entries to act on.
+    // A frame takes its number when it is sent (stamp), as in the transports.
     for (std::uint8_t i = 0; i < 2; ++i) {
-        const tp::Frame sent = session.make_data(tp::Bytes{}, tp::Bytes{i});
-        session.track_sent(sent, tp::serialize_frame(sent));
+        tp::Bytes wire = tp::serialize_frame(session.make_data(tp::Bytes{}, tp::Bytes{i}));
+        (void)session.stamp(wire);
+        session.track_sent(std::move(wire));
     }
 
-    if (const std::optional<tp::Frame> feedback = session.on_receive(frame)) {
+    const tp::ReceiveResult result = session.on_receive(frame);
+    if (const std::optional<tp::Frame>& feedback = result.reply) {
         const auto type = static_cast<tp::FrameType>(feedback->header.type);
         check(type == tp::FrameType::ACK || type == tp::FrameType::NAK,
               "a session answers a frame only with ACK or NAK");

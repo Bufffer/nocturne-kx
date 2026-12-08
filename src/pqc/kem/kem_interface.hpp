@@ -12,10 +12,12 @@
 
 #include <vector>
 #include <array>
+#include <memory>
 #include <string>
 #include <optional>
 #include <chrono>
 #include <cstdint>
+#include <type_traits>
 
 namespace nocturne {
 namespace pqc {
@@ -63,13 +65,30 @@ struct KEMKeyPair {
     KEMKeyPair(const KEMKeyPair&) = delete;
     KEMKeyPair& operator=(const KEMKeyPair&) = delete;
 
-    // Allow move
-    KEMKeyPair(KEMKeyPair&&) noexcept = default;
-    KEMKeyPair& operator=(KEMKeyPair&&) noexcept = default;
+    /// Moves leave the source without a secret key. Move-assignment wipes
+    /// the destination's old secret key first: std::vector would otherwise
+    /// free that buffer without clearing it.
+    KEMKeyPair(KEMKeyPair&& other) noexcept;
+    KEMKeyPair& operator=(KEMKeyPair&& other) noexcept;
 
     // Default constructor
     KEMKeyPair() : type(KEMType::CLASSIC_X25519), created_at(std::chrono::system_clock::now()) {}
 };
+static_assert(!std::is_copy_constructible_v<KEMKeyPair>);
+static_assert(std::is_nothrow_move_constructible_v<KEMKeyPair>);
+static_assert(std::is_nothrow_move_assignable_v<KEMKeyPair>);
+// The moves are noexcept by declaration, so the asserts above hold whatever
+// the members are. They move the vectors and copy the other members: check
+// that none of those operations can throw (NKX-AUD-030-R8).
+static_assert(std::is_nothrow_move_constructible_v<decltype(KEMKeyPair::public_key)> &&
+              std::is_nothrow_move_assignable_v<decltype(KEMKeyPair::public_key)> &&
+              std::is_nothrow_move_constructible_v<decltype(KEMKeyPair::secret_key)> &&
+              std::is_nothrow_move_assignable_v<decltype(KEMKeyPair::secret_key)> &&
+              std::is_nothrow_copy_constructible_v<decltype(KEMKeyPair::created_at)> &&
+              std::is_nothrow_copy_assignable_v<decltype(KEMKeyPair::created_at)> &&
+              std::is_nothrow_copy_constructible_v<decltype(KEMKeyPair::hsm_key_id)> &&
+              std::is_nothrow_copy_assignable_v<decltype(KEMKeyPair::hsm_key_id)>,
+              "KEMKeyPair's noexcept moves rely on these member operations");
 
 /**
  * @brief KEM ciphertext structure
@@ -104,9 +123,12 @@ struct KEMSharedSecret {
     KEMSharedSecret(const KEMSharedSecret&) = delete;
     KEMSharedSecret& operator=(const KEMSharedSecret&) = delete;
 
-    // Allow move
-    KEMSharedSecret(KEMSharedSecret&&) noexcept = default;
-    KEMSharedSecret& operator=(KEMSharedSecret&&) noexcept = default;
+    /// Moves hand the secret over and wipe the source's copy, as
+    /// nocturne::Secret does: a moved-from KEMSharedSecret holds zero bytes
+    /// (a defaulted move would only copy the array). A move-assignment
+    /// overwrites the old secret in place.
+    KEMSharedSecret(KEMSharedSecret&& other) noexcept;
+    KEMSharedSecret& operator=(KEMSharedSecret&& other) noexcept;
 
     // Default constructor
     KEMSharedSecret() : type(KEMType::CLASSIC_X25519) { secret.fill(0); }

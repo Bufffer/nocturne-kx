@@ -15,7 +15,7 @@ interface Feature {
 const features: Feature[] = [
   {
     title: 'Hybrid post-quantum KEM',
-    body: 'X25519 ⊕ ML-KEM-1024, both secrets hashed together with keyed BLAKE2b. Recovering a packet key needs both.',
+    body: 'X25519 ⊕ ML-KEM-1024 with an X-Wing-style combiner that binds the X25519 ciphertext and recipient key. Recovering a packet key needs both.',
     href: './pqc/kem',
     iconPath:
       'M12 2 4 6v6c0 5 3.5 9.5 8 10 4.5-.5 8-5 8-10V6l-8-4Z',

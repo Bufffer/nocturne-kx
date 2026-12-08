@@ -32,7 +32,9 @@
 #ifdef NOCTURNE_ENABLE_PQC
 #include <oqs/oqs.h>
 #include <sodium.h>
+#include <cstdint>
 #include <memory>
+#include <span>
 #include <stdexcept>
 #include <iostream>
 
@@ -109,6 +111,72 @@ public:
      */
     ~MLKEMWrapper() override = default;
 
+    // ------------------------------------------------------------------
+    // Span-based cores. liboqs reads keys and ciphertexts in place and
+    // writes its outputs straight into caller-owned buffers, so composed
+    // schemes (HybridKEM) never copy a key into a temporary. The extents
+    // fix the sizes at compile time. On failure, every secret output
+    // buffer is wiped before the exception propagates.
+    // ------------------------------------------------------------------
+
+    /**
+     * @brief Generate an ML-KEM-1024 keypair into caller-owned buffers
+     * @throws std::runtime_error if key generation fails
+     */
+    void keypair_into(std::span<std::uint8_t, PUBLIC_KEY_BYTES> public_key,
+                      std::span<std::uint8_t, SECRET_KEY_BYTES> secret_key) const {
+        if (OQS_KEM_keypair(kem_.get(), public_key.data(), secret_key.data()) != OQS_SUCCESS) {
+            side_channel::secure_zero_memory(secret_key.data(), secret_key.size());
+            throw std::runtime_error("ML-KEM-1024 keypair generation failed (OQS_KEM_keypair)");
+        }
+
+        if (Config::instance().verbose_logging) {
+            // Sizes only; never log key material.
+            std::cerr << "[PQC] ML-KEM-1024 keypair generated (pk="
+                      << public_key.size() << "B, sk="
+                      << secret_key.size() << "B)" << std::endl;
+        }
+    }
+
+    /**
+     * @brief Encapsulate to @p public_key into caller-owned buffers
+     * @throws std::runtime_error if encapsulation fails
+     */
+    void encapsulate_into(std::span<const std::uint8_t, PUBLIC_KEY_BYTES> public_key,
+                          std::span<std::uint8_t, CIPHERTEXT_BYTES> ciphertext,
+                          std::span<std::uint8_t, SHARED_SECRET_BYTES> shared_secret) const {
+        if (OQS_KEM_encaps(kem_.get(), ciphertext.data(), shared_secret.data(),
+                           public_key.data()) != OQS_SUCCESS) {
+            side_channel::secure_zero_memory(shared_secret.data(), shared_secret.size());
+            throw std::runtime_error("ML-KEM-1024 encapsulation failed (OQS_KEM_encaps)");
+        }
+
+        if (Config::instance().verbose_logging) {
+            std::cerr << "[PQC] ML-KEM-1024 encapsulation: ct="
+                      << ciphertext.size() << "B" << std::endl;
+        }
+    }
+
+    /**
+     * @brief Decapsulate @p ciphertext with @p secret_key into @p shared_secret
+     * @throws std::runtime_error if decapsulation fails
+     */
+    void decapsulate_into(std::span<const std::uint8_t, CIPHERTEXT_BYTES> ciphertext,
+                          std::span<const std::uint8_t, SECRET_KEY_BYTES> secret_key,
+                          std::span<std::uint8_t, SHARED_SECRET_BYTES> shared_secret) const {
+        if (OQS_KEM_decaps(kem_.get(), shared_secret.data(), ciphertext.data(),
+                           secret_key.data()) != OQS_SUCCESS) {
+            side_channel::secure_zero_memory(shared_secret.data(), shared_secret.size());
+            throw std::runtime_error(
+                "ML-KEM-1024 decapsulation failed (OQS_KEM_decaps). "
+                "Possible causes: wrong secret key, corrupted ciphertext, or memory error.");
+        }
+
+        if (Config::instance().verbose_logging) {
+            std::cerr << "[PQC] ML-KEM-1024 decapsulation: ss=32B" << std::endl;
+        }
+    }
+
     /**
      * @brief Generate ML-KEM-1024 keypair
      *
@@ -122,32 +190,10 @@ public:
         kp.type = KEMType::PURE_MLKEM1024;
         kp.created_at = std::chrono::system_clock::now();
 
-        // Allocate buffers
         kp.public_key.resize(PUBLIC_KEY_BYTES);
         kp.secret_key.resize(SECRET_KEY_BYTES);
-
-        // Generate keypair via liboqs
-        OQS_STATUS status = OQS_KEM_keypair(
-            kem_.get(),
-            kp.public_key.data(),
-            kp.secret_key.data()
-        );
-
-        if (status != OQS_SUCCESS) {
-            // Secure cleanup on error
-            side_channel::secure_zero_memory(
-                kp.secret_key.data(), kp.secret_key.size());
-            throw std::runtime_error("ML-KEM-1024 keypair generation failed (OQS_KEM_keypair)");
-        }
-
-        // Verbose logging
-        if (Config::instance().verbose_logging) {
-            // Note: In production, don't log key material!
-            std::cerr << "[PQC] ML-KEM-1024 keypair generated (pk="
-                      << kp.public_key.size() << "B, sk="
-                      << kp.secret_key.size() << "B)" << std::endl;
-        }
-
+        keypair_into(std::span<std::uint8_t, PUBLIC_KEY_BYTES>{kp.public_key},
+                     std::span<std::uint8_t, SECRET_KEY_BYTES>{kp.secret_key});
         return kp;
     }
 
@@ -181,25 +227,9 @@ public:
         KEMSharedSecret ss;
         ss.type = KEMType::PURE_MLKEM1024;
 
-        // Encapsulation via liboqs
-        OQS_STATUS status = OQS_KEM_encaps(
-            kem_.get(),
-            ct.ciphertext.data(),
-            ss.secret.data(),
-            public_key.data()
-        );
-
-        if (status != OQS_SUCCESS) {
-            // Secure cleanup
-            side_channel::secure_zero_memory(
-                ss.secret.data(), ss.secret.size());
-            throw std::runtime_error("ML-KEM-1024 encapsulation failed (OQS_KEM_encaps)");
-        }
-
-        if (Config::instance().verbose_logging) {
-            std::cerr << "[PQC] ML-KEM-1024 encapsulation: ct="
-                      << ct.ciphertext.size() << "B" << std::endl;
-        }
+        encapsulate_into(std::span<const std::uint8_t, PUBLIC_KEY_BYTES>{public_key},
+                         std::span<std::uint8_t, CIPHERTEXT_BYTES>{ct.ciphertext},
+                         ss.secret);
 
         return {std::move(ct), std::move(ss)};
     }
@@ -245,27 +275,9 @@ public:
         KEMSharedSecret ss;
         ss.type = KEMType::PURE_MLKEM1024;
 
-        // Decapsulation via liboqs
-        OQS_STATUS status = OQS_KEM_decaps(
-            kem_.get(),
-            ss.secret.data(),
-            ciphertext.ciphertext.data(),
-            secret_key.data()
-        );
-
-        if (status != OQS_SUCCESS) {
-            // Secure cleanup
-            side_channel::secure_zero_memory(
-                ss.secret.data(), ss.secret.size());
-
-            throw std::runtime_error(
-                "ML-KEM-1024 decapsulation failed (OQS_KEM_decaps). "
-                "Possible causes: wrong secret key, corrupted ciphertext, or memory error.");
-        }
-
-        if (Config::instance().verbose_logging) {
-            std::cerr << "[PQC] ML-KEM-1024 decapsulation: ss=32B" << std::endl;
-        }
+        decapsulate_into(std::span<const std::uint8_t, CIPHERTEXT_BYTES>{ciphertext.ciphertext},
+                         std::span<const std::uint8_t, SECRET_KEY_BYTES>{secret_key},
+                         ss.secret);
 
         return ss;
     }

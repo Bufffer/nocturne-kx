@@ -68,9 +68,9 @@ exercise of ML-KEM and ML-DSA.
 ## Generate hybrid PQC keys
 
 Hybrid mode runs X25519 *and* ML-KEM-1024, then hashes both shared
-secrets together with keyed BLAKE2b, so recovering a packet key needs
-both. (The combiner is project-specific, not an SP 800-56C KDF; see
-[KEM modes](../pqc/kem#hybrid-combiner).)
+secrets together with the X25519 ciphertext and public key (an
+X-Wing-style combiner), so recovering a packet key needs both. (It is
+not an SP 800-56C KDF; see [KEM modes](../pqc/kem#hybrid-combiner).)
 
 ```bash
 ./build/nocturne-kx gen-receiver ./keys --kem hybrid
@@ -121,9 +121,10 @@ What just happened, in plain English:
 
 1. The CLI loaded the receiver's hybrid public key (1600 B).
 2. It ran `pqc::HybridKEM::encapsulate` to produce a 1601 B ciphertext
-   and a 32 B combined shared secret: keyed BLAKE2b over the X25519 and
-   ML-KEM-1024 shared secrets, with `pqc::PROTOCOL_VERSION = 4` in the
-   hashed input.
+   and a 32 B combined shared secret: BLAKE2b-256 over the ML-KEM-1024
+   and X25519 shared secrets, the X25519 ephemeral key, the receiver's
+   X25519 key and the label `NOCTURNE-HYBRID-KEM-v2` (an X-Wing-style
+   combiner).
 3. A key derived from the combined secret keyed XChaCha20-Poly1305 over
    the plaintext; the header, the KEM ciphertext and `--aad` are
    authenticated as associated data.

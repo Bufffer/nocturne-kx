@@ -656,9 +656,8 @@ int main(int argc, char** argv) {
                     return 1;
                 }
                 const auto st = sig_str_to_type(pqc_sig_str);
-                auto sk_bytes = read_all(pqc_sign_key_path, MAX_KEY_FILE_SIZE);
-                // Until it is moved into the config, which wipe_pqc_sk covers.
-                const ScopeExit wipe_sk_bytes{[&]() noexcept { wipe_secret(sk_bytes); }};
+                // Wiped on every path, including the early returns below.
+                nocturne::SecretBytes sk_bytes{read_all(pqc_sign_key_path, MAX_KEY_FILE_SIZE)};
                 auto scheme = nocturne::pqc::SignatureFactory{}.create(st);
                 if (sk_bytes.size() != scheme->secret_key_size()) {
                     std::cerr << "ERR: --pqc-sign-key size mismatch (expected "
@@ -747,8 +746,7 @@ int main(int argc, char** argv) {
             }
             if (rxpk.empty() || rxsk.empty() || in.empty() || out.empty()) throw std::runtime_error("missing required args");
             auto rxpk_b = read_all(rxpk, MAX_KEY_FILE_SIZE);
-            auto rxsk_b = read_all(rxsk, MAX_KEY_FILE_SIZE);
-            const ScopeExit wipe_rxsk_b{[&]() noexcept { wipe_secret(rxsk_b); }};
+            const nocturne::SecretBytes rxsk_b{read_all(rxsk, MAX_KEY_FILE_SIZE)};  // Wiped on every path.
 
             std::optional<std::array<uint8_t, crypto_sign_PUBLICKEYBYTES>> expectpk_arr = std::nullopt;
             if (!expectpk_path.empty()) {
@@ -806,17 +804,16 @@ int main(int argc, char** argv) {
                 if (rxpk_b.size()!=crypto_kx_PUBLICKEYBYTES) throw std::runtime_error("X25519 receiver pk size mismatch");
                 if (rxsk_b.size()!=crypto_kx_SECRETKEYBYTES) throw std::runtime_error("X25519 receiver sk size mismatch");
                 std::array<uint8_t, crypto_kx_PUBLICKEYBYTES> rxpk_arr{};
-                std::array<uint8_t, crypto_kx_SECRETKEYBYTES> rxsk_arr{};
-                const ScopeExit wipe_rxsk_arr{[&]() noexcept { wipe_secret(rxsk_arr); }};
+                nocturne::Secret<crypto_kx_SECRETKEYBYTES> rxsk_arr;
                 std::memcpy(rxpk_arr.data(), rxpk_b.data(), rxpk_arr.size());
                 std::memcpy(rxsk_arr.data(), rxsk_b.data(), rxsk_arr.size());
-                pt = cli_unwrap(nocturne::decrypt_packet(rxpk_arr, rxsk_arr, pkt, dec_opts));
+                pt = cli_unwrap(nocturne::decrypt_packet(rxpk_arr, rxsk_arr.bytes(), pkt, dec_opts));
                 std::cout << "Decrypted (X25519"
                           << (pqc_vptr ? std::string(" + ") + nocturne::pqc::sig_type_to_string(pqc_vptr->type) + " verified" : "")
                           << ") -> " << out << " (" << pt.size() << " bytes)\n";
             } else {
                 // KEMFactory + size validation happens inside decrypt_packet_kem.
-                pt = cli_unwrap(nocturne::decrypt_packet_kem(rxpk_b, rxsk_b, pkt, dec_opts));
+                pt = cli_unwrap(nocturne::decrypt_packet_kem(rxpk_b, rxsk_b.bytes(), pkt, dec_opts));
                 std::cout << "Decrypted (PQC/KEM"
                           << (pqc_vptr ? std::string(" + ") + nocturne::pqc::sig_type_to_string(pqc_vptr->type) + " verified" : "")
                           << ") -> " << out << " (" << pt.size() << " bytes)\n";
@@ -832,7 +829,6 @@ int main(int argc, char** argv) {
             return 2;
 #else
             using nocturne::transport::FeatureSet;
-            using nocturne::transport::Frame;
             using nocturne::transport::FrameType;
             using nocturne::transport::Session;
             using nocturne::transport::tls::TlsAcceptor;
@@ -893,8 +889,8 @@ int main(int argc, char** argv) {
                 Session sess(1, FeatureSet{});
                 TcpTlsTransport t(sess, host, port, cfg);
                 const std::size_t pkt_size = pkt.size();
-                Frame df = sess.make_data(/*aad=*/{}, std::move(pkt));
-                t.send(df);
+                // The frame takes its sequence number when send() writes it.
+                const uint64_t seq = t.send(sess.make_data(/*aad=*/{}, std::move(pkt)));
 
                 // Wait for the receiver's ACK before declaring success.
                 for (;;) {
@@ -902,7 +898,7 @@ int main(int argc, char** argv) {
                     if (!fr) throw std::runtime_error("peer closed before acknowledging packet");
                     if (static_cast<FrameType>(fr->header.type) == FrameType::ACK) {
                         sess.handle_feedback(*fr);
-                        if (fr->ack->ack_seq >= df.header.seq) break;
+                        if (fr->ack->ack_seq >= seq) break;
                     } else if (static_cast<FrameType>(fr->header.type) == FrameType::NAK) {
                         throw std::runtime_error("receiver NAKed packet (seq " +
                                                  std::to_string(fr->nak->nak_seq) + ")");
@@ -913,7 +909,7 @@ int main(int argc, char** argv) {
                 std::cout << "Sent " << pkt_size << " byte packet to " << host
                           << ":" << port << " (TLS 1.3"
                           << (insecure_skip_verify ? ", server NOT verified" : "")
-                          << ", ACK seq " << df.header.seq << ")\n";
+                          << ", ACK seq " << seq << ")\n";
                 return 0;
             }
 
@@ -950,9 +946,23 @@ int main(int argc, char** argv) {
                     for (; frames < kFrameBudget; ++frames) {
                         auto fr = t.receive_blocking();
                         if (!fr) break; // peer closed
-                        if (auto fb = sess.on_receive(*fr)) t.send(*fb);
+                        const auto r = sess.on_receive(*fr);
+                        // The reply ACKs a frame for arriving in sequence,
+                        // not for being stored: a further DATA frame below
+                        // is ACKed too, then ignored (NKX014-R3).
+                        if (r.reply) t.send(*r.reply);
+                        // Only the next frame in sequence counts: a duplicate
+                        // or a frame that skipped ahead is never delivered.
+                        if (!r.accepted()) continue;
                         if (static_cast<FrameType>(fr->header.type) == FrameType::DATA) {
-                            received = std::move(fr->data->ciphertext);  // fr is not used again
+                            // The first packet is the one written; a later
+                            // one does not replace it.
+                            if (!received) {
+                                received = std::move(fr->data->ciphertext);  // fr is not used again
+                            } else {
+                                std::cerr << "WARN: ignored a further DATA frame; "
+                                             "tls-recv keeps the first packet\n";
+                            }
                         } else if (static_cast<FrameType>(fr->header.type) == FrameType::CLOSE) {
                             break;
                         }
@@ -998,8 +1008,8 @@ int main(int argc, char** argv) {
             std::cout << "  Testing key derivation...\n";
             auto alice = nocturne::gen_x25519();
             auto bob = nocturne::gen_x25519();
-            auto client_tx = nocturne::derive_tx_key_client(alice.pk, alice.sk, bob.pk);
-            auto server_rx = nocturne::derive_rx_key_server(alice.pk, bob.pk, bob.sk);
+            auto client_tx = nocturne::derive_tx_key_client(alice.pk, alice.sk.bytes(), bob.pk);
+            auto server_rx = nocturne::derive_rx_key_server(alice.pk, bob.pk, bob.sk.bytes());
             if (client_tx.has_value() && server_rx.has_value() && *client_tx == *server_rx) {
                 std::cout << "    ✓ X25519 key derivation (client TX == server RX)\n";
             } else {
@@ -1012,7 +1022,7 @@ int main(int argc, char** argv) {
             nocturne::Bytes test_aad = {0xAA, 0xBB, 0xCC, 0xDD};
             auto encrypted = cli_unwrap(nocturne::encrypt_packet(bob.pk, test_pt,
                 nocturne::EncryptOptions{.aad = test_aad}));
-            auto decrypted = cli_unwrap(nocturne::decrypt_packet(bob.pk, bob.sk, encrypted));
+            auto decrypted = cli_unwrap(nocturne::decrypt_packet(bob.pk, bob.sk.bytes(), encrypted));
             if (decrypted == test_pt) {
                 std::cout << "    ✓ X25519 packet encrypt/decrypt\n";
             } else {
@@ -1022,7 +1032,7 @@ int main(int argc, char** argv) {
             // Test signatures
             std::cout << "  Testing digital signatures...\n";
             nocturne::Bytes test_msg = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
-            auto sig = nocturne::ed25519_sign(test_msg, ed25519_kp.sk);
+            auto sig = nocturne::ed25519_sign(test_msg, ed25519_kp.sk.bytes());
             if (nocturne::ed25519_verify(test_msg, ed25519_kp.pk, sig)) {
                 std::cout << "    ✓ Ed25519 sign/verify\n";
             } else {
@@ -1096,7 +1106,7 @@ int main(int argc, char** argv) {
             // a_tx == b_rx: use it as the DR shared secret on both ends.
             auto bob_ratchet = DoubleRatchet::generate_keypair();
             DoubleRatchet alice = DoubleRatchet::initiator(a_tx, bob_ratchet.pk);
-            DoubleRatchet bob   = DoubleRatchet::responder(b_rx, bob_ratchet);
+            DoubleRatchet bob   = DoubleRatchet::responder(b_rx, std::move(bob_ratchet));
             sodium_memzero(a_rx.data(), a_rx.size()); sodium_memzero(a_tx.data(), a_tx.size());
             sodium_memzero(b_rx.data(), b_rx.size()); sodium_memzero(b_tx.data(), b_tx.size());
             const std::vector<uint8_t> session_ad = {'d','r','-','d','e','m','o'};
@@ -1120,9 +1130,8 @@ int main(int argc, char** argv) {
                 return m;
             };
 
-            // MemoryTransport delivers DATA synchronously inside send(). Retries are
-            // deliberately not pumped: the loopback transport re-delivers frames
-            // to on_data, and the ratchet (correctly) rejects duplicates.
+            // MemoryTransport delivers each DATA frame, and its ACK, synchronously
+            // inside send(), so no retry ever falls due and none is pumped.
             Session sa(1, FeatureSet{}), sb(2, FeatureSet{});
             MemoryTransport ta(sa), tb(sb); ta.set_peer(&tb); tb.set_peer(&ta);
             ta.send(sa.make_negotiate());

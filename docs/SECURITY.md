@@ -15,7 +15,7 @@ Nocturne-KX's security rests on these hardness assumptions holding simultaneousl
 |---|---|---|
 | Classical KEM | X25519 | CDH in Curve25519 |
 | PQ KEM | ML-KEM-1024 (NIST FIPS 203) | Module-LWE |
-| KEM combiner | Keyed BLAKE2b-256 over both shared secrets (project-specific, not SP 800-56C) | Keyed BLAKE2b is a PRF: the combined secret stays secret while either input does. It does not bind the KEM ciphertexts or public keys (NKX-AUD-008); packets bind the ciphertext through the AEAD associated data |
+| KEM combiner | X-Wing-style: BLAKE2b-256 over ss_M, ss_X, ct_X, pk_X and a label (not an SP 800-56C R2 KDF) | Modelling BLAKE2b as a random oracle, X-Wing's argument that the key stays secret while either component holds carries over by analogy, not by a separate proof |
 | AEAD | XChaCha20-Poly1305 | Indistinguishable under chosen ciphertext, 256-bit key, 192-bit nonce |
 | Classical signatures | Ed25519 (RFC 8032, deterministic) | ECDLP in Edwards25519 |
 | PQ signatures | ML-DSA-87 (NIST FIPS 204) | Module-LWE, security level 5 |

@@ -178,10 +178,9 @@ inline constexpr std::string_view VERSION_STRING = "4.0.0-pqc";
 /// Version 4: adds PQC hybrid KEM and signatures.
 /// Version 3: classic crypto only (X25519 + Ed25519).
 ///
-/// @warning Wire contract: this value is bound into the hybrid-KEM
-///          combined secret on BOTH encapsulate and decapsulate (see
-///          commit 9b5c00b — a divergence produces ciphertexts that pass
-///          every compile check but fail AEAD auth at runtime).
+/// @note Not bound into any derived secret. The hybrid KEM versions its
+///       ciphertext and combiner with its own in-band byte
+///       (HybridKEM::CIPHERTEXT_VERSION).
 inline constexpr std::uint32_t PROTOCOL_VERSION = 4;
 
 /// @brief NIST post-quantum security level targeted by Nocturne-KX.

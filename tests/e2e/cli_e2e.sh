@@ -320,6 +320,56 @@ PY
     grep -q "connection time limit" rx_silent.bin.err || fail "tls-recv did not report the silent client"
     grep -q "frames without a packet" rx_chatty.bin.err || fail "tls-recv did not report the chatty client"
     pass "tls-recv limits each connection, so a sender behind a stalling client gets through"
+
+    # Delivery follows the frame sequence (NKX-AUD-014): a duplicate, a frame
+    # that skips ahead and a second packet must not replace the first packet.
+    start_tls_recv rx3.bin
+    if ! python3 - "$port" tls_cert.pem >tls_frames.out 2>&1 <<'PY'
+import socket, ssl, struct, sys
+
+port, ca = int(sys.argv[1]), sys.argv[2]
+
+def frame(ftype, seq, payload=b""):  # 4-byte BE length, then the frame
+    body = struct.pack("<BBIQ", ftype, 0, 7, seq) + payload
+    return struct.pack(">I", len(body)) + body
+
+def data(seq, ct):
+    return frame(2, seq, struct.pack("<II", 0, len(ct)) + ct)
+
+def recv_exact(s, n):
+    buf = b""
+    while len(buf) < n:
+        chunk = s.recv(n - len(buf))
+        if not chunk:
+            sys.exit("receiver closed the connection early")
+        buf += chunk
+    return buf
+
+ctx = ssl.create_default_context(cafile=ca)
+ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+with socket.create_connection(("127.0.0.1", port), timeout=20) as raw:
+    with ctx.wrap_socket(raw, server_hostname="localhost") as s:
+        sent = [(data(1, b"first packet"), 3),   # in sequence: ACK
+                (data(1, b"duplicate"), 3),      # seq 1 again: ACK, not delivered
+                (data(3, b"skips ahead"), 4),    # seq 2 missing: NAK, not delivered
+                (data(2, b"second packet"), 3)]  # in sequence, but not the first packet
+        for f, want in sent:
+            s.sendall(f)
+            reply = recv_exact(s, struct.unpack(">I", recv_exact(s, 4))[0])
+            if reply[0] != want:
+                sys.exit("unexpected reply frame type %d (wanted %d)" % (reply[0], want))
+        s.sendall(frame(5, 3))  # CLOSE
+PY
+    then
+        kill "$rx_pid" 2>/dev/null || true
+        cat tls_frames.out rx3.bin.err >&2
+        fail "TLS client sending out-of-sequence frames"
+    fi
+    wait "$rx_pid" || { cat rx3.bin.err >&2; fail "tls-recv exit code (third run)"; }
+    printf 'first packet' >rx3.expected
+    cmp -s rx3.expected rx3.bin || fail "tls-recv did not keep the first packet"
+    grep -q "ignored a further DATA frame" rx3.bin.err || fail "tls-recv did not report the second packet"
+    pass "tls-recv delivers only in-sequence frames and keeps the first packet"
 fi
 
 # ---------------------------------------------------------------- header authentication

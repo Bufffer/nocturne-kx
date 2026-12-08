@@ -12,18 +12,97 @@
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/benchmark/catch_benchmark.hpp>
+#include <catch2/matchers/catch_matchers_string.hpp>
 
 #ifdef NOCTURNE_ENABLE_PQC
 #include "../../src/pqc/kem/kem_interface.hpp"
 #include "../../src/pqc/kem/mlkem_wrapper.hpp"
 #include "../../src/pqc/kem/hybrid_kem.hpp"
 #include "../../src/pqc/kem/kem_factory.hpp"
+#include "../../src/core/secret.hpp"
 #include "../../src/core/side_channel.hpp"
 #include <sodium.h>
 #include <oqs/oqs.h>
 
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <optional>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
 using namespace nocturne::pqc;
 using namespace nocturne::side_channel;
+
+namespace {
+
+// Hybrid ciphertext layout: [version][ct_X: 32 B][ct_M: 1568 B].
+constexpr std::uint8_t kHybridVersion       = 5;  // wire contract (NKX-AUD-008)
+constexpr std::uint8_t kLegacyHybridVersion = 4;  // retired combiner
+constexpr std::size_t  kCtX                 = 1;  // offset of ct_X
+
+using Bytes32 = std::array<std::uint8_t, 32>;
+
+std::string hex(std::span<const std::uint8_t> bytes) {
+    std::string out(bytes.size() * 2 + 1, '\0');
+    sodium_bin2hex(out.data(), out.size(), bytes.data(), bytes.size());
+    out.pop_back();  // the terminating NUL
+    return out;
+}
+
+bool same_secret(const KEMSharedSecret& a, const KEMSharedSecret& b) {
+    return constant_time_compare(a.secret.data(), b.secret.data(), a.secret.size());
+}
+
+bool same_secret(const KEMSharedSecret& a, const nocturne::Secret<32>& b) {
+    return constant_time_compare(a.secret.data(), b.data(), b.size());
+}
+
+KEMCiphertext hybrid_ciphertext(std::vector<std::uint8_t> bytes) {
+    KEMCiphertext ct;
+    ct.type = KEMType::HYBRID_X25519_MLKEM1024;
+    ct.ciphertext = std::move(bytes);
+    return ct;
+}
+
+// Low-order X25519 u-coordinates, little endian: the seven encodings on
+// libsodium's has_small_order() list. Every clamped scalar is a multiple
+// of 8, so X25519 with any of them, with or without bit 255 set, is the
+// all-zero secret. The orders and that result were cross-checked outside
+// this code base with an RFC 7748 ladder (Python).
+constexpr std::array<std::string_view, 7> kLowOrderX25519 = {
+    "0000000000000000000000000000000000000000000000000000000000000000",  // 0: order 2
+    "0100000000000000000000000000000000000000000000000000000000000000",  // 1: order 4
+    "e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800",  // order 8
+    "5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f1157",  // order 8
+    "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",  // p - 1: order 4
+    "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",  // p: 0, non-canonical
+    "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",  // p + 1: 1, non-canonical
+};
+
+/// Every entry of kLowOrderX25519, then the same with bit 255 set (X25519
+/// ignores that bit, RFC 7748 section 5).
+std::vector<Bytes32> low_order_x25519_encodings() {
+    std::vector<Bytes32> out;
+    out.reserve(2 * kLowOrderX25519.size());
+    for (const std::string_view h : kLowOrderX25519) {
+        Bytes32 u{};
+        std::size_t len = 0;
+        REQUIRE(sodium_hex2bin(u.data(), u.size(), h.data(), h.size(),
+                               nullptr, &len, nullptr) == 0);
+        REQUIRE(len == u.size());
+        out.push_back(u);
+        u[31] |= 0x80;
+        out.push_back(u);
+    }
+    return out;
+}
+
+}  // namespace
 
 TEST_CASE("ML-KEM-1024 Basic Functionality", "[pqc][mlkem]") {
     if (sodium_init() < 0) {
@@ -163,6 +242,218 @@ TEST_CASE("Hybrid KEM (X25519 + ML-KEM-1024)", "[pqc][hybrid]") {
         REQUIRE_FALSE(constant_time_compare(
             ss_correct.secret.data(), ss_wrong.secret.data(), 32));
     }
+}
+
+// NKX-AUD-008: X-Wing-style combiner,
+//   ss = BLAKE2b-256(ss_M || ss_X || ct_X || pk_X || "NOCTURNE-HYBRID-KEM-v2").
+// The old combiner hashed only ss_X and ss_M, so a ciphertext could be
+// changed without changing the key.
+
+TEST_CASE("Hybrid KEM combiner: known-answer vectors", "[pqc][hybrid][combiner]") {
+    REQUIRE(sodium_init() >= 0);
+    STATIC_REQUIRE(HybridKEM::CIPHERTEXT_VERSION == kHybridVersion);
+    STATIC_REQUIRE(HybridKEM::COMBINER_LABEL == "NOCTURNE-HYBRID-KEM-v2");
+
+    // The expected values were computed outside this code base with Python
+    //   hashlib.blake2b(ss_m + ss_x + ct_x + pk_x + b"NOCTURNE-HYBRID-KEM-v2",
+    //                   digest_size=32).hexdigest()
+    // and cross-checked with coreutils `b2sum -l 256` over the same 150 bytes.
+    Bytes32 ss_m{}, ss_x{}, ct_x{}, pk_x{};
+    for (std::size_t i = 0; i < 32; ++i) {  // 0x00..0x7f across the four inputs
+        ss_m[i] = static_cast<std::uint8_t>(i);
+        ss_x[i] = static_cast<std::uint8_t>(0x20 + i);
+        ct_x[i] = static_cast<std::uint8_t>(0x40 + i);
+        pk_x[i] = static_cast<std::uint8_t>(0x60 + i);
+    }
+
+    SECTION("incrementing bytes") {
+        REQUIRE(hex(HybridKEM::combine(ss_m, ss_x, ct_x, pk_x).secret) ==
+                "1ff516f536d4f7172fd4d26430dae8a8fbdd4ebcaf145c2898f9f26909935ed6");
+    }
+    SECTION("constant fills") {
+        ss_m.fill(0xA5);
+        ss_x.fill(0x5A);
+        ct_x.fill(0x3C);
+        pk_x.fill(0xC3);
+        REQUIRE(hex(HybridKEM::combine(ss_m, ss_x, ct_x, pk_x).secret) ==
+                "5701b75a7288db3d284a36a56249cf8dc5b1c2f5b56d9f5076c253870f4ede00");
+    }
+    SECTION("bit 255 of ct_X flipped") {
+        ct_x[31] ^= 0x80;
+        REQUIRE(hex(HybridKEM::combine(ss_m, ss_x, ct_x, pk_x).secret) ==
+                "eab6e652539bf621f0d03e9584b2a6c6e9634d7a9e79c757ac1622fadb8f07d4");
+    }
+    SECTION("every input changes the output, pk_X included") {
+        const auto base = HybridKEM::combine(ss_m, ss_x, ct_x, pk_x);
+        for (Bytes32* input : {&ss_m, &ss_x, &ct_x, &pk_x}) {
+            (*input)[7] ^= 0x01;
+            const auto changed = HybridKEM::combine(ss_m, ss_x, ct_x, pk_x);
+            (*input)[7] ^= 0x01;
+            REQUIRE_FALSE(same_secret(base, changed));
+        }
+    }
+}
+
+TEST_CASE("Hybrid KEM: the shared secret is the documented combiner hash",
+          "[pqc][hybrid][combiner][regression]") {
+    // Recompute the key from its parts with libsodium and liboqs directly,
+    // without HybridKEM::combine. This pins the input order, the ct_X bytes
+    // and the pk_X source (the receiver's published X25519 key). The secret
+    // key is read in place, and every secret below lives in a Secret, which
+    // wipes it on every exit, a failed REQUIRE included.
+    REQUIRE(sodium_init() >= 0);
+    HybridKEM hybrid;
+    auto kp = hybrid.generate_keypair();
+    auto [ct, ss_enc] = hybrid.encapsulate(kp.public_key);
+    auto ss_dec = hybrid.decapsulate(ct, kp.secret_key);
+
+    const std::span<const std::uint8_t> c{ct.ciphertext};
+    REQUIRE(c.size() == 1 + 32 + MLKEMWrapper::CIPHERTEXT_BYTES);
+    CHECK(c[0] == kHybridVersion);
+    const std::span<const std::uint8_t> sk{kp.secret_key};  // [sk_X || sk_M]
+    REQUIRE(sk.size() == 32 + MLKEMWrapper::SECRET_KEY_BYTES);
+    const std::span<const std::uint8_t> pk{kp.public_key};  // [pk_X || pk_M]
+    REQUIRE(pk.size() == 32 + MLKEMWrapper::PUBLIC_KEY_BYTES);
+
+    nocturne::Secret<crypto_scalarmult_BYTES> ss_x;  // X25519(sk_X, ct_X)
+    REQUIRE(crypto_scalarmult(ss_x.data(), sk.data(), c.data() + kCtX) == 0);
+
+    nocturne::Secret<MLKEMWrapper::SHARED_SECRET_BYTES> ss_m;  // ML-KEM-1024: ct_M under sk_M
+    MLKEMWrapper{}.decapsulate_into(c.subspan<kCtX + 32, MLKEMWrapper::CIPHERTEXT_BYTES>(),
+                                    sk.subspan<32, MLKEMWrapper::SECRET_KEY_BYTES>(),
+                                    std::span<std::uint8_t, MLKEMWrapper::SHARED_SECRET_BYTES>{ss_m});
+
+    static constexpr std::string_view kLabel = "NOCTURNE-HYBRID-KEM-v2";
+    nocturne::Secret<4 * 32 + kLabel.size()> input;  // holds both secrets
+    std::uint8_t* out = input.data();
+    out = std::ranges::copy(ss_m, out).out;
+    out = std::ranges::copy(ss_x, out).out;
+    out = std::ranges::copy(c.subspan(kCtX, 32), out).out;  // ct_X
+    out = std::ranges::copy(pk.first(32), out).out;         // pk_X
+    out = std::ranges::copy(kLabel, out).out;
+    REQUIRE(out == input.end());
+    REQUIRE(input.size() == 150);
+
+    nocturne::Secret<32> expected;
+    REQUIRE(crypto_generichash(expected.data(), expected.size(),
+                               input.data(), input.size(), nullptr, 0) == 0);
+    REQUIRE(same_secret(ss_enc, expected));
+    REQUIRE(same_secret(ss_dec, expected));
+}
+
+TEST_CASE("Hybrid KEM: flipping bit 255 of ct_X changes the key",
+          "[pqc][hybrid][combiner][regression]") {
+    // The audit's test. X25519 ignores bit 255 of a u-coordinate (RFC 7748
+    // section 5), so the flipped ciphertext yields the same X25519 secret;
+    // the old combiner then derived the same key from a different
+    // ciphertext. ct_X is hashed now, so the key must differ (a rejection
+    // by decapsulate would also be acceptable).
+    REQUIRE(sodium_init() >= 0);
+    HybridKEM hybrid;
+    auto kp = hybrid.generate_keypair();
+    auto [ct, ss_enc] = hybrid.encapsulate(kp.public_key);
+    auto ss_dec = hybrid.decapsulate(ct, kp.secret_key);
+    REQUIRE(same_secret(ss_enc, ss_dec));
+
+    auto flipped = hybrid_ciphertext(ct.ciphertext);
+    flipped.ciphertext[kCtX + 31] ^= 0x80;
+
+    std::optional<KEMSharedSecret> ss_flipped;
+    try {
+        ss_flipped.emplace(hybrid.decapsulate(flipped, kp.secret_key));
+    } catch (const std::exception&) {
+        // Rejected outright: also no key collision.
+    }
+    if (ss_flipped) {
+        REQUIRE_FALSE(same_secret(*ss_flipped, ss_dec));
+    }
+}
+
+TEST_CASE("Hybrid KEM: the key is bound to the receiver's X25519 public key",
+          "[pqc][hybrid][combiner][regression]") {
+    // Encapsulate to the receiver's key with bit 255 of pk_X flipped. X25519
+    // ignores that bit, so both component secrets equal those for the real
+    // key, but the sender hashes a pk_X that differs from the one the
+    // receiver derives from its secret key: the keys must not match.
+    REQUIRE(sodium_init() >= 0);
+    HybridKEM hybrid;
+    auto kp = hybrid.generate_keypair();
+
+    auto altered_pk = kp.public_key;
+    altered_pk[31] ^= 0x80;
+    auto [ct, ss_sender] = hybrid.encapsulate(altered_pk);
+    REQUIRE_FALSE(same_secret(ss_sender, hybrid.decapsulate(ct, kp.secret_key)));
+
+    auto [ct_ok, ss_ok] = hybrid.encapsulate(kp.public_key);
+    REQUIRE(same_secret(ss_ok, hybrid.decapsulate(ct_ok, kp.secret_key)));
+}
+
+TEST_CASE("Hybrid KEM: only ciphertext version 5 is accepted",
+          "[pqc][hybrid][combiner][regression]") {
+    REQUIRE(sodium_init() >= 0);
+    HybridKEM hybrid;
+    auto kp = hybrid.generate_keypair();
+    auto [ct, ss] = hybrid.encapsulate(kp.public_key);
+    CHECK(ct.ciphertext[0] == kHybridVersion);
+
+    // Version 4 is the retired combiner's ciphertext (same layout); it must
+    // be refused, never decapsulated, and so must any other version byte.
+    for (const std::uint8_t version :
+         {kLegacyHybridVersion, std::uint8_t{0}, std::uint8_t{6}, std::uint8_t{0xFF}}) {
+        CAPTURE(static_cast<int>(version));
+        auto other = hybrid_ciphertext(ct.ciphertext);
+        other.ciphertext[0] = version;
+        REQUIRE_THROWS_AS(hybrid.decapsulate(other, kp.secret_key), std::invalid_argument);
+        REQUIRE_THROWS_WITH(hybrid.decapsulate(other, kp.secret_key),
+                            Catch::Matchers::ContainsSubstring(
+                                "Unsupported hybrid KEM ciphertext version " +
+                                std::to_string(version)));
+    }
+
+    REQUIRE(same_secret(ss, hybrid.decapsulate(ct, kp.secret_key)));
+}
+
+// NKX-AUD-008-R4: a low-order X25519 point makes the X25519 secret all
+// zero, and the hybrid key would then rest on ML-KEM alone. libsodium's
+// crypto_scalarmult refuses such a point (it returns -1); HybridKEM must
+// turn that refusal into an exception, never into a key.
+
+TEST_CASE("Hybrid KEM: decapsulate rejects a low-order X25519 ephemeral key",
+          "[pqc][hybrid][combiner][low-order][regression]") {
+    REQUIRE(sodium_init() >= 0);
+    HybridKEM hybrid;
+    auto kp = hybrid.generate_keypair();
+    auto [ct, ss] = hybrid.encapsulate(kp.public_key);
+
+    for (const Bytes32& point : low_order_x25519_encodings()) {
+        CAPTURE(hex(point));
+        auto bad = hybrid_ciphertext(ct.ciphertext);  // [version][ct_X][ct_M], public
+        std::ranges::copy(point, bad.ciphertext.begin() + kCtX);
+        REQUIRE_THROWS_AS(hybrid.decapsulate(bad, kp.secret_key), std::runtime_error);
+        REQUIRE_THROWS_WITH(hybrid.decapsulate(bad, kp.secret_key),
+                            Catch::Matchers::ContainsSubstring("X25519 key exchange failed"));
+    }
+
+    REQUIRE(same_secret(ss, hybrid.decapsulate(ct, kp.secret_key)));
+}
+
+TEST_CASE("Hybrid KEM: encapsulate rejects a receiver key with a low-order X25519 half",
+          "[pqc][hybrid][combiner][low-order][regression]") {
+    REQUIRE(sodium_init() >= 0);
+    HybridKEM hybrid;
+    auto kp = hybrid.generate_keypair();
+
+    for (const Bytes32& point : low_order_x25519_encodings()) {
+        CAPTURE(hex(point));
+        auto bad_pk = kp.public_key;  // [pk_X][pk_M], public
+        std::ranges::copy(point, bad_pk.begin());
+        REQUIRE_THROWS_AS(hybrid.encapsulate(bad_pk), std::runtime_error);
+        REQUIRE_THROWS_WITH(hybrid.encapsulate(bad_pk),
+                            Catch::Matchers::ContainsSubstring("X25519 key exchange failed"));
+    }
+
+    auto [ct, ss] = hybrid.encapsulate(kp.public_key);
+    REQUIRE(same_secret(ss, hybrid.decapsulate(ct, kp.secret_key)));
 }
 
 TEST_CASE("KEM Factory Pattern", "[pqc][factory]") {

@@ -83,8 +83,8 @@ All failures exit with code 2 and a typed error name in stderr:
 | `PacketFieldOversized`        | A length field exceeds `MAX_PQC_*_SIZE` or `MAX_PACKET_SIZE`. |
 | `KemTypeUnknown`              | `kem_type` byte isn't compiled in. |
 | `KemSizeMismatch`             | `--rx-pk`/`--rx-sk` size doesn't match the packet's mode. |
-| `KemDecapsulateFailed`        | Wrong secret key or tampered KEM ct. |
-| `AeadAuthFailed`              | Tampered ciphertext, AAD, or wrong AEAD key (= wrong combined secret). |
+| `KemDecapsulateFailed`        | The KEM refused the packet's KEM ciphertext or `--rx-sk` before deriving a key. If the message says version 4, a build before the X-Wing-style combiner wrote the packet: decrypt it with that build and re-encrypt. Otherwise the KEM ciphertext was damaged or tampered with (another version byte, a low-order X25519 ephemeral key), or `--rx-sk` is a corrupted ML-KEM key that liboqs rejects. A well-formed but wrong `--rx-sk` gives `AeadAuthFailed`. |
+| `AeadAuthFailed`              | Tampered ciphertext, AAD, or wrong AEAD key (= wrong combined secret, most often a wrong `--rx-sk`). |
 | `SignatureMissing`            | A signer is pinned but the packet lacks that signature block (a hybrid PQC signature does not satisfy `--expect-signer`). |
 | `SignatureVerifyFailed`       | The signature does not verify under the pinned key (wrong signer, or tampered packet: signatures are checked before the AEAD). |
 | `SignerBindingMismatch`       | The packet is bound to a different signer than the one pinned. |

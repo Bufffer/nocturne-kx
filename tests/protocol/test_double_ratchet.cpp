@@ -17,6 +17,8 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 #include <sodium.h>
@@ -48,13 +50,20 @@ struct Peers {
 
 Peers make_peers(const DoubleRatchet::SharedSecret& secret) {
     auto bob_kp = DoubleRatchet::generate_keypair();
+    // Braced initialisation runs left to right: the initiator reads the
+    // public key before the responder takes the key pair over.
     return Peers{DoubleRatchet::initiator(secret, bob_kp.pk),
-                 DoubleRatchet::responder(secret, bob_kp)};
+                 DoubleRatchet::responder(secret, std::move(bob_kp))};
 }
 
 Peers make_peers() { return make_peers(random_secret()); }
 
 Bytes text(const std::string& s) { return Bytes(s.begin(), s.end()); }
+
+template <typename Range>
+bool all_zero(const Range& r) {
+    return std::all_of(std::begin(r), std::end(r), [](std::uint8_t b) { return b == 0; });
+}
 
 Bytes snapshot(const DoubleRatchet& r) { return r.serialize_state(); }
 
@@ -65,7 +74,33 @@ void require_rejected(DoubleRatchet& r, const RatchetMessage& m, const Bytes& ad
     REQUIRE(snapshot(r) == before);
 }
 
+// get_state() returned a snapshot until 9d920f7. The live view is named
+// state(), so a stale `const auto& s = dr.get_state();` fails to compile
+// instead of silently aliasing the session (NKX-AUD-030-R6).
+template <typename T>
+concept HasGetState = requires(const T& t) { t.get_state(); };
+static_assert(!HasGetState<DoubleRatchet>);
+static_assert(std::is_same_v<decltype(std::declval<const DoubleRatchet&>().state()),
+                             const nocturne::RatchetState&>);
+
 }  // namespace
+
+TEST_CASE("DR: state() is a live view and state().clone() a snapshot", "[dr]") {
+    init_sodium();
+    auto p = make_peers();
+    const nocturne::RatchetState& live = p.bob.state();
+    const nocturne::RatchetState before = p.bob.state().clone();
+    REQUIRE_FALSE(before.has_recv_chain);
+    REQUIRE(before.recv_message_count == 0);
+
+    REQUIRE(p.bob.decrypt_message(p.alice.encrypt_message(text("m"))) == text("m"));
+    // The view shows the session as it is now; the snapshot does not move.
+    CHECK(live.has_recv_chain);
+    CHECK(live.recv_message_count == 1);
+    CHECK(&live == &p.bob.state());
+    CHECK_FALSE(before.has_recv_chain);
+    CHECK(before.recv_message_count == 0);
+}
 
 TEST_CASE("DR: basic bidirectional conversation", "[dr][e2e]") {
     init_sodium();
@@ -118,8 +153,8 @@ TEST_CASE("DR: the two directions use independent chains", "[dr][security]") {
     auto b0 = p.bob.encrypt_message(text("b0"));
     REQUIRE(p.alice.decrypt_message(b0) == text("b0"));
 
-    const auto sa = p.alice.get_state();
-    const auto sb = p.bob.get_state();
+    const auto& sa = p.alice.state();
+    const auto& sb = p.bob.state();
     // Alice's receiving chain is Bob's sending chain ...
     REQUIRE(sa.recv_chain_key == sb.send_chain_key);
     // ... and no chain key is shared across directions.
@@ -474,14 +509,56 @@ TEST_CASE("DR: inconsistent responder key pair is refused", "[dr]") {
     init_sodium();
     auto kp = DoubleRatchet::generate_keypair();
     kp.pk[0] ^= 1;
-    REQUIRE_THROWS_AS(DoubleRatchet::responder(random_secret(), kp), std::runtime_error);
+    REQUIRE_THROWS_AS(DoubleRatchet::responder(random_secret(), std::move(kp)), std::runtime_error);
+    // The key pair was handed over, so it is consumed even though it was refused.
+    CHECK(all_zero(kp.sk));
+}
+
+TEST_CASE("DR: the responder takes its ratchet key pair over and leaves no copy behind",
+          "[dr][security]") {
+    // NKX-AUD-030-R1: responder() and create_responder_session() took the
+    // key pair by const reference and copied its secret key into the
+    // session, so the caller kept a live copy of the initial ratchet private
+    // key for as long as its key pair existed, after the session had
+    // ratcheted past that key. std::move did not help: it bound to the
+    // const reference.
+    init_sodium();
+    const auto secret = random_secret();
+
+    SECTION("DoubleRatchet::responder") {
+        auto bob_kp = DoubleRatchet::generate_keypair();
+        auto alice = DoubleRatchet::initiator(secret, bob_kp.pk);
+        auto bob = DoubleRatchet::responder(secret, std::move(bob_kp));
+        CHECK(all_zero(bob_kp.sk));
+        REQUIRE(bob.decrypt_message(alice.encrypt_message(text("m"))) == text("m"));
+        REQUIRE(alice.decrypt_message(bob.encrypt_message(text("r"))) == text("r"));
+    }
+    SECTION("RatchetSessionManager::create_responder_session") {
+        auto bob_kp = DoubleRatchet::generate_keypair();
+        RatchetSessionManager alice;
+        RatchetSessionManager bob;
+        const auto id_a = alice.create_session(secret, bob_kp.pk);
+        const auto id_b = bob.create_responder_session(secret, std::move(bob_kp));
+        CHECK(all_zero(bob_kp.sk));
+        REQUIRE(bob.decrypt_message(id_b, alice.encrypt_message(id_a, text("m"))) == text("m"));
+    }
+    SECTION("a reused prekey is copied deliberately, once per session") {
+        const auto prekey = DoubleRatchet::generate_keypair();
+        auto alice1 = DoubleRatchet::initiator(secret, prekey.pk);
+        auto alice2 = DoubleRatchet::initiator(secret, prekey.pk);
+        auto bob1 = DoubleRatchet::responder(secret, nocturne::RatchetKeyPair{prekey.pk, prekey.sk.clone()});
+        auto bob2 = DoubleRatchet::responder(secret, nocturne::RatchetKeyPair{prekey.pk, prekey.sk.clone()});
+        CHECK_FALSE(all_zero(prekey.sk));
+        REQUIRE(bob1.decrypt_message(alice1.encrypt_message(text("1"))) == text("1"));
+        REQUIRE(bob2.decrypt_message(alice2.encrypt_message(text("2"))) == text("2"));
+    }
 }
 
 TEST_CASE("DR: different shared secrets cannot talk", "[dr][security]") {
     init_sodium();
     auto bob_kp = DoubleRatchet::generate_keypair();
     auto alice = DoubleRatchet::initiator(random_secret(), bob_kp.pk);
-    auto bob = DoubleRatchet::responder(random_secret(), bob_kp);
+    auto bob = DoubleRatchet::responder(random_secret(), std::move(bob_kp));
     require_rejected(bob, alice.encrypt_message(text("m")));
 }
 
@@ -631,6 +708,65 @@ TEST_CASE("DR: randomized lossy, reordering, duplicating network", "[dr][e2e]") 
     }
 }
 
+TEST_CASE("DR: a moved-from session is reset and cannot fork the chain", "[dr][security]") {
+    // NKX-AUD-030: the defaulted move left the source with every key and
+    // is_initialized == true, so the old object could still encrypt, under
+    // the same message key as the new one.
+    init_sodium();
+    auto p = make_peers();
+    REQUIRE(p.bob.decrypt_message(p.alice.encrypt_message(text("a"))) == text("a"));
+
+    DoubleRatchet alice = std::move(p.alice);
+    REQUIRE_FALSE(p.alice.is_initialized());
+    REQUIRE_THROWS_AS(p.alice.encrypt_message(text("fork")), std::runtime_error);
+    REQUIRE(p.bob.decrypt_message(alice.encrypt_message(text("b"))) == text("b"));
+
+    // Move-assignment: the destination's session is replaced, the source reset.
+    auto q = make_peers();
+    alice = std::move(q.alice);
+    REQUIRE_FALSE(q.alice.is_initialized());
+    REQUIRE_THROWS_AS(q.alice.encrypt_message(text("fork")), std::runtime_error);
+    REQUIRE(q.bob.decrypt_message(alice.encrypt_message(text("c"))) == text("c"));
+}
+
+TEST_CASE("DR: sessions keep working while a std::vector reallocates them", "[dr][e2e]") {
+    // Reallocation relocates every session. DoubleRatchet's move is noexcept,
+    // so this moves them; a throwing move would make std::vector copy the
+    // secret state instead (std::move_if_noexcept).
+    init_sodium();
+    std::vector<DoubleRatchet> alices;
+    std::vector<DoubleRatchet> bobs;
+    std::vector<std::vector<RatchetMessage>> early;  // their keys sit in bob's skipped store
+    std::size_t reallocations = 0;
+    for (int i = 0; i < 40; ++i) {
+        const std::string n = std::to_string(i);
+        const auto secret = random_secret();
+        auto bob_kp = DoubleRatchet::generate_keypair();
+        const auto capacity = alices.capacity();
+        alices.push_back(DoubleRatchet::initiator(secret, bob_kp.pk));
+        bobs.push_back(DoubleRatchet::responder(secret, std::move(bob_kp)));
+        if (alices.capacity() != capacity) ++reallocations;
+
+        DoubleRatchet& a = alices.back();
+        DoubleRatchet& b = bobs.back();
+        std::vector<RatchetMessage> held;
+        held.push_back(a.encrypt_message(text("early0 " + n)));
+        held.push_back(a.encrypt_message(text("early1 " + n)));
+        REQUIRE(b.decrypt_message(a.encrypt_message(text("late " + n))) == text("late " + n));
+        early.push_back(std::move(held));
+    }
+    REQUIRE(reallocations >= 3);
+
+    for (std::size_t i = 0; i < alices.size(); ++i) {
+        const std::string n = std::to_string(i);
+        REQUIRE(bobs[i].get_skipped_message_count() == 2);
+        REQUIRE(bobs[i].decrypt_message(early[i][1]) == text("early1 " + n));
+        REQUIRE(bobs[i].decrypt_message(early[i][0]) == text("early0 " + n));
+        REQUIRE(alices[i].decrypt_message(bobs[i].encrypt_message(text("reply " + n))) == text("reply " + n));
+        REQUIRE(bobs[i].decrypt_message(alices[i].encrypt_message(text("again " + n))) == text("again " + n));
+    }
+}
+
 TEST_CASE("DR: session manager persists and restores live sessions", "[dr][e2e]") {
     init_sodium();
     std::array<std::uint8_t, 8> tag{};
@@ -650,7 +786,7 @@ TEST_CASE("DR: session manager persists and restores live sessions", "[dr][e2e]"
         RatchetSessionManager ma(dir_a.string());
         RatchetSessionManager mb(dir_b.string());
         id_a = ma.create_session(secret, bob_kp.pk);
-        id_b = mb.create_responder_session(secret, bob_kp);
+        id_b = mb.create_responder_session(secret, std::move(bob_kp));
         REQUIRE(mb.decrypt_message(id_b, ma.encrypt_message(id_a, text("one"), ad), ad) == text("one"));
         REQUIRE(ma.decrypt_message(id_a, mb.encrypt_message(id_b, text("two"), ad), ad) == text("two"));
         pending = ma.encrypt_message(id_a, text("in flight across restart"), ad);

@@ -153,7 +153,7 @@ failures reach the CLI as plain messages (`ERR: <message>` or
 | `AeadAuthFailed` | Wrong `--rx-sk` or packet tampered | Verify key pair matches; check packet integrity |
 | `ReplayDetected` | Packet already processed | Expected on replay; if unexpected, check that the sender uses its own replay DB |
 | `SignatureVerifyFailed` | Wrong `--expect-pqc-signer` key | Ensure sender's public key is current |
-| `KemDecapsulateFailed` | Wrong `--rx-sk` for hybrid packet | Confirm secret key matches the receiver pk the sender encrypted to |
+| `KemDecapsulateFailed` | Hybrid packet from a build before the X-Wing-style combiner (the message says version 4), a damaged or tampered KEM ciphertext, or a corrupted ML-KEM `--rx-sk` (a wrong but intact key gives `AeadAuthFailed`) | If the message says version 4, decrypt the packet with the build that wrote it and re-encrypt it with a current build; otherwise check the `--rx-sk` file and the packet |
 | `PacketFieldOversized` | Corrupt or truncated packet | Re-receive the packet; check transport |
 | `HSM ERROR: ...` | Wrong PIN, library path or token label | Check `PKCS11_LIB`, `NOCTURNE_HSM_PIN`, run `pkcs11-tool --test` |
 | `exit 1` (usage) | Missing required flag | Run `nocturne-kx` without arguments to print the usage text |

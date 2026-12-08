@@ -467,6 +467,24 @@ if(BUILD_TESTS)
         )
         add_test(NAME core-foundation-test COMMAND core-foundation-test)
 
+        # Secret-holding types (NKX-AUD-030): move-only, noexcept moves that
+        # wipe the source, wipe on destruction. Mostly static_asserts.
+        add_executable(secret-types-test
+            tests/core/test_secret_types.cpp
+            src/core/side_channel.cpp
+            src/pqc/kem/kem_interface.cpp
+            src/pqc/sig/sig_interface.cpp
+        )
+        target_link_libraries(secret-types-test PRIVATE
+            Catch2::Catch2WithMain
+            ${SODIUM_LIBRARIES}
+        )
+        target_include_directories(secret-types-test PRIVATE
+            ${SODIUM_INCLUDE_DIRS}
+            ${CMAKE_CURRENT_SOURCE_DIR}/src
+        )
+        add_test(NAME secret-types-test COMMAND secret-types-test)
+
         # CLI secret hygiene and input limits: owner-only, atomically
         # written key files (NKX-AUD-017), capped reads (NKX-AUD-031), the
         # in-process FileHSM passphrase, and global options on either side
@@ -595,6 +613,17 @@ if(BUILD_TESTS)
         endif()
         add_test(NAME security-siem-test COMMAND security-siem-test)
 
+        # Frame codec + Session reliability layer (header-only, no network):
+        # sequencing, retry-queue bounds, length checks (NKX-AUD-014).
+        add_executable(transport-session-test
+            tests/protocol/test_transport_session.cpp
+        )
+        target_link_libraries(transport-session-test PRIVATE Catch2::Catch2WithMain)
+        target_include_directories(transport-session-test PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/src
+        )
+        add_test(NAME transport-session-test COMMAND transport-session-test)
+
         # TCP/TLS transport adapter tests (P2.5) — self-signed cert loopback,
         # mTLS handshake, and clean-close detection.
         if(ENABLE_TLS_TRANSPORT)
@@ -655,6 +684,29 @@ if(BUILD_TESTS)
 
             add_test(NAME pqc-comprehensive-test COMMAND pqc-comprehensive-test)
             message(STATUS "PQC comprehensive tests enabled")
+
+            # HybridSig secret-key hygiene (NKX-AUD-030-R4). It replaces the
+            # global operator new/delete to scan freed blocks, so it runs in
+            # its own executable.
+            add_executable(hybrid-sig-test
+                tests/pqc/test_hybrid_sig.cpp
+                src/core/side_channel.cpp
+                src/pqc/sig/sig_interface.cpp
+            )
+            target_link_libraries(hybrid-sig-test PRIVATE
+                Catch2::Catch2WithMain
+                ${SODIUM_LIBRARIES}
+                ${LIBOQS_LIBRARY}
+            )
+            target_include_directories(hybrid-sig-test PRIVATE
+                ${SODIUM_INCLUDE_DIRS}
+                ${LIBOQS_INCLUDE_DIR}
+                ${CMAKE_CURRENT_SOURCE_DIR}/src
+            )
+            if(WIN32)
+                target_link_libraries(hybrid-sig-test PRIVATE bcrypt)
+            endif()
+            add_test(NAME hybrid-sig-test COMMAND hybrid-sig-test)
         endif()
 
         message(STATUS "PQC tests enabled")

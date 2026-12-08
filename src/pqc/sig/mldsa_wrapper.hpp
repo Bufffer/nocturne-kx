@@ -26,7 +26,10 @@
 
 #ifdef NOCTURNE_ENABLE_PQC
 #include <oqs/oqs.h>
+#include <cstddef>
+#include <cstdint>
 #include <memory>
+#include <span>
 #include <stdexcept>
 #include <string>
 
@@ -72,20 +75,47 @@ public:
     MLDSAWrapper() { initialize(); }
     ~MLDSAWrapper() override = default;
 
+    // ------------------------------------------------------------------
+    // Span-based cores. liboqs reads the secret key in place and writes its
+    // outputs straight into caller-owned buffers, so composed schemes
+    // (HybridSig) never copy a key into a temporary (NKX-AUD-030-R4). The
+    // extents fix the sizes at compile time.
+    // ------------------------------------------------------------------
+
+    /// @brief Generate an ML-DSA-87 key pair into caller-owned buffers.
+    ///        On failure the secret key buffer is wiped before the throw.
+    /// @throws std::runtime_error if key generation fails
+    void keypair_into(std::span<std::uint8_t, PUBLIC_KEY_BYTES> public_key,
+                      std::span<std::uint8_t, SECRET_KEY_BYTES> secret_key) const {
+        if (OQS_SIG_keypair(sig_.get(), public_key.data(), secret_key.data()) != OQS_SUCCESS) {
+            side_channel::secure_zero_memory(secret_key.data(), secret_key.size());
+            throw std::runtime_error("ML-DSA-87 keypair generation failed");
+        }
+    }
+
+    /// @brief Sign @p message with @p secret_key into @p signature.
+    /// @return The signature length liboqs reports (4627 for ML-DSA-87).
+    /// @throws std::runtime_error if signing fails
+    [[nodiscard]] std::size_t sign_into(BytesView message,
+                                        std::span<const std::uint8_t, SECRET_KEY_BYTES> secret_key,
+                                        std::span<std::uint8_t, SIGNATURE_BYTES> signature) const {
+        std::size_t sig_len = 0;
+        if (OQS_SIG_sign(sig_.get(), signature.data(), &sig_len,
+                         message.data(), message.size(),
+                         secret_key.data()) != OQS_SUCCESS) {
+            throw std::runtime_error("ML-DSA-87 sign failed");
+        }
+        return sig_len;
+    }
+
     SigKeyPair generate_keypair() override {
         SigKeyPair kp;
         kp.type       = SigType::PURE_MLDSA87;
         kp.created_at = std::chrono::system_clock::now();
         kp.public_key.resize(PUBLIC_KEY_BYTES);
         kp.secret_key.resize(SECRET_KEY_BYTES);
-
-        OQS_STATUS rv = OQS_SIG_keypair(sig_.get(),
-                                        kp.public_key.data(),
-                                        kp.secret_key.data());
-        if (rv != OQS_SUCCESS) {
-            side_channel::secure_zero_memory(kp.secret_key.data(), kp.secret_key.size());
-            throw std::runtime_error("ML-DSA-87 keypair generation failed");
-        }
+        keypair_into(std::span<std::uint8_t, PUBLIC_KEY_BYTES>{kp.public_key},
+                     std::span<std::uint8_t, SECRET_KEY_BYTES>{kp.secret_key});
         return kp;
     }
 
@@ -99,15 +129,9 @@ public:
         Signature out;
         out.type = SigType::PURE_MLDSA87;
         out.bytes.resize(SIGNATURE_BYTES);
-        size_t sig_len = 0;
-
-        OQS_STATUS rv = OQS_SIG_sign(sig_.get(),
-                                     out.bytes.data(), &sig_len,
-                                     message.data(), message.size(),
-                                     secret_key.data());
-        if (rv != OQS_SUCCESS) {
-            throw std::runtime_error("ML-DSA-87 sign failed");
-        }
+        const std::size_t sig_len =
+            sign_into(message, std::span<const std::uint8_t, SECRET_KEY_BYTES>{secret_key},
+                      std::span<std::uint8_t, SIGNATURE_BYTES>{out.bytes});
         // ML-DSA's signature is fixed length per FIPS 204; trim defensively
         // in case a future liboqs returns a shorter byte count.
         out.bytes.resize(sig_len);

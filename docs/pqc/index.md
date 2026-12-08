@@ -12,9 +12,10 @@ Nocturne-KX uses post-quantum cryptography in two places:
 
 Both surfaces have a **hybrid mode**, and it is the recommended
 setting. It is not the default: the CLI uses `--kem x25519` and no PQC
-signature unless told otherwise. In hybrid KEM mode the two shared
-secrets are hashed together with keyed BLAKE2b, so recovering a packet
-key needs both; a hybrid signature is valid only if both halves verify.
+signature unless told otherwise. In hybrid KEM mode an X-Wing-style
+combiner (unkeyed BLAKE2b-256) hashes the two shared secrets together
+with the X25519 ciphertext and public key, so recovering a packet key
+needs both; a hybrid signature is valid only if both halves verify.
 
 ## Algorithm picker
 
@@ -50,12 +51,12 @@ audit / SIEM contract.
    in the wild. Hybrid mode means a future Module-LWE break only
    downgrades us to classical X25519 security, still ~128-bit
    classical.
-2. **The combined secret needs both inputs.** Keyed BLAKE2b is a PRF,
-   so the combined secret stays secret while either shared secret does:
-   breaking X25519 alone or ML-KEM alone does not reveal it. There is no
-   published analysis of this particular combiner, and it does not bind
-   the KEM ciphertexts or public keys (NKX-AUD-008). Packets make up for
-   that by authenticating the KEM ciphertext in the AEAD associated data.
+2. **The combined secret needs both inputs.** The X-Wing-style combiner
+   hashes both shared secrets together with the X25519 ciphertext and
+   public key, so breaking X25519 alone or ML-KEM alone does not reveal
+   it. X-Wing's proof shows such a key stays secure while either
+   component holds; that argument applies to this BLAKE2b / ML-KEM-1024
+   variant by analogy, not by a separate proof (NKX-AUD-008).
 
 A hybrid signature does not help classical-only verifiers: its Ed25519
 half travels in the PQC signature block, so a receiver that pins only
@@ -73,20 +74,19 @@ leaves no symmetric/asymmetric mismatch for an attacker to exploit.
 
 ## Domain separation
 
-The combiner is a keyed BLAKE2b hash with a fixed label; it is
-project-specific, not the NIST SP 800-56C Revision 2 KDF:
+The combiner is an X-Wing-style hash (not an SP 800-56C R2 KDF),
+domain-separated by a fixed label that is hashed last:
 
 ```
-combined_secret = BLAKE2b-256(
-    key = "nocturne-hybrid-kem-v1",
-    x25519_ss || mlkem_ss || u32be(PROTOCOL_VERSION) || "encapsulation"
-)
-aead_key = BLAKE2b-256(key = "nocturne-kem-tx-v4", combined_secret)
+ss = BLAKE2b-256(ss_M || ss_X || ct_X || pk_X || "NOCTURNE-HYBRID-KEM-v2")
+aead_key = BLAKE2b-256(key = "nocturne-kem-tx-v4", ss)
 ```
 
-`PROTOCOL_VERSION` is **not** the same as the packet `ver` byte.
+The label and the KEM ciphertext's version byte (5) change together;
+neither is the packet `ver` byte.
 [the wire-format page](../guide/wire-format#version-policy) explains
-the split. Conflating the two was the bug fixed by commit `9b5c00b`.
+the split. Conflating two version values was the bug fixed by commit
+`9b5c00b`.
 
 [Domain separation deep dive →](./domain-separation)
 

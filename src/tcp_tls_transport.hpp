@@ -1302,9 +1302,9 @@ public:
     detail::native_socket native_handle() const noexcept { return sock_.get(); }
 
     /**
-     * @brief Serialize @p f, prefix with 4-byte BE length, push over TLS.
-     *        Tracks the frame in Session for retry accounting (consistent
-     *        with MemoryTransport::send).
+     * @brief Serialize @p f, number it, prefix with 4-byte BE length, push
+     *        over TLS. Keeps a DATA frame in the Session for retry
+     *        accounting (consistent with MemoryTransport::send).
      *
      * The prefix is written into headroom that serialize_frame() reserves,
      * so the payload is copied once and the frame leaves in one SSL_write:
@@ -1313,19 +1313,24 @@ public:
      * serialized frame, as MemoryTransport stores it, so due_retries()
      * output parses with parse_frame() whatever the transport.
      *
+     * The frame takes its sequence number (Session::stamp) only once
+     * nothing but the write can fail, so a refused frame leaves no gap and
+     * the next frame on this Session is still in sequence (NKX014-R1). A
+     * failed write closes the transport; the Session belongs to that
+     * connection, so give the next connection a fresh one.
+     *
+     * @return the sequence number the frame went out with; 0 for an ACK
+     *         or NAK.
      * @throws std::length_error for a DATA payload over kMaxPayload (see
-     *         fits()), before anything is serialized or written (the peer
-     *         would refuse the frame). The transport is closed as well:
-     *         make_data() has already used up the frame's sequence number,
-     *         and the peer's Session would NAK every later frame (Review
-     *         TLS-4). Check fits() before make_data() to keep the
-     *         connection.
+     *         fits()), before anything is serialized or written and before
+     *         the frame takes a number (the peer would refuse the frame).
+     *         The connection stays usable.
      * @throws TlsTimeoutError if the frame is not written within
      *         frame_timeout of the call, however the peer paces its reads,
      *         or the connection time limit runs out; the transport is then
      *         closed. Other failures throw TlsConnectionError.
      */
-    void send(const Frame& f) {
+    uint64_t send(const Frame& f) {
         if (!is_open()) throw std::runtime_error("TLS send on closed transport");
         check_connection_deadline();
         // Only a DATA frame carries a payload. It is measured before
@@ -1334,16 +1339,25 @@ public:
         if (static_cast<FrameType>(f.header.type) == FrameType::DATA && f.data &&
             !fits(f.data->aad.size(), f.data->ciphertext.size())) {
             const std::size_t payload = f.data->aad.size() + f.data->ciphertext.size();
-            // Nothing is written, so the stream itself is intact; but a
-            // connection that went on would only carry frames the peer
-            // must NAK. End it cleanly instead.
-            close();
+            // Nothing is written and no number is spent (stamp() comes
+            // later), so the connection stays in step and usable.
             throw std::length_error("TLS frame payload of " + std::to_string(payload) +
                                     " bytes exceeds the " + std::to_string(kMaxPayload) +
-                                    "-byte cap; the transport is closed");
+                                    "-byte cap");
+        }
+        // Any other frame is sized from its fields too, before it is copied
+        // (NKX014-R5).
+        if (const std::size_t size = serialized_size(f); size > kMaxFrameSize) {
+            throw std::length_error("TLS frame of " + std::to_string(size) +
+                                    " bytes exceeds the " + std::to_string(kMaxFrameSize) +
+                                    "-byte cap");
         }
         Bytes wire = serialize_frame(f, kLengthPrefix);
         const std::size_t n = wire.size() - kLengthPrefix;  // at most kMaxFrameSize
+        // Numbered here, not in Session::make_*: a number spent on a frame
+        // that was refused or sent later left a gap the peer could never
+        // see filled (NKX014-R1).
+        const uint64_t seq = sess_->stamp(wire, kLengthPrefix);
         wire[0] = static_cast<uint8_t>((n >> 24) & 0xFF);
         wire[1] = static_cast<uint8_t>((n >> 16) & 0xFF);
         wire[2] = static_cast<uint8_t>((n >> 8) & 0xFF);
@@ -1351,11 +1365,44 @@ public:
 
         write_all(wire.data(), wire.size(), within(limits_.frame));
         // The prefix belongs to this transport, not to the frame: the retry
-        // queue held wire bytes that parse_frame() rejected (Review TLS-5).
+        // queue keeps the serialized frame, as MemoryTransport does, so
+        // due_retries() output parses with parse_frame() (Review TLS-5).
         // Dropping it moves the frame forward within its own buffer: no
         // second allocation.
         wire.erase(wire.begin(), wire.begin() + static_cast<Bytes::difference_type>(kLengthPrefix));
-        sess_->track_sent(f, std::move(wire));  // Last use: hand the buffer over.
+        sess_->track_sent(std::move(wire));  // Last use: hand the buffer over.
+        return seq;
+    }
+
+    /**
+     * @brief Write a frame from Session::due_retries() again, unchanged: the
+     *        same bytes under the same sequence number, as
+     *        MemoryTransport::pump_retries() does. It is neither numbered nor
+     *        kept for retry again; the retry queue counted the attempt.
+     *
+     * @throws std::length_error for a frame over kMaxFrameSize, before
+     *         anything is written. Otherwise as send(): TlsTimeoutError for a
+     *         frame not written within frame_timeout, TlsConnectionError for
+     *         other failures; both close the transport.
+     */
+    void resend(const Bytes& frame) {
+        if (!is_open()) throw std::runtime_error("TLS resend on closed transport");
+        check_connection_deadline();
+        const std::size_t n = frame.size();
+        if (n > kMaxFrameSize) {
+            throw std::length_error("TLS frame of " + std::to_string(n) + " bytes exceeds the " +
+                                    std::to_string(kMaxFrameSize) + "-byte cap");
+        }
+        // One buffer, so the frame still leaves in one SSL_write. The copy
+        // is ciphertext, and the queue keeps its own bytes for later resends.
+        Bytes wire;
+        wire.reserve(kLengthPrefix + n);
+        wire.push_back(static_cast<uint8_t>((n >> 24) & 0xFF));
+        wire.push_back(static_cast<uint8_t>((n >> 16) & 0xFF));
+        wire.push_back(static_cast<uint8_t>((n >> 8) & 0xFF));
+        wire.push_back(static_cast<uint8_t>(n & 0xFF));
+        wire.insert(wire.end(), frame.begin(), frame.end());
+        write_all(wire.data(), wire.size(), within(limits_.frame));
     }
 
     /**
