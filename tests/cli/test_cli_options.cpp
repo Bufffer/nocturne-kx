@@ -698,6 +698,37 @@ TEST_CASE("the HSM passphrase may come from one option only", "[cli][options][pa
                       ContainsSubstring("give the HSM passphrase once"));
 }
 
+TEST_CASE("--hsm-pass=VALUE and --hsm-pass-file=PATH are taken, and argv is wiped",
+          "[cli][options][passphrase]") {
+    // Both forms used to fall through to the subcommand, which echoed the
+    // whole token in "unknown argument: --hsm-pass=..." and left it in argv
+    // (Review CLI-10).
+    const ScopedEnv    no_env{kPassEnv, nullptr};
+    std::ostringstream warn;
+    Argv               inline_pass{"nocturne-kx", "encrypt", "--hsm-pass=hunter2", "--in", "m.txt"};
+    const auto g = nocturne::cli::parse_global_options(inline_pass.argc(), inline_pass.argv(), warn);
+    REQUIRE(g.hsm_passphrase());
+    CHECK(*g.hsm_passphrase() == "hunter2");
+    CHECK(inline_pass.bytes(2) == "--hsm-pass=" + std::string(7, '\0'));
+    CHECK(g.args == std::vector<std::string>{"encrypt", "--in", "m.txt"});
+    CHECK_THAT(warn.str(), ContainsSubstring("deprecated"));
+
+    ScratchDir     dir;
+    const fs::path f = dir.path() / "hsm.pass";
+    write_text(f, "from-file\n");
+    Argv       inline_file{"nocturne-kx", "--hsm-pass-file=" + f.string(), "memory-stats"};
+    const auto from_file = nocturne::cli::parse_global_options(inline_file.argc(), inline_file.argv(), warn);
+    REQUIRE(from_file.hsm_passphrase());
+    CHECK(*from_file.hsm_passphrase() == "from-file");
+    CHECK(from_file.args == std::vector<std::string>{"memory-stats"});
+
+    // A second passphrase is refused, but still wiped from argv first.
+    Argv twice{"nocturne-kx", "--hsm-pass-file", f.string(), "--hsm-pass=hunter2"};
+    CHECK_THROWS_WITH(nocturne::cli::parse_global_options(twice.argc(), twice.argv(), warn),
+                      ContainsSubstring("give the HSM passphrase once"));
+    CHECK(twice.bytes(3) == "--hsm-pass=" + std::string(7, '\0'));
+}
+
 TEST_CASE("every passphrase source opens an NCHSM2 key through the global options",
           "[cli][passphrase]") {
     // The hand-off main() makes, argv -> GlobalOptions -> FileHSM, with a

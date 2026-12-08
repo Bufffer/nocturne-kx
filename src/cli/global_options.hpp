@@ -29,6 +29,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <utility>
 #include <vector>
 
 namespace nocturne::cli {
@@ -70,7 +71,10 @@ struct GlobalOptions {
 ///        arguments (@ref GlobalOptions::args, subcommand first).
 ///
 /// A `--hsm-pass` value is moved into guarded memory and wiped from argv,
-/// and a deprecation warning goes to @p warn.
+/// and a deprecation warning goes to @p warn. The `--hsm-pass=VALUE` and
+/// `--hsm-pass-file=PATH` forms are taken as well: left to the subcommand,
+/// the first was echoed in its "unknown argument" error and never wiped
+/// (Review CLI-10).
 [[nodiscard]] inline GlobalOptions parse_global_options(int argc, char** argv, std::ostream& warn) {
     GlobalOptions g;
     g.args.reserve(argc > 1 ? static_cast<std::size_t>(argc - 1) : 0);
@@ -78,6 +82,14 @@ struct GlobalOptions {
         if (i + 1 >= argc) throw std::runtime_error{"missing value for " + std::string{flag}};
         return argv[++i];
     };
+    const auto give_once = [&] {
+        if (g.hsm_pass) {
+            throw std::runtime_error{"give the HSM passphrase once: "
+                                     "--hsm-pass-file or --hsm-pass, not both or twice"};
+        }
+    };
+    constexpr std::string_view kPassEq     = "--hsm-pass=";
+    constexpr std::string_view kPassFileEq = "--hsm-pass-file=";
 
     for (int i = 1; i < argc; ++i) {
         const std::string_view a = argv[i];
@@ -86,21 +98,22 @@ struct GlobalOptions {
         else if (a == "--audit-anchor")   g.audit_anchor   = value(i, a);
         else if (a == "--audit-worm-dir") g.audit_worm_dir = value(i, a);
         else if (a == "--tpm-counter")    g.tpm_counter    = value(i, a);
-        else if (a == "--hsm-pass" || a == "--hsm-pass-file") {
-            if (g.hsm_pass) {
-                throw std::runtime_error{"give the HSM passphrase once: "
-                                         "--hsm-pass-file or --hsm-pass, not both or twice"};
-            }
-            if (a == "--hsm-pass-file") {
-                const std::string_view source = value(i, a);
-                g.hsm_pass            = SecretPassphrase::read_from_file(source);
-                g.hsm_pass_from_stdin = source == "-";
-            } else {
-                warn << "WARNING: --hsm-pass is deprecated: other local users can read the "
-                        "passphrase in the process list, and it stays in shell history. "
-                        "Use --hsm-pass-file <file|-> or NOCTURNE_HSM_PASSPHRASE instead.\n";
-                g.hsm_pass = SecretPassphrase::take_from_arg(value(i, a));
-            }
+        else if (a == "--hsm-pass" || a.starts_with(kPassEq)) {
+            // Into guarded memory and out of argv first, so that even a
+            // refused passphrase does not stay in the process list.
+            char* const arg  = a == "--hsm-pass" ? value(i, a) : argv[i] + kPassEq.size();
+            auto        pass = SecretPassphrase::take_from_arg(arg);
+            give_once();
+            warn << "WARNING: --hsm-pass is deprecated: other local users can read the "
+                    "passphrase in the process list, and it stays in shell history. "
+                    "Use --hsm-pass-file <file|-> or NOCTURNE_HSM_PASSPHRASE instead.\n";
+            g.hsm_pass = std::move(pass);
+        }
+        else if (a == "--hsm-pass-file" || a.starts_with(kPassFileEq)) {
+            give_once();
+            const std::string_view source = a == "--hsm-pass-file" ? value(i, a) : a.substr(kPassFileEq.size());
+            g.hsm_pass            = SecretPassphrase::read_from_file(source);
+            g.hsm_pass_from_stdin = source == "-";
         }
         else g.args.emplace_back(a);
     }
