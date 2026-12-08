@@ -271,9 +271,18 @@ TEST_CASE("End-to-end encryption/decryption", "[e2e]") {
         std::filesystem::remove("test_signer_sk.bin");
     }
 
-    SECTION("Encryption with ratchet") {
+    SECTION("Encryption with the deprecated use_ratchet") {
+        // use_ratchet is deprecated (NKX-AUD-007) but honored until the
+        // next packet version; this section uses it on purpose.
+#if defined(__GNUC__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+#endif
         auto encrypted = encrypt_packet(receiver.pk, plaintext,
             EncryptOptions{.aad = aad, .use_ratchet = true});
+#if defined(__GNUC__)
+#pragma GCC diagnostic pop
+#endif
         REQUIRE(encrypted.has_value());
         REQUIRE(!encrypted->empty());
 

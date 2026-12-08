@@ -38,9 +38,16 @@ audit. What it implements, and where it stops:
 ### Protocol Security
 - No forward secrecy for packets: every packet is encrypted to the receiver's
   long-term key, so whoever obtains that key can decrypt every recorded
-  packet. `--ratchet` does not change this (NKX-AUD-007). The Double Ratchet
-  in `src/double_ratchet.hpp` has forward secrecy, but it is a library and a
-  demo (`dr-demo`); packets do not use it.
+  packet. `encrypt` refuses `--ratchet`, whose extra DH used that same key
+  and so never changed this (NKX-AUD-007); `decrypt` still reads packets
+  made with it.
+- The Double Ratchet in `src/double_ratchet.hpp` implements the Double
+  Ratchet algorithm, which is designed for forward secrecy. Here that is a
+  design goal, not an established property: nothing keys it from an
+  authenticated handshake (`dr-demo` uses an unauthenticated exchange),
+  its session files hold the state in plaintext (NKX-AUD-010), there are
+  no conformance vectors, and it has not been reviewed. Packets do not use
+  it. An authenticated session is planned for Phase 3.
 - Opt-in replay protection (`--replay-db`): per-signer monotonic counters in
   an encrypted on-disk DB; needs a pinned signer. Restoring an older DB copy
   is detected only with `--tpm-counter`, a plain counter file (not a TPM)

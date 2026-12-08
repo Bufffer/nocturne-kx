@@ -1,6 +1,7 @@
 /// @file kdf.hpp
 /// @brief Key-derivation primitives used by the Nocturne-KX protocol:
-///        session-key derivation from X25519 ECDH, ratchet mixing, and
+///        session-key derivation from X25519 ECDH, the extra DH mix of
+///        the deprecated --ratchet (not a ratchet), and
 ///        the BLAKE2b-based "session bytes → AEAD key" KDF that bridges
 ///        them.
 ///
@@ -187,13 +188,19 @@ using X25519SecretKey = std::array<std::uint8_t, crypto_kx_SECRETKEYBYTES>;
 }
 
 // -----------------------------------------------------------------------
-// Ratchet mix
+// Extra DH mix (deprecated --ratchet / EncryptOptions::use_ratchet)
 // -----------------------------------------------------------------------
 
-/// @brief Mix a fresh DH-shared secret into an existing AEAD key.
+/// @brief Mix an extra DH-shared secret into an existing AEAD key.
 ///
-/// Implements one symmetric ratchet step:
+/// Used only for packets with @c FLAG_HAS_RATCHET (NKX-AUD-007):
 ///   `new_key = BLAKE2b(prev_key || dh_shared, key = "nocturne-ratchet-v3")`
+///
+/// Despite the function name and the label, this is not a ratchet step
+/// and gives no forward secrecy. The DH is between a fresh ephemeral key
+/// and the receiver's long-term key, so that key alone recomputes it, and
+/// no state carries from one packet to the next. The name and the label
+/// stay as they are while decrypt still reads v4 packets with the flag.
 ///
 /// The previous key is invalidated after the call; callers should zero
 /// it explicitly if they hold no more references.

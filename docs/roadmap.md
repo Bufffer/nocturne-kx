@@ -13,8 +13,10 @@ in `memory/roadmap.md`; this page summarises what's reached `main`.
 ### P1: Blockers (May 2026)
 
 - PKCS#11 mechanism rewire (`CKM_ECDSA` → `CKM_EDDSA`).
-- Full `RatchetSessionManager` + `RatchetProtocol` in
-  `src/double_ratchet.hpp` (~483 LOC). `DRS1` persistence header.
+- `RatchetSessionManager` in `src/double_ratchet.hpp`, used only by
+  tests; its `DRS2` session files hold the state in plaintext
+  (NKX-AUD-010). Nothing keys the ratchet from the authenticated
+  handshake: an authenticated session is Phase 3 work.
 - Inline `PKCS11HSM` rewritten as adapter to the enterprise
   `nocturne::hsm::PKCS11HSM` via env vars.
 - CI compile fixes for mutable mutexes, missing CK_TRUE, dlopen.

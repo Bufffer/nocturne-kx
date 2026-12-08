@@ -41,7 +41,7 @@ position.
 | `replay-db-init`    | Create an empty replay DB (required once before `--replay-db`).     |
 | `memory-stats`      | Print secure-memory allocator statistics.                            |
 | `hs-demo`           | SIGMA-I style handshake between two in-memory parties.               |
-| `dr-demo`           | Double-ratchet encrypt/decrypt over `MemoryTransport`.               |
+| `dr-demo`           | Double-ratchet encrypt/decrypt over `MemoryTransport`. Demo only: keyed from an unauthenticated exchange, not reviewed. |
 
 ## Global options
 

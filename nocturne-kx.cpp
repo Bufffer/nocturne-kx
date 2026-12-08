@@ -121,9 +121,12 @@ constexpr size_t MAX_KEY_FILE_SIZE = 8 * 1024;
     counter file in the same trust domain, not a TPM.
  2) Key rotation: packets carry a sender-chosen rotation_id that decrypt can
     floor with --min-rotation. The CLI has no rotation management.
- 3) --ratchet mixes a second ephemeral DH against the receiver's long-term key;
-    it gives no forward secrecy (NKX-AUD-007). The Double Ratchet in
-    src/double_ratchet.hpp is used only by dr-demo.
+ 3) encrypt refuses --ratchet (NKX-AUD-007): its second ephemeral DH was with
+    the receiver's same long-term key, so it never gave forward secrecy.
+    decrypt still reads v4 packets made with it. The Double Ratchet in
+    src/double_ratchet.hpp is used only by dr-demo, keyed from an
+    unauthenticated key exchange; nothing connects it to packets or to the
+    authenticated handshake, and it has not been reviewed.
  4) HSM: hsm:// signs through PKCS#11; file:// is a development FileHSM. Only
     the Ed25519 signing key can live in an HSM.
  5) --audit-log records only replay-DB rollback / counter failures and an
@@ -253,7 +256,7 @@ Subcommands:
 
   encrypt --rx-pk <file> [--kem x25519|hybrid|mlkem]
           [--sign-hsm-uri file://<skfile> | hsm://<token_label>:<key_label>]
-          [--aad <str>] [--rotation-id <n>] [--ratchet]
+          [--aad <str>] [--rotation-id <n>]
           [--pqc-sign-key <file> --pqc-sign-pk <file> --pqc-sig-type ed25519|hybrid|mldsa]
           --in <pt> --out <pkt> [--replay-db <path> --mac-key <file>]
       The default KEM is x25519, which is not post-quantum.
@@ -330,6 +333,10 @@ Subcommands:
 
   dr-demo
       -> Demonstrates Double Ratchet encrypt/decrypt over in-memory transport.
+         Demo only: the ratchet is keyed from an unauthenticated X25519
+         exchange, not from the authenticated handshake, and the Double
+         Ratchet code has not been reviewed. An authenticated session is
+         planned work (Phase 3), not a feature of this build.
 
   hs-demo
       -> Demonstrates authenticated handshake (initiator/responder) and derives session keys.
@@ -362,9 +369,10 @@ Notes:
    replay-db-init. decrypt also needs a pinned signer. The sender needs its
    own replay DB for counters that survive restarts; without one it uses a
    strictly increasing clock counter (microseconds since the Unix epoch).
- - Ratchet: --ratchet mixes in a second ephemeral DH against the receiver's
-   long-term key. It gives no forward secrecy (NKX-AUD-007), and packets have
-   none either way.
+ - Packets have no forward secrecy: whoever obtains a receiver's secret key
+   can decrypt every packet sent to it. encrypt refuses --ratchet, which never
+   provided forward secrecy (NKX-AUD-007); decrypt still reads packets made
+   with it.
  - HSM: hsm:// signs through PKCS#11 (PKCS11_LIB, NOCTURNE_HSM_PIN); file:// is
    a development FileHSM. Only the Ed25519 signing key can live in an HSM.
    NOCTURNE_HSM_FIPS=1 is a reported label; no FIPS mode is enforced.
@@ -493,7 +501,7 @@ int main(int argc, char** argv) {
         if (cmd == "encrypt") {
             std::filesystem::path rxpk, in, out, replaydb_path, mac_key_path;
             std::string aad_str, signer_uri;
-            uint32_t rotation_id = 0; bool use_ratchet = false;
+            uint32_t rotation_id = 0;
             std::string kem_str = "x25519"; // x25519 (classic) | hybrid | mlkem
             std::filesystem::path pqc_sign_key_path;
             std::filesystem::path pqc_sign_pk_path;
@@ -515,7 +523,17 @@ int main(int argc, char** argv) {
                         }
                         rotation_id = *v;
                     }
-                    else if (a=="--ratchet") use_ratchet = true;
+                    else if (a=="--ratchet") {
+                        // A usage error, raised while parsing: the keys and
+                        // --in are never read, and --out is never created or
+                        // truncated. Ignoring the flag with a warning would
+                        // let a name that suggests forward secrecy succeed.
+                        throw std::runtime_error(
+                            "--ratchet was removed because it never provided forward secrecy "
+                            "(NKX-AUD-007): its extra DH used the receiver's long-term key. "
+                            "Drop the option; nothing else changes, and decrypt still reads "
+                            "packets made with it");
+                    }
                     else if (a=="--kem") kem_str = cli_next_arg(i, args, a);
                     else if (a=="--in") in = cli_next_arg(i, args, a);
                     else if (a=="--out") out = cli_next_arg(i, args, a);
@@ -690,7 +708,6 @@ int main(int argc, char** argv) {
             nocturne::EncryptOptions enc_opts{
                 .aad         = aad,
                 .rotation_id = rotation_id,
-                .use_ratchet = use_ratchet,
                 .signer      = signer.get(),
                 .replay_db   = rdbp,
                 .pqc_signer  = pqc_ptr,
@@ -703,9 +720,6 @@ int main(int argc, char** argv) {
                           << (pqc_ptr ? std::string(" + ") + nocturne::pqc::sig_type_to_string(pqc_ptr->type) : "")
                           << ") -> " << out << " (" << pkt.size() << " bytes)\n";
             } else {
-                if (use_ratchet) {
-                    std::cerr << "WARNING: --ratchet ignored in PQC/KEM mode (DR uses its own key path)\n";
-                }
                 pkt = cli_unwrap(nocturne::encrypt_packet_kem(kem_type, rxpk_bytes, pt, enc_opts));
                 const char* algo = (kem_type == nocturne::pqc::KEMType::HYBRID_X25519_MLKEM1024)
                                    ? "Hybrid X25519+ML-KEM-1024" : "ML-KEM-1024";
@@ -1094,9 +1108,13 @@ int main(int argc, char** argv) {
             using namespace nocturne;
             using namespace nocturne::transport;
             nocturne::check_sodium();
-            std::cout << "Running Double Ratchet + transport demo...\n";
-            // Simulated key agreement: both sides end up with the same 32-byte
-            // secret (in production this comes from the authenticated handshake).
+            std::cout << "Running Double Ratchet + transport demo...\n"
+                      << "  Demo only: keyed from an unauthenticated X25519 exchange, not from the\n"
+                      << "  authenticated handshake; the Double Ratchet code has not been reviewed.\n";
+            // Demo only: both sides get the same 32-byte secret from an
+            // unauthenticated crypto_kx exchange between two keys made here.
+            // Nothing connects the authenticated handshake (hs-demo) to the
+            // ratchet; an authenticated session is Phase 3 work.
             auto a = gen_x25519(); auto b = gen_x25519();
             std::array<uint8_t, crypto_kx_SESSIONKEYBYTES> a_rx{}, a_tx{}, b_rx{}, b_tx{};
             if (crypto_kx_client_session_keys(a_rx.data(), a_tx.data(), a.pk.data(), a.sk.data(), b.pk.data()) != 0 ||

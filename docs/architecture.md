@@ -44,7 +44,7 @@ after the packet authenticates. It writes no audit-log entry.
 | `src/transport.hpp`                  | Frame protocol, `NEGOTIATE/DATA/ACK/NAK/CLOSE` + `MemoryTransport`.               |
 | `src/tcp_tls_transport.hpp`          | OpenSSL TLS 1.3 sibling to `MemoryTransport`; optional mTLS.                       |
 | `src/handshake.hpp`                  | Handshake v2 (SIGMA-I style): identities bound into the transcript, MAC key confirmation; `TrustStore`. |
-| `src/double_ratchet.hpp`             | Signal DR (per-direction chains, MAX_SKIP=1000, transactional decrypt, NDR2 state). |
+| `src/double_ratchet.hpp`             | Signal-style DR (per-direction chains, MAX_SKIP=1000, transactional decrypt, NDR2 state). Used only by `dr-demo` and tests: not keyed from an authenticated handshake, plaintext session files, not reviewed (Phase 3). |
 | `src/core/side_channel.{hpp,cpp}`    | `secure_zero_memory` (`sodium_memzero`), `constant_time_compare` (`sodium_memcmp`). |
 
 ## Packet flow, hybrid PQC mode
