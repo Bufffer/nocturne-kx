@@ -26,8 +26,9 @@ in 2032. With hybrid X25519 ⊕ ML-KEM-1024 plus hybrid Ed25519 ⊕ ML-DSA-87,
 both the symmetric key and the signature stay confidential / unforgeable
 even when the classical layer falls, and vice versa.
 
-**Mitigation:** Hybrid KEM + hybrid signature modes, on by default in
-the docs' quickstart. NIST Level 5 post-quantum security parameter
+**Mitigation:** Hybrid KEM + hybrid signature modes, as used in the
+quickstart. They are opt-in: the CLI defaults to classical X25519 with
+no PQC signature. NIST Level 5 post-quantum security parameter
 (ML-KEM-1024, ML-DSA-87), the largest standard variants.
 
 ### Replay of a captured ciphertext
@@ -35,12 +36,18 @@ the docs' quickstart. NIST Level 5 post-quantum security parameter
 Mallory captures a packet from a previous session and re-sends it
 hoping the receiver will accept and act on it.
 
-**Mitigation:** `ReplayDB` stores a monotonic counter per
-`(receiver, session)` tuple in a MAC-protected, atomically-written file.
-Any counter `≤ last seen` is rejected with `ErrorCode::ReplayDetected`
-*before* AEAD decryption is attempted. The prefix-based counter separation means independent sessions can run
-in parallel without sharing a single linear counter that an attacker
-could exhaust.
+**Mitigation (opt-in):** with `--replay-db`, `ReplayDB` stores the
+highest accepted counter per `(receiver, signer, session)` in a file
+encrypted under a key derived from the MAC key. Any counter `≤ last seen`
+is rejected with `ErrorCode::ReplayDetected` *before* AEAD decryption is
+attempted, and a new counter is committed only after the packet
+authenticates. It requires a pinned signer; unsigned traffic has no
+replay protection.
+
+**Limits:** restoring an older copy of the DB re-opens the replay window
+unless the `--tpm-counter` file (a plain file, not a TPM) is kept out of
+the attacker's reach; writes have no `fsync`; and two processes sharing
+a DB can both accept the same packet (NKX-AUD-005).
 
 ### Pinned-signer impersonation
 
@@ -61,6 +68,12 @@ operator has moved on.
 `DecryptOptions::min_rotation_id`. Anything below the floor is
 `ErrorCode::RotationStale`.
 
+**Limits:** `rotation_id` is a number the sender chooses; it does not
+identify a key. The floor stops old packets and senders that have not
+moved on, not someone who holds a retired signing key, who can claim
+any `rotation_id`. Retire a signing key by pinning its successor
+(`--expect-signer` / `--expect-pqc-signer`).
+
 ### Wire-format tampering
 
 Mallory flips a single bit anywhere in the packet body, the AEAD tag,
@@ -76,34 +89,50 @@ fails closed in constant time on any tag mismatch.
 A co-resident process on the same host (or a malicious admin) watches
 cache timings or branch behaviour during a `sign` or `decrypt`.
 
-**Mitigation:** All comparisons go through `sodium_memcmp` /
-`constant_time_compare`. Secret memory is `sodium_memzero`'d on
-destructor + `clflush`'d + `memory_barrier`'d. Timing safety rests on
-the constant-time primitives in libsodium and liboqs; random delays were
-removed because averaging over many samples cancels them out.
+**Mitigation:** Secret comparisons go through `sodium_memcmp` /
+`constant_time_compare`, and timing safety rests on the constant-time
+primitives in libsodium and liboqs. Most secret buffers are
+`sodium_memzero`'d when they go out of scope, though not every copy
+(NKX-AUD-017).
+
+**Removed:** random delays (averaging over many samples cancels them
+out) and the cache-line flushes with their paired memory fences (a flush
+covered a single 64-byte line, was only a fence on ARM64, and cannot stop
+cache-timing attacks; only constant-time code does) (NKX-AUD-018).
+
+## In scope: partially defended
 
 ### Audit-log tampering
 
-An insider deletes or rewrites the last 10 lines of `audit.log` to
-hide a transaction.
+An insider edits the audit log to hide an event.
 
-**Mitigation:** Every record carries a BLAKE2b hash of the previous
-record's canonical bytes. `audit-verify` walks the file and reports
-the first chained hash that doesn't match, single-line tampering
-breaks the chain at exactly that record. With `--audit-sign-key`,
-each record is also Ed25519-signed; the auditor's pinned PK pins the
-signer too.
+**What holds:** changing or deleting a record in the middle breaks the
+BLAKE2b chain, and `audit-verify` reports the line. With
+`--audit-sign-key` and `audit-verify --expect-signer`, a forger also
+needs the audit signing key.
 
-## In scope: partially defended
+**What does not:** the CLI logs almost nothing today (no encrypt or
+decrypt events, only replay-DB rollback events and an optional anchor).
+Records removed from the end, an emptied log and a rewritten unsigned
+log all pass `audit-verify`; without `--expect-signer`, so does a log
+re-signed with another key (NKX-AUD-020).
 
 ### Compromised HSM PIN
 
 If the operator's PIN is leaked, an attacker can use the HSM to sign.
 
-**Mitigation:** PINs are zeroed immediately after `C_Login` via
-`sodium_memzero`. `KeyRotationManager` enforces dual-control rotation
-behind `RotationPolicy::require_dual_approval=true`. Beyond that, you
-need your HSM vendor's anti-tamper hardware to refuse extraction.
+**What holds:** the key stays on the token, and the CLI wipes its copies
+of the PIN after `C_Login`.
+
+**What does not:** `NOCTURNE_HSM_PIN` itself stays in the process
+environment, and nothing limits what a PIN holder signs. The CLI has no
+rotation command. `KeyRotationManager` (library code used only by the
+tests) is not two-person control even with
+`RotationPolicy::require_dual_approval=true`: approvers are
+unauthenticated names, the requester may approve its own rotation, the
+new key is generated before any approval, and the `COMPROMISE` trigger
+skips approval (NKX-AUD-022). Rely on the token's own access controls
+and anti-tamper hardware.
 
 ### Side-channel on the HSM device itself
 
@@ -111,9 +140,11 @@ If your HSM has a known DPA / EMA / fault-injection vulnerability,
 Nocturne can't help, it never sees the secret key material.
 
 **Mitigation:** Use a FIPS 140-3 Level 3+ device with documented
-side-channel resistance. The `PKCS11HSM::get_status()` reports
-`fips_mode` so policy code can refuse to start against a non-FIPS
-provider.
+side-channel resistance. Nocturne-KX cannot tell you whether the token
+is one: `PKCS11HSM::get_status().fips_mode` only repeats the
+`require_fips` value the caller passed in (class default `true`; the CLI
+passes `false` unless `NOCTURNE_HSM_FIPS=1`), and nothing queries the
+token or refuses a slot.
 
 ## Out of scope: explicitly NOT defended
 

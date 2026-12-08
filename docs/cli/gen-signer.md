@@ -19,7 +19,7 @@ nocturne-kx gen-signer <outdir> [--sig-type ed25519|hybrid|mldsa]
 
 | Argument     | Default   | Description |
 |--------------|-----------|-------------|
-| `&lt;outdir&gt;`   | required  | Directory the key files are written to. Created if missing. |
+| `<outdir>`   | required  | Directory the key files are written to. Created if missing. |
 | `--sig-type` | `ed25519` | Signature algorithm. See [Signature modes](../pqc/signatures). |
 
 ## Output files
@@ -29,6 +29,10 @@ nocturne-kx gen-signer <outdir> [--sig-type ed25519|hybrid|mldsa]
 | `ed25519`          | `sender_ed25519_pk.bin`, `sender_ed25519_sk.bin`         | 32 B / 64 B         |
 | `hybrid`           | `sender_hybrid_sig_pk.bin`, `sender_hybrid_sig_sk.bin`   | 2624 B / 4960 B     |
 | `mldsa`            | `sender_mldsa87_pk.bin`, `sender_mldsa87_sk.bin`         | 2592 B / 4896 B     |
+
+The secret key file is owner-only from the moment it exists (mode `0600`
+on POSIX, an owner-only ACL on Windows), as with
+[`gen-receiver`](./gen-receiver).
 
 ## Examples
 
@@ -42,17 +46,20 @@ nocturne-kx gen-signer ./keys --sig-type hybrid
 
 ## HSM-backed signing
 
-`gen-signer` produces software-resident keys. For HSM-backed Ed25519,
-use the HSM's own key-generation interface (e.g. `pkcs11-tool` or
-`KeyRotationManager::generate_initial_key`) and reference the result
-via `hsm://token:label` in `encrypt --sign-hsm-uri`.
+`gen-signer` writes raw key files; the secret key is owner-only from
+the moment it exists (mode 0600, or an owner-only ACL on Windows). For HSM-backed
+Ed25519, create the key with the token's own tools (the library's
+`nocturne::hsm::PKCS11HSM::generate_key` also works; the CLI has no
+command for it) and reference it via `hsm://token:label` in
+`encrypt --sign-hsm-uri`.
 
-PQ signatures (`--pqc-sig-type hybrid|mldsa`) are software-only, no
-HSM hardware ships ML-DSA-87 at scale yet.
+PQ signatures (`--pqc-sig-type hybrid|mldsa`) are software-only: the
+CLI reads PQC signing keys from files.
 
 ## Exit codes
 
 | Code | Meaning |
 |------|---------|
 | 0    | Both files written.                                   |
-| 1    | Bad `--sig-type` value, missing `&lt;outdir&gt;`, or filesystem error. |
+| 1    | Missing `<outdir>` (usage is printed) or unknown argument. |
+| 2    | Bad `--sig-type` value or filesystem error.           |

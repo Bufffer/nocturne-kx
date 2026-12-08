@@ -15,7 +15,7 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
     - name: Install dependencies
       run: |
@@ -136,7 +136,7 @@ jobs:
         sanitizer: [address, undefined, thread]
 
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
     - name: Install dependencies
       # clang-19 + libstdc++-14-dev: only this combination compiles
@@ -199,9 +199,9 @@ jobs:
         shell: msys2 {0}
 
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-    - uses: msys2/setup-msys2@v2
+    - uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2.34.0
       with:
         msystem: UCRT64
         update: true
@@ -230,9 +230,11 @@ jobs:
   # cannot stop a bad change.
   fuzzing:
     runs-on: ubuntu-latest
+    env:
+      UBSAN_OPTIONS: print_stacktrace=1
 
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
     - name: Install dependencies
       # See `build-debug` for the clang-19 + libstdc++-14 rationale.
@@ -244,18 +246,20 @@ jobs:
 
     - name: Configure CMake for fuzzing
       run: |
-        # ENABLE_PQC=OFF: the fuzzer doesn't exercise PQC code, and skipping
-        # liboqs cuts a multi-thousand-file build out of the CI loop.
-        # Sanitizer flags are applied at the target level by CMakeLists.txt.
-        cmake -B ${{github.workspace}}/build-fuzz \
+        # ENABLE_PQC=ON: decrypt_packet_kem reaches KEM decapsulation only in
+        # a PQC build. liboqs is built from source without sanitizers; the
+        # sanitizer and libFuzzer flags apply to the fuzz targets only.
+        # Ninja builds in parallel, which keeps the liboqs build short.
+        cmake -B ${{github.workspace}}/build-fuzz -G Ninja \
           -DCMAKE_BUILD_TYPE=Debug \
           -DCMAKE_C_COMPILER=clang-19 \
           -DCMAKE_CXX_COMPILER=clang++-19 \
           -DBUILD_FUZZER=ON \
           -DBUILD_TESTS=OFF \
-          -DENABLE_PQC=OFF
+          -DENABLE_PQC=ON
 
-    - name: Build fuzzer
+    - name: Build fuzzers
+      id: build
       run: cmake --build ${{github.workspace}}/build-fuzz --config Debug
 
     # Two minutes of libFuzzer + ASan/UBSan on the packet parser and
@@ -266,11 +270,62 @@ jobs:
         mkdir -p corpus
         ./nocturne-fuzzer -max_total_time=120 -max_len=4096 -timeout=10 corpus
 
+    # The tests/fuzz harnesses, 45 s each (see the header of each
+    # tests/fuzz/fuzz_*.cpp for its invariants). Each step runs even when an
+    # earlier fuzzer failed, so one crash does not hide another. Crash
+    # inputs land in build-fuzz/crashes/ and are uploaded below; replay one
+    # with `./fuzz-<name> <file>`, or `fuzz-<name>-driver <file>` from a
+    # BUILD_TESTS build without libFuzzer.
+    - name: Fuzz transport frames (parse_frame, Session)
+      if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+      working-directory: ${{github.workspace}}/build-fuzz
+      run: |
+        mkdir -p corpus-frame crashes
+        ./fuzz-frame -max_total_time=45 -max_len=4096 -timeout=10 -print_final_stats=1 \
+          -artifact_prefix=crashes/frame- corpus-frame
+
+    - name: Fuzz handshake (parse_hello1/2/3, both roles, tampering)
+      if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+      working-directory: ${{github.workspace}}/build-fuzz
+      run: |
+        mkdir -p corpus-handshake crashes
+        ./fuzz-handshake -max_total_time=45 -max_len=512 -timeout=10 -print_final_stats=1 \
+          -artifact_prefix=crashes/handshake- corpus-handshake
+
+    - name: Fuzz ReplayDB loading
+      if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+      working-directory: ${{github.workspace}}/build-fuzz
+      run: |
+        mkdir -p corpus-replay-db crashes
+        ./fuzz-replay-db -max_total_time=45 -max_len=4096 -timeout=10 -print_final_stats=1 \
+          -artifact_prefix=crashes/replay-db- corpus-replay-db
+
+    - name: Fuzz decrypt_packet / decrypt_packet_kem
+      if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+      working-directory: ${{github.workspace}}/build-fuzz
+      run: |
+        mkdir -p corpus-decrypt crashes
+        ./fuzz-decrypt -max_total_time=45 -max_len=4096 -timeout=10 -print_final_stats=1 \
+          -artifact_prefix=crashes/decrypt- corpus-decrypt
+
+    - name: Upload fuzzer crash inputs
+      if: failure()
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      with:
+        name: fuzz-crashes
+        path: |
+          ${{github.workspace}}/build-fuzz/crashes/
+          ${{github.workspace}}/build-fuzz/crash-*
+          ${{github.workspace}}/build-fuzz/leak-*
+          ${{github.workspace}}/build-fuzz/timeout-*
+          ${{github.workspace}}/build-fuzz/oom-*
+        if-no-files-found: ignore
+
   security-scan:
     runs-on: ubuntu-latest
 
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
     - name: Install dependencies
       run: |

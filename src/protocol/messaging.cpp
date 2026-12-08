@@ -23,10 +23,11 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <exception>
-#include <iostream>
 #include <optional>
 #include <span>
 #include <string>
@@ -53,7 +54,7 @@ namespace {
 
 /// RAII wiper for a fixed-size secret buffer. Construct it right after a
 /// secret lands in a local; every exit path (success or an early
-/// `return err(...)`) then zeroizes and cache-flushes the buffer. This
+/// `return err(...)`) then zeroizes the buffer. This
 /// replaces the scattered manual wipes that the early error returns used
 /// to skip, so no key material survives a failure path.
 class SecretGuard {
@@ -62,7 +63,6 @@ class SecretGuard {
         : ptr_{ptr}, len_{len} {}
     ~SecretGuard() {
         side_channel::secure_zero_memory(ptr_, len_);
-        side_channel::flush_cache_line(ptr_);
     }
     SecretGuard(const SecretGuard&)            = delete;
     SecretGuard& operator=(const SecretGuard&) = delete;
@@ -73,6 +73,29 @@ class SecretGuard {
     std::uint8_t* ptr_;
     std::size_t   len_;
 };
+
+/// Packet counter for a sender that keeps no replay DB: microseconds since
+/// the Unix epoch (system_clock), raised to the previous value + 1 when the
+/// clock has not moved on. The compare-exchange loop is an atomic max, so
+/// the counters strictly increase across all threads of the process. A
+/// random counter (the old behaviour) let a receiver that enforces
+/// increasing counters accept only about ln(n) of n packets. Across
+/// restarts this relies on the clock never going back; see
+/// EncryptOptions::replay_db.
+[[nodiscard]] std::uint64_t next_clock_counter() noexcept {
+    static std::atomic<std::uint64_t> last{0};
+    const auto since_epoch = std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    const std::uint64_t now = since_epoch > 0 ? static_cast<std::uint64_t>(since_epoch) : 0;
+    // Relaxed suffices: only the value matters, and all read-modify-writes
+    // of one atomic are totally ordered, so no two callers get one value.
+    std::uint64_t prev = last.load(std::memory_order_relaxed);
+    std::uint64_t next = 0;
+    do {
+        next = std::max(now, prev + 1);
+    } while (!last.compare_exchange_weak(prev, next, std::memory_order_relaxed));
+    return next;
+}
 
 /// True when the receiver pinned at least one signer for this call.
 ///
@@ -234,14 +257,14 @@ class ReplayGuard {
             return err(ErrorCode::SignerBindingMismatch,
                        "packet carries no signer binding");
         }
+        // Any gap is accepted, and silently: with clock counters (every
+        // sender without a DB) almost every packet jumps by more than a
+        // millisecond's worth, so a gap warning fired on nearly every packet
+        // and could no longer flag anything.
         const std::uint64_t last = db_->get_scoped(rid_, sender_, session_);
         if (counter <= last) {
             return err(ErrorCode::ReplayDetected,
                        "replay detected: counter too small");
-        }
-        if (counter - last > 1000) {
-            std::cerr << "WARNING: Large counter gap detected: "
-                      << last << " -> " << counter << std::endl;
         }
         return ok();
     }
@@ -298,14 +321,14 @@ Result<Bytes> encrypt_packet(
     p.eph_pk = eph.pk;
 
     if (opts.replay_db != nullptr) {
-        const std::string rid = "tx:" + hexify(receiver_x25519_pk);
-        const std::uint64_t prev = opts.replay_db->get(rid);
-        p.counter = prev + 1;
-        opts.replay_db->set(rid, p.counter);
+        // next_scoped reads, increments and persists under one lock: a get()
+        // then set() pair let two threads sharing the DB send the same counter.
+        // The receiver-only scope is the key the old get()/set() used, so
+        // existing sender DBs continue their sequence.
+        p.counter = opts.replay_db->next_scoped("tx:" + hexify(receiver_x25519_pk),
+                                                std::nullopt, std::nullopt);
     } else {
-        std::uint64_t c{0};
-        randombytes_buf(&c, sizeof(c));
-        p.counter = c;
+        p.counter = next_clock_counter();
     }
 
     if (opts.use_ratchet) {
@@ -326,7 +349,6 @@ Result<Bytes> encrypt_packet(
         // intermediate copy ratchet_mix handed back right after we adopt it.
         *key = *mixed;
         side_channel::secure_zero_memory(mixed->data(), mixed->size());
-        side_channel::flush_cache_line(mixed->data());
     }
 
     p.aad = opts.aad;
@@ -419,7 +441,6 @@ Result<Bytes> decrypt_packet(
         // intermediate copy ratchet_mix handed back right after we adopt it.
         *key = *mixed;
         side_channel::secure_zero_memory(mixed->data(), mixed->size());
-        side_channel::flush_cache_line(mixed->data());
     }
 
     const Bytes associated = aead_associated_data(p);
@@ -492,14 +513,11 @@ Result<Bytes> encrypt_packet_kem(
     p.pqc_kem_ct = std::move(kem_ct.ciphertext);
 
     if (opts.replay_db != nullptr) {
-        const std::string rid = "tx-kem:" + hexify(pk_prefix);
-        const std::uint64_t prev = opts.replay_db->get(rid);
-        p.counter = prev + 1;
-        opts.replay_db->set(rid, p.counter);
+        // Atomic take-next, as in encrypt_packet.
+        p.counter = opts.replay_db->next_scoped("tx-kem:" + hexify(pk_prefix),
+                                                std::nullopt, std::nullopt);
     } else {
-        std::uint64_t c{0};
-        randombytes_buf(&c, sizeof(c));
-        p.counter = c;
+        p.counter = next_clock_counter();
     }
 
     p.aad = opts.aad;

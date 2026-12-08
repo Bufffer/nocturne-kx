@@ -1,8 +1,9 @@
 /// @file audit_logger.hpp
 /// @brief In-process audit logger with BLAKE2b hash chaining, optional
-///        Ed25519 signing per record, optional WORM directory mirror,
-///        and a verify_chain() free function that re-checks integrity
-///        from a JSONL file.
+///        Ed25519 signing per record, an optional mirror directory (each
+///        copy's owner-write bit cleared; not WORM storage), and a
+///        verify_chain() free function that re-checks integrity from a
+///        JSONL file.
 ///
 /// **Scope.** This is the *inline* audit logger the CLI consumes when
 /// `--audit-log <path>` is supplied. It is distinct from the enterprise
@@ -29,8 +30,11 @@
 ///
 /// **Hash chain**: `hash[N] = BLAKE2b-256(prev[N] || u64_le(ts) || u8(sev)
 /// || 0 || cat || 0 || sub || 0 || msg)`. The first record's `prev` is
-/// 32 zero bytes. Tampering with any record breaks the chain at that
-/// line; verify_chain reports the line number.
+/// 32 zero bytes. Changing or removing a record in the middle breaks the
+/// chain at that line; verify_chain reports the line number. Records cut
+/// from the end, an empty file and a rewritten unsigned log are NOT
+/// detected: nothing signs the chain head or the record count
+/// (NKX-AUD-020).
 ///
 /// @par Thread safety
 ///   AuditLogger::log is protected by an internal mutex; concurrent
@@ -46,6 +50,8 @@
 /// @version 1.0.0
 
 #pragma once
+
+#include "../../core/file_io.hpp"
 
 #include <array>
 #include <chrono>
@@ -118,9 +124,10 @@ class AuditLogger {
     ///                    as the chain's anchor record on startup
     ///                    (typically an RFC 3161 TSA token). nullopt →
     ///                    no anchor.
-    /// @param worm_dir    Append-only directory; each record is also
-    ///                    written as a per-file copy with owner-write
-    ///                    bit cleared. nullopt → no WORM mirror.
+    /// @param worm_dir    Mirror directory; each record is also written
+    ///                    as a per-file copy with the owner-write bit
+    ///                    cleared (the owner can restore it, so this is
+    ///                    not write-once). nullopt → no mirror.
     explicit AuditLogger(const std::optional<std::filesystem::path>& path,
                          const std::optional<std::filesystem::path>& key_path,
                          const std::optional<std::filesystem::path>& anchor_file,
@@ -132,14 +139,20 @@ class AuditLogger {
             load_chain_state();
         }
         if (key_path && std::filesystem::exists(*key_path)) {
-            std::ifstream kf{*key_path, std::ios::binary};
-            std::vector<std::uint8_t> kb{(std::istreambuf_iterator<char>(kf)),
-                                          std::istreambuf_iterator<char>()};
-            if (kb.size() == crypto_sign_SECRETKEYBYTES) {
-                std::memcpy(sk_.data(), kb.data(), kb.size());
-                if (crypto_sign_ed25519_sk_to_pk(pk_.data(), sk_.data()) == 0) {
-                    sign_enabled_ = true;
-                }
+            // Straight into sk_ and no further than its size: no other copy
+            // of the key is made, and an oversized or endless file is never
+            // buffered (Review CLI-5 / XC-6). Anything but a readable
+            // 64-byte key leaves the log unsigned, as before.
+            std::size_t n = 0;
+            try {
+                n = nocturne::read_all_into(*key_path, sk_);
+            } catch (const std::exception&) {
+                n = 0;
+            }
+            if (n == sk_.size() && crypto_sign_ed25519_sk_to_pk(pk_.data(), sk_.data()) == 0) {
+                sign_enabled_ = true;
+            } else {
+                sodium_memzero(sk_.data(), sk_.size());
             }
         }
         if (anchor_file) {
@@ -147,6 +160,13 @@ class AuditLogger {
             maybe_anchor_from_file_unlocked(anchor_file);
         }
     }
+
+    // Not copyable or movable (the mutex), so declaring this costs nothing.
+    ~AuditLogger() { sodium_memzero(sk_.data(), sk_.size()); }
+
+    /// The largest anchor file that is read (an RFC 3161 token is a few
+    /// KiB); a larger one is not recorded.
+    static constexpr std::size_t kMaxAnchorBytes = 64 * 1024;
 
     /// @brief Append a record to the JSONL log under the running chain.
     /// @par Thread safety: Locked; safe to call concurrently.
@@ -240,9 +260,7 @@ class AuditLogger {
     {
         if (!anchor_file || !std::filesystem::exists(*anchor_file)) return;
         try {
-            std::ifstream af{*anchor_file, std::ios::binary};
-            std::vector<std::uint8_t> buf{(std::istreambuf_iterator<char>(af)),
-                                            std::istreambuf_iterator<char>()};
+            const auto        buf        = nocturne::read_all(*anchor_file, kMaxAnchorBytes);
             const std::string anchor_hex = hex_from(buf.data(), buf.size());
             append_record_unlocked(Severity::SECURITY, "ANCHOR", "TSA", anchor_hex);
         } catch (...) {

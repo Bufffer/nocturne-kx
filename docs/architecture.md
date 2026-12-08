@@ -19,40 +19,42 @@ which are the only places where all sub-systems meet. Each sub-system
 is a leaf: `KEMInterface::encapsulate` does exactly what its name says,
 returns `Result<T>` on failure, and never touches global state. The
 policy layer (`messaging.cpp`) is the single point that sequences KEM,
-AEAD, signing, replay-DB write, and audit-log entry into a transaction.
+AEAD, signing and the replay-DB update; the counter is committed only
+after the packet authenticates. It writes no audit-log entry.
 
 ## Module map
 
 | Path                                 | Role                                                                              |
 |--------------------------------------|-----------------------------------------------------------------------------------|
-| `nocturne-kx.cpp`                    | CLI dispatch; inline `FileHSM` + `PKCS11HSM` adapters; `encrypt`/`decrypt` flow.   |
-| `src/core/result.hpp` · `error.hpp`  | `Result&lt;T&gt;` + typed `ErrorCode`, wire/SIEM contract; numbers are stable.          |
+| `nocturne-kx.cpp`                    | CLI dispatch: argument parsing, `usage()`, one handler per subcommand.             |
+| `src/hsm/inline/`                    | The CLI's `HSMInterface`, `FileHSM` (key file) and `PKCS11HSM` adapter.            |
+| `src/core/result.hpp` · `error.hpp`  | `Result<T>` + typed `ErrorCode`, wire/SIEM contract; numbers are stable.          |
 | `src/core/byte_span.hpp`             | `BytesView` / `MutableBytesView` (ptr+size collapsed via P6.3).                   |
 | `src/protocol/packet.{hpp,cpp}`      | v4 wire format. Compile-time sanity checks via `static_assert`.                   |
 | `src/protocol/messaging.{hpp,cpp}`   | `encrypt_packet`, `decrypt_packet`, `*_kem` siblings. Single point of policy.     |
-| `src/protocol/{kdf,aead,signing}.hpp`| Tight wrappers over libsodium primitives. All return `Result&lt;T&gt;`.                  |
+| `src/protocol/{kdf,aead,signing}.hpp`| Tight wrappers over libsodium primitives. All return `Result<T>`.                  |
 | `src/pqc/kem/`                       | `KEMInterface` + `KEMFactory` + `HybridKEM` + ML-KEM-1024 wrapper.                  |
 | `src/pqc/sig/`                       | `SignatureScheme` + `SignatureFactory` + `HybridSig` + ML-DSA-87 wrapper.          |
 | `src/hsm/hsm_interface.hpp`          | Enterprise `nocturne::hsm::HSMInterface`: rotation, audit, policy.                |
-| `src/hsm/pkcs11_hsm.hpp`             | Full OASIS PKCS#11 v2.40 `CK_FUNCTION_LIST` (P7.1).                                |
-| `src/security/inline/replay_db.hpp`  | Encrypted, MAC-authenticated, atomic on-disk counter store.                       |
+| `src/hsm/pkcs11_hsm.hpp`             | PKCS#11 v2.40 `CK_FUNCTION_LIST` layout (P7.1); Ed25519 keygen/sign via `CKM_EDDSA`. Tested with SoftHSM2 only. |
+| `src/security/inline/replay_db.hpp`  | Encrypted, MAC-keyed on-disk counter store (temp file + rename, no fsync).        |
 | `src/security/audit_logger.hpp`      | Enterprise audit logger; chain head reproducible via `verify_chain()`.            |
-| `src/security/key_rotation.hpp`      | Dual-control rotation manager; calls `HSMInterface::generate_key`.                |
+| `src/security/key_rotation.hpp`      | Rotation manager (tests only); its two approvals are unauthenticated names, not dual control (NKX-AUD-022). |
 | `src/security/siem_connector.hpp`    | Syslog/CEF/LEEF formatters + UDP/TCP/TLS sinks.                                   |
 | `src/transport.hpp`                  | Frame protocol, `NEGOTIATE/DATA/ACK/NAK/CLOSE` + `MemoryTransport`.               |
 | `src/tcp_tls_transport.hpp`          | OpenSSL TLS 1.3 sibling to `MemoryTransport`; optional mTLS.                       |
 | `src/handshake.hpp`                  | Handshake v2 (SIGMA-I style): identities bound into the transcript, MAC key confirmation; `TrustStore`. |
 | `src/double_ratchet.hpp`             | Signal DR (per-direction chains, MAX_SKIP=1000, transactional decrypt, NDR2 state). |
-| `src/core/side_channel.{hpp,cpp}`    | `secure_zero_memory`, branchless `ct_select`, `clflush`.                           |
+| `src/core/side_channel.{hpp,cpp}`    | `secure_zero_memory` (`sodium_memzero`), `constant_time_compare` (`sodium_memcmp`). |
 
 ## Packet flow, hybrid PQC mode
 
 Sender side:
 
-1. `KEMFactory::create(HYBRID_X25519_MLKEM1024)` → `encapsulate(receiver_pk)` returns 1600 B ciphertext + 32 B shared secret.
-2. `combine_secrets(NOCTURNE_PROTOCOL_VERSION=4)` runs the SP 800-56C R2 KDF over `x25519_ss || mlkem_ss`.
-3. The combined secret keys `aead.hpp`'s XChaCha20-Poly1305 over plaintext + AAD; output carries a 16 B Poly1305 tag.
-4. `SignatureFactory` signs the canonical-bytes head; the resulting signature lives in the packet's trailing block.
+1. `KEMFactory::create(HYBRID_X25519_MLKEM1024)` → `encapsulate(receiver_pk)` returns a 1601 B ciphertext (1 B version, 32 B X25519 ephemeral key, 1568 B ML-KEM ciphertext) + 32 B shared secret.
+2. Inside `encapsulate`, `combine_secrets` computes `BLAKE2b-256(key = "nocturne-hybrid-kem-v1", x25519_ss || mlkem_ss || u32be(pqc::PROTOCOL_VERSION = 4) || "encapsulation")`. This is a project-specific combiner, not the SP 800-56C Rev. 2 KDF, and it does not bind the ciphertexts or public keys (NKX-AUD-008).
+3. The AEAD key is `BLAKE2b-256(key = "nocturne-kem-tx-v4", combined secret)`. XChaCha20-Poly1305 with a fresh random nonce encrypts the plaintext; the associated data covers the header fields, the signer binding, the KEM type and ciphertext, and the caller's AAD. Output carries a 16 B Poly1305 tag.
+4. `SignatureFactory` signs the serialised packet with the signature fields cleared; the resulting signature lives in the packet's trailing block.
 5. `packet.cpp::serialize` writes the v4 wire format. Every step returns `Result<T>`; the first typed error short-circuits the chain.
 
 The receiver runs the dual in reverse: `deserialize` first, then `peek`
@@ -62,9 +64,12 @@ at the flags byte to pick the KEM mode, then `decapsulate` + `decrypt` +
 ## Replay database
 
 On-disk format: `[8B version|MSB=encryption-flag][24B nonce][4B ct_len][AEAD ct]`,
-with the plaintext version as AAD so an attacker can't downgrade an
-encrypted DB to a plain one. Writes go to a `.tmp` file and `rename(2)`
-to provide atomicity even across crashes.
+with the plaintext version as AAD. Writes go to a `.tmp` file that is
+renamed over the DB. There is no `fsync`, and a failed rename falls back
+to delete-then-rename, so a crash can still lose or roll back the DB
+(NKX-AUD-005). A missing DB is refused; an older copy is caught only
+with the `--tpm-counter` file. Nothing locks the DB between processes.
+See [replay protection](./guide/replay).
 
 ## HSM hierarchy
 
@@ -75,12 +80,13 @@ There are **two** `HSMInterface` types and that's not an accident:
   `sign`, `get_public_key`, `has_key`, `generate_random`, `is_healthy`.
 - **Enterprise `nocturne::hsm::HSMInterface`** (in `src/hsm/`).
   The full surface, `generate_key`, `rotate_key`, `delete_key`,
-  `get_audit_trail`, key policy, FIPS reporting.
+  `get_audit_trail` (in memory only), key policy, and a `fips_mode`
+  status field that only repeats what the caller asserted.
 
 The inline `PKCS11HSM` adapter is a thin shim that forwards to the
 enterprise one via env vars (`PKCS11_LIB`, `NOCTURNE_HSM_PIN`,
-`NOCTURNE_HSM_FIPS`). One side handles CLI ergonomics; the other handles
-HSM policy.
+`NOCTURNE_HSM_FIPS`; the last one is a label, not enforced). One side
+handles CLI ergonomics; the other handles HSM policy.
 
 After P7.1 the enterprise `nocturne::hsm::PKCS11HSM` is validated in
 CI against SoftHSM2, see `.github/workflows/cmake.yml` step
@@ -91,26 +97,33 @@ CI against SoftHSM2, see `.github/workflows/cmake.yml` step
 - `KEMInterface` and `SignatureScheme` are stateless and thread-safe.
 - `FileHSM` and `PKCS11HSM` both use a `mutable std::mutex` to serialise
   state mutations; concurrent `sign()` is safe.
-- `ReplayDB` is **not** thread-safe internally, single-writer is
-  enforced at the policy layer. Use one `ReplayDB` per process.
+- `ReplayDB` takes an internal mutex on every call, so threads of one
+  process can share an instance. Nothing coordinates processes: two
+  processes on one DB file lose each other's updates, so use one process
+  per DB.
 - `AuditLogger` is single-writer; multi-writer mode is not supported
   (the chain head is global state).
 
 ## libsodium boundary
 
-> Never roll your own crypto. Every cryptographic operation in
-> Nocturne-KX is either a libsodium call, a liboqs call, or a
-> combination computed by an OASIS/NIST-published combiner.
+> Never roll your own primitives. Every cipher, hash, MAC, signature,
+> KEM and RNG call in Nocturne-KX is a libsodium or liboqs call. The
+> constructions built from them (the hybrid KEM combiner, the packet key
+> schedule and format, the replay DB store, the handshake) are this
+> project's own and have not had an independent review.
 
 In practice that means:
 
 - AEAD: `crypto_aead_xchacha20poly1305_ietf_*`
 - DH: `crypto_kx_*` and `crypto_scalarmult_*`
 - Signatures: `crypto_sign_*` (Ed25519, RFC 8032 deterministic)
-- Hash: `crypto_generichash_*` (BLAKE2b)
-- KDF: `crypto_kdf_hkdf_sha256_*`
+- Hash and KDF: `crypto_generichash_*` (BLAKE2b, keyed with a label per
+  purpose); the handshake also uses `crypto_kdf_derive_from_key`
+- MAC: `crypto_auth` (HMAC-SHA-512-256, handshake key confirmation)
+- Password hashing: `crypto_pwhash` (Argon2id, `NCHSM2` key envelopes)
 - RNG: `randombytes_buf` (and `OQS_randombytes_*` inside liboqs)
-- Memory: `sodium_memzero`, `sodium_memcmp`, `sodium_mlock`
+- Memory: `sodium_memzero`, `sodium_memcmp`, `sodium_malloc`
 
-If a code review ever surfaces a hand-rolled cipher, hash, or constant-time
-comparison in `src/`, treat it as a bug, open an issue.
+If a code review surfaces a hand-rolled cipher, hash or MAC in `src/`,
+treat it as a bug and open an issue. `src/core/side_channel.cpp` only
+wraps `sodium_memcmp` and `sodium_memzero`.

@@ -2,13 +2,17 @@
 //   * every header field is authenticated by the AEAD (even unsigned packets),
 //   * replay counters advance only after authentication,
 //   * replay tracking fails closed without an authenticated sender,
-//   * counters are scoped per pinned sender.
+//   * counters are scoped per pinned sender,
+//   * sender counters never repeat and strictly increase, with or without a DB,
+//   * ReplayDB creation is exclusive and a counter-bound store needs its counter,
+//   * a ReplayDB store has one holder at a time, and every write is crash-safe.
 //
 // These call the production entry points in src/protocol/messaging.cpp.
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
 
+#include "core/file_io.hpp"
 #include "core/flags.hpp"
 #include "core/types.hpp"
 #include "hsm/inline/hsm_interface.hpp"
@@ -21,15 +25,25 @@
 #include "pqc/kem/kem_factory.hpp"
 #endif
 
+#include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <iostream>
 #include <iterator>
+#include <latch>
+#include <limits>
+#include <numeric>
 #include <optional>
+#include <span>
+#include <sstream>
+#include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -70,6 +84,11 @@ class MemSigner final : public HSMInterface {
     Ed25519KeyPair kp_{};
 };
 
+/// The lock file next to a store: "<db>.lock" (ReplayDB::lock_file_path).
+std::filesystem::path lock_path(const std::filesystem::path& db) {
+    return db.string() + ".lock";
+}
+
 /// Temporary ReplayDB backed by a unique file; removed on destruction.
 struct TempReplayDB {
     std::filesystem::path path;
@@ -94,12 +113,161 @@ struct TempReplayDB {
     ~TempReplayDB() {
         db.reset();
         std::error_code ec;
-        std::filesystem::remove(path, ec);
-        std::filesystem::remove(path.string() + ".tmp", ec);
+        std::filesystem::remove_all(path, ec);  // A test may have put a directory there.
+        std::filesystem::remove(lock_path(path), ec);
         std::filesystem::remove(key, ec);
     }
     ReplayDB* get() { return &*db; }
 };
+
+/// Removes the listed files when the scope ends, also after a failed REQUIRE.
+struct RemoveOnExit {
+    std::vector<std::filesystem::path> paths;
+    ~RemoveOnExit() {
+        std::error_code ec;
+        for (const auto& p : paths) std::filesystem::remove(p, ec);
+    }
+};
+
+/// Temporary files that writes of @p target left next to it ("<target>.tmp...").
+std::vector<std::filesystem::path> stray_temp_files(const std::filesystem::path& target) {
+    const std::string                  prefix = target.filename().string() + ".tmp";
+    std::vector<std::filesystem::path> found;
+    for (const auto& entry : std::filesystem::directory_iterator(target.parent_path())) {
+        if (entry.path().filename().string().starts_with(prefix)) found.push_back(entry.path());
+    }
+    return found;
+}
+
+/// Makes every write of the store at @p db fail: its path becomes a
+/// non-empty directory, which no rename replaces. The store's content is
+/// gone from disk until a write succeeds again.
+void block_store_path(const std::filesystem::path& db) {
+    std::filesystem::remove(db);
+    std::filesystem::create_directories(db / "blocker");
+}
+
+/// Writes @p value to an external-counter file in its on-disk format.
+void write_counter(const std::filesystem::path& ctr, std::uint64_t value) {
+    Bytes b;
+    write_u64_le(b, value);
+    write_all(ctr, b);
+}
+
+std::uint64_t read_counter(const std::filesystem::path& ctr) {
+    const Bytes b = read_all(ctr);
+    REQUIRE(b.size() == 8);
+    return read_u64_le(b.data());
+}
+
+/// Captures everything written to std::cerr while it exists.
+class CerrCapture {
+  public:
+    CerrCapture() : old_{std::cerr.rdbuf(captured_.rdbuf())} {}
+    ~CerrCapture() { std::cerr.rdbuf(old_); }
+    CerrCapture(const CerrCapture&)            = delete;
+    CerrCapture& operator=(const CerrCapture&) = delete;
+    [[nodiscard]] std::string text() const { return captured_.str(); }
+
+  private:
+    std::ostringstream captured_;  // Declared first: constructed before old_ is taken.
+    std::streambuf*    old_;
+};
+
+/// True when every element is greater than the one before it.
+bool strictly_increasing(const std::vector<std::uint64_t>& v) {
+    return std::ranges::adjacent_find(v, std::greater_equal<>{}) == v.end();
+}
+
+/// Microseconds since the Unix epoch, the unit of the sender's clock counter.
+std::uint64_t unix_micros() {
+    return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count());
+}
+
+/// Runs @p rounds rounds of @p senders threads that start together, each
+/// encrypting @p per_sender packets with @p encrypt. Requires that nothing
+/// fails, that every sender's own counters increase and that no counter is
+/// sent twice; returns all counters, sorted. Many short rounds, because a
+/// sender race fires mostly while the threads still run in step.
+template <typename Encrypt>
+std::vector<std::uint64_t> counters_from_concurrent_senders(int rounds, int senders, int per_sender,
+                                                            const Encrypt& encrypt) {
+    std::vector<std::uint64_t> all;
+    for (int round = 0; round < rounds; ++round) {
+        CAPTURE(round);
+        std::vector<std::vector<std::uint64_t>> sent(static_cast<std::size_t>(senders));
+        std::atomic<int> failures{0};  // Counted, not asserted: Catch2 assertions are not thread-safe.
+        std::latch       start{senders};
+        {
+            std::vector<std::jthread> threads;
+            threads.reserve(sent.size());
+            for (auto& mine : sent) {
+                threads.emplace_back([&] {
+                    start.arrive_and_wait();
+                    for (int i = 0; i < per_sender; ++i) {
+                        try {
+                            const auto wire = encrypt();
+                            if (!wire) { ++failures; continue; }
+                            const auto packet = deserialize(*wire);
+                            if (!packet) { ++failures; continue; }
+                            mine.push_back(packet->counter);
+                        } catch (...) {
+                            ++failures;
+                        }
+                    }
+                });
+            }
+        }  // The jthreads join here.
+        REQUIRE(failures.load() == 0);
+        for (const auto& mine : sent) {
+            REQUIRE(strictly_increasing(mine));
+            all.insert(all.end(), mine.begin(), mine.end());
+        }
+    }
+    std::ranges::sort(all);
+    REQUIRE(std::ranges::adjacent_find(all) == all.end());
+    return all;
+}
+
+/// 1, 2, ..., n.
+std::vector<std::uint64_t> one_to(std::size_t n) {
+    std::vector<std::uint64_t> v(n);
+    std::iota(v.begin(), v.end(), std::uint64_t{1});
+    return v;
+}
+
+/// Writes a ReplayDB file byte-for-byte as every version before counter
+/// binding did: [u64 version|MSB][24B nonce][u32 ct_len][ct], with
+/// ct = XChaCha20-Poly1305(content, AAD = version) under
+/// BLAKE2b(key = "replaydb-enc", msg = MAC key).
+void write_store_v1(const std::filesystem::path& path, const std::filesystem::path& mac_key_file,
+                    std::uint64_t version, std::string_view content) {
+    Bytes mac_key = read_all(mac_key_file);
+    REQUIRE(mac_key.size() == crypto_generichash_KEYBYTES);
+    std::array<std::uint8_t, crypto_aead_xchacha20poly1305_ietf_KEYBYTES> enc{};
+    static constexpr char kInfo[] = "replaydb-enc";
+    REQUIRE(crypto_generichash(enc.data(), enc.size(), mac_key.data(), mac_key.size(),
+                               reinterpret_cast<const unsigned char*>(kInfo), sizeof(kInfo) - 1) == 0);
+    sodium_memzero(mac_key.data(), mac_key.size());
+    std::array<std::uint8_t, crypto_aead_xchacha20poly1305_ietf_NPUBBYTES> nonce{};
+    randombytes_buf(nonce.data(), nonce.size());
+    Bytes              ct(content.size() + crypto_aead_xchacha20poly1305_ietf_ABYTES);
+    unsigned long long ct_len = 0;
+    const int rc = crypto_aead_xchacha20poly1305_ietf_encrypt(
+        ct.data(), &ct_len, reinterpret_cast<const unsigned char*>(content.data()), content.size(),
+        reinterpret_cast<const unsigned char*>(&version), sizeof(version), nullptr,
+        nonce.data(), enc.data());
+    sodium_memzero(enc.data(), enc.size());
+    REQUIRE(rc == 0);
+    ct.resize(static_cast<std::size_t>(ct_len));
+    Bytes file;
+    write_u64_le(file, version | (1ULL << 63));
+    file.insert(file.end(), nonce.begin(), nonce.end());
+    write_u32_le(file, static_cast<std::uint32_t>(ct.size()));
+    file.insert(file.end(), ct.begin(), ct.end());
+    write_all(path, file);
+}
 
 Packet parse(const Bytes& wire) {
     auto p = deserialize(wire);
@@ -647,20 +815,218 @@ TEST_CASE("packet v4: concurrent decrypts of one packet accept it exactly once",
     }
 }
 
+TEST_CASE("packet v4: concurrent senders never reuse a counter",
+          "[packet][replay][security][regression]") {
+    // With a replay DB the sender read the counter and wrote counter + 1
+    // under two separate locks, so two threads could both read n and both
+    // send n + 1 (or even write back a lower value than another thread had
+    // already sent): the receiver then drops genuine packets as replays.
+    init_once();
+    auto rx = gen_x25519();
+    // The old race showed up in about half of such rounds (8 senders x 8
+    // packets): 12 rounds catch it all but certainly.
+    constexpr int kRounds    = 12;
+    constexpr int kSenders   = 8;
+    constexpr int kPerSender = 8;
+
+    SECTION("sharing a replay DB: every counter from 1 to N exactly once") {
+        TempReplayDB tx_db;
+        const auto all = counters_from_concurrent_senders(kRounds, kSenders, kPerSender, [&] {
+            return encrypt_packet(rx.pk, kPlain, EncryptOptions{.replay_db = tx_db.get()});
+        });
+        REQUIRE(all == one_to(kRounds * kSenders * kPerSender));
+    }
+    SECTION("without a replay DB: the process-wide clock counter") {
+        const auto all = counters_from_concurrent_senders(1, kSenders, kPerSender, [&] {
+            return encrypt_packet(rx.pk, kPlain, EncryptOptions{});
+        });
+        REQUIRE(all.size() == kSenders * kPerSender);
+    }
+}
+
+TEST_CASE("packet v4: without a replay DB the sender's counters strictly increase",
+          "[packet][replay][regression]") {
+    // The sender drew a random 64-bit counter, so a receiver that enforces
+    // increasing counters accepted only about ln(n) of n packets.
+    init_once();
+    auto rx = gen_x25519();
+    constexpr int kPackets = 64;
+
+    SECTION("unsigned packets: microseconds since the Unix epoch, increasing") {
+        const std::uint64_t before = unix_micros();
+        std::vector<std::uint64_t> counters;
+        for (int i = 0; i < kPackets; ++i) {
+            auto wire = encrypt_packet(rx.pk, kPlain, EncryptOptions{.aad = kAad});
+            REQUIRE(wire.has_value());
+            REQUIRE(decrypt_packet(rx.pk, rx.sk, *wire).value() == kPlain);
+            counters.push_back(parse(*wire).counter);
+        }
+        REQUIRE(strictly_increasing(counters));
+        // A receiver's high-water mark takes every one of them.
+        TempReplayDB receiver;
+        for (const std::uint64_t c : counters) {
+            REQUIRE(receiver.get()->advance_scoped("rx", std::string("snd"), std::nullopt, c));
+        }
+        // Never behind the clock, so a restarted sender starts above the
+        // counters its previous run sent (if the clock did not go back).
+        REQUIRE(counters.front() >= before);
+        REQUIRE(counters.back() < unix_micros() + 60'000'000);
+    }
+    SECTION("signed packets to a receiver that tracks replays: all accepted") {
+        MemSigner signer;
+        TempReplayDB rx_db;
+        const DecryptOptions dec{.expected_signer_ed25519_pk = signer.pk(), .replay_db = rx_db.get()};
+        for (int i = 0; i < kPackets; ++i) {
+            CAPTURE(i);
+            const Bytes msg{static_cast<std::uint8_t>(i)};
+            auto wire = encrypt_packet(rx.pk, msg, EncryptOptions{.signer = &signer});
+            REQUIRE(wire.has_value());
+            auto r = decrypt_packet(rx.pk, rx.sk, *wire, dec);
+            REQUIRE(r.has_value());
+            REQUIRE(*r == msg);
+        }
+    }
+}
+
+TEST_CASE("packet v4: a tracking receiver prints nothing for clock counters",
+          "[packet][replay][regression]") {
+    // Review RC-7 / XC-7: the receiver wrote "WARNING: Large counter gap
+    // detected" to std::cerr whenever a counter jumped by more than 1000.
+    // With clock counters (microseconds since the epoch: every sender
+    // without a DB) that was the first packet of every scope and every
+    // packet sent 1 ms or more after the previous one, so library code
+    // printed it on almost every packet and it flagged nothing.
+    init_once();
+    auto         rx = gen_x25519();
+    MemSigner    signer;
+    TempReplayDB rx_db;
+    const DecryptOptions dec{.expected_signer_ed25519_pk = signer.pk(), .replay_db = rx_db.get()};
+    const CerrCapture    cerr;
+    for (int i = 0; i < 3; ++i) {
+        CAPTURE(i);
+        auto wire = encrypt_packet(rx.pk, kPlain, EncryptOptions{.signer = &signer});
+        REQUIRE(wire.has_value());
+        REQUIRE(decrypt_packet(rx.pk, rx.sk, *wire, dec).has_value());
+        std::this_thread::sleep_for(std::chrono::milliseconds{2});  // A gap of over 1000 µs.
+    }
+    REQUIRE(cerr.text().empty());
+}
+
 TEST_CASE("ReplayDB: a failed persist rolls the counter back", "[replay]") {
     init_once();
     TempReplayDB t;
     REQUIRE(t.get()->advance_scoped("rx", std::nullopt, std::nullopt, 5));
-    // Make persist_unlocked() fail: its temp file path is now a directory.
-    const std::filesystem::path tmp = t.path.string() + ".tmp";
-    std::filesystem::create_directory(tmp);
+    block_store_path(t.path);
     REQUIRE_THROWS(t.get()->advance_scoped("rx", std::nullopt, std::nullopt, 9));
     REQUIRE(t.get()->get_scoped("rx", std::nullopt, std::nullopt) == 5);
     REQUIRE_THROWS(t.get()->advance_scoped("rx", std::string("new"), std::nullopt, 1));
     REQUIRE(t.get()->get_scoped("rx", std::string("new"), std::nullopt) == 0);
-    std::filesystem::remove(tmp);
+    REQUIRE(stray_temp_files(t.path).empty());  // The failed writes cleaned up after themselves.
+    std::filesystem::remove_all(t.path);
     REQUIRE(t.get()->advance_scoped("rx", std::nullopt, std::nullopt, 9));
     REQUIRE(t.get()->get_scoped("rx", std::nullopt, std::nullopt) == 9);
+    t.db.reset();
+    t.db.emplace(t.path, t.key);
+    REQUIRE(t.get()->get_scoped("rx", std::nullopt, std::nullopt) == 9);
+    REQUIRE(t.get()->get_scoped("rx", std::string("new"), std::nullopt) == 0);
+}
+
+TEST_CASE("ReplayDB: a second holder of the store waits, then is refused",
+          "[replay][security][regression]") {
+    // Review RC-1 / NKX-AUD-005: nothing kept two processes, or two objects,
+    // off one store. Both loaded the same counters, so both accepted the
+    // same packet, and each write discarded the other's updates. The lock
+    // belongs to the open file, so a second object in this process stands
+    // in for a second process.
+    init_once();
+    using Catch::Matchers::ContainsSubstring;
+    TempReplayDB t;
+    REQUIRE(t.get()->advance_scoped("rx", std::string("snd"), std::nullopt, 5));
+
+    const auto started = std::chrono::steady_clock::now();
+    REQUIRE_THROWS_WITH(ReplayDB(t.path, t.key), ContainsSubstring("in use by another process"));
+    CHECK(std::chrono::steady_clock::now() - started >= std::chrono::seconds{4});  // It waited.
+    CHECK(std::filesystem::exists(lock_path(t.path)));
+    // The holder is unaffected, and still the only writer.
+    REQUIRE(t.get()->advance_scoped("rx", std::string("snd"), std::nullopt, 6));
+
+    // A holder that lets go within the wait hands the store over.
+    t.db.reset();
+    std::atomic<bool> holder_failed{false};
+    std::latch        held{1};
+    std::jthread      holder{[&] {
+        std::optional<ReplayDB> mine;
+        try {
+            mine.emplace(t.path, t.key);
+        } catch (...) {
+            holder_failed = true;
+        }
+        held.count_down();
+        std::this_thread::sleep_for(std::chrono::milliseconds{300});
+    }};  // `mine`, and with it the lock, goes when the thread ends.
+    held.wait();
+    REQUIRE_FALSE(holder_failed.load());
+    const auto waited_from = std::chrono::steady_clock::now();
+    t.db.emplace(t.path, t.key);
+    CHECK(std::chrono::steady_clock::now() - waited_from >= std::chrono::milliseconds{150});
+    REQUIRE(t.get()->get_scoped("rx", std::string("snd"), std::nullopt) == 6);
+}
+
+TEST_CASE("ReplayDB: a foreign file at the old fixed temp path cannot hurt the store",
+          "[replay][security][regression]") {
+    // Review RC-1: every write went through the fixed "<db>.tmp". When the
+    // rename failed (on Windows whenever another handle had "<db>.tmp"
+    // open), a fallback deleted the live store and renamed again, so a
+    // second failure left no store at all. Each write now uses a file of its
+    // own and never touches "<db>.tmp".
+    init_once();
+    TempReplayDB t;
+    REQUIRE(t.get()->advance_scoped("rx", std::string("snd"), std::nullopt, 5));
+    const std::filesystem::path old_tmp = t.path.string() + ".tmp";
+    const RemoveOnExit          cleanup{{old_tmp}};
+    {
+        std::ofstream other{old_tmp, std::ios::binary};  // Held open by "another writer".
+        REQUIRE(other.good());
+        REQUIRE(t.get()->advance_scoped("rx", std::string("snd"), std::nullopt, 6));
+        REQUIRE(std::filesystem::exists(t.path));
+    }
+    t.db.reset();
+    t.db.emplace(t.path, t.key);
+    REQUIRE(t.get()->get_scoped("rx", std::string("snd"), std::nullopt) == 6);
+    const auto strays = stray_temp_files(t.path);  // Only the foreign file itself.
+    REQUIRE(strays.size() == 1);
+    REQUIRE(strays.front().filename() == old_tmp.filename());
+}
+
+TEST_CASE("ReplayDB: the external counter is never lowered", "[replay][security][regression]") {
+    // Review RC-1: interleaved writers lowered the counter (3 -> 2), so an
+    // older copy of the store passed the rollback check again. A counter
+    // ahead of the open store was raised by someone else; the write is
+    // refused before the store changes.
+    init_once();
+    using Catch::Matchers::ContainsSubstring;
+    TempReplayDB t;
+    t.db.reset();
+    std::filesystem::remove(t.path);
+    const std::filesystem::path ctr = t.path.string() + ".ctr";
+    const RemoveOnExit          cleanup{{ctr}};
+    {
+        ReplayDB db(t.path, t.key, ctr, ReplayDbOpen::CreateNew);
+        REQUIRE(db.advance_scoped("rx", std::string("snd"), std::nullopt, 1));
+        REQUIRE(db.advance_scoped("rx", std::string("snd"), std::nullopt, 2));
+    }
+    REQUIRE(read_counter(ctr) == 3);
+    const Bytes before = read_all(t.path);
+
+    ReplayDB db(t.path, t.key, ctr);
+    write_counter(ctr, 10);  // Raised behind the open store's back.
+    REQUIRE_THROWS_WITH(db.advance_scoped("rx", std::string("snd"), std::nullopt, 3),
+                        ContainsSubstring("ahead"));
+    CHECK(read_counter(ctr) == 10);
+    CHECK(read_all(t.path) == before);  // Refused before the store changed.
+    CHECK(db.get_scoped("rx", std::string("snd"), std::nullopt) == 2);
+    CHECK(stray_temp_files(t.path).empty());
+    CHECK(stray_temp_files(ctr).empty());
 }
 
 TEST_CASE("ReplayDB: advance_scoped is strictly monotonic and persistent", "[replay]") {
@@ -776,6 +1142,125 @@ TEST_CASE("ReplayDB: CreateNew refuses to overwrite; a missing MAC key file is a
                         Catch::Matchers::ContainsSubstring("MAC key file not found"));
 }
 
+TEST_CASE("ReplayDB: the MAC key file must hold exactly the key", "[replay][security]") {
+    // The key is read straight into its own storage, and never more than
+    // one byte past it, whatever the file is.
+    init_once();
+    using Catch::Matchers::ContainsSubstring;
+    TempReplayDB t;
+    t.db.reset();
+    const Bytes                 key   = read_all(t.key);
+    const std::filesystem::path other = t.key.string() + ".alt";
+    const RemoveOnExit          cleanup{{other}};
+    for (const std::size_t size : {std::size_t{0}, std::size_t{31}, std::size_t{33}, std::size_t{1} << 20}) {
+        CAPTURE(size);
+        Bytes bytes = key;
+        bytes.resize(size, 0x5A);
+        write_all(other, bytes);
+        REQUIRE_THROWS_WITH(ReplayDB(t.path, other), ContainsSubstring("mac key size mismatch"));
+    }
+#ifndef _WIN32
+    // An endless device: read_all() grew its buffer until memory ran out (CLI-5).
+    REQUIRE_THROWS_WITH(ReplayDB(t.path, std::filesystem::path{"/dev/zero"}),
+                        ContainsSubstring("mac key size mismatch"));
+#endif
+    write_all(other, key);
+    REQUIRE_NOTHROW(ReplayDB(t.path, other));
+}
+
+TEST_CASE("ReplayDB: oversized store and counter files are refused before they are read",
+          "[replay][security][regression]") {
+    // CLI-5 / XC-6: the store and the counter file went through the
+    // uncapped read_all(), which reads a huge file whole and a pipe or a
+    // device until memory runs out. A counter file holds exactly 8 bytes,
+    // and a store never more than its documented 64 MiB, which no write may
+    // exceed either.
+    init_once();
+    using Catch::Matchers::ContainsSubstring;
+    constexpr std::uintmax_t kStoreCap = std::uintmax_t{64} * 1024 * 1024;  // ReplayDB::kMaxFileBytes
+    TempReplayDB t;
+    t.db.reset();
+    std::filesystem::remove(t.path);
+    const std::filesystem::path ctr = t.path.string() + ".ctr";
+    const RemoveOnExit          cleanup{{ctr}};
+    { const ReplayDB created(t.path, t.key, ctr, ReplayDbOpen::CreateNew); }
+    const Bytes store = read_all(t.path);
+
+    SECTION("a counter file longer than 8 bytes") {
+        Bytes longer = read_all(ctr);
+        longer.push_back(0);
+        write_all(ctr, longer);
+        REQUIRE_THROWS_WITH(ReplayDB(t.path, t.key, ctr), ContainsSubstring("8-byte limit"));
+    }
+    SECTION("a counter file shorter than 8 bytes") {
+        write_all(ctr, Bytes(7, 0));
+        REQUIRE_THROWS_WITH(ReplayDB(t.path, t.key, ctr), ContainsSubstring("corrupted"));
+    }
+    SECTION("a store file over the cap") {
+        std::filesystem::resize_file(t.path, kStoreCap + 1);
+        REQUIRE_THROWS_WITH(ReplayDB(t.path, t.key, ctr), ContainsSubstring("limit"));
+        write_all(t.path, store);
+        REQUIRE_NOTHROW(ReplayDB(t.path, t.key, ctr));
+    }
+    SECTION("a write that would take the store over the cap") {
+        ReplayDB          db(t.path, t.key, ctr);
+        const std::string huge(static_cast<std::size_t>(kStoreCap), 'a');
+        REQUIRE_THROWS_WITH(db.advance_scoped("rx", std::string("snd"), huge, 1),
+                            ContainsSubstring("limit"));
+        CHECK(read_all(t.path) == store);
+        REQUIRE(db.advance_scoped("rx", std::string("snd"), std::nullopt, 1));
+    }
+}
+
+TEST_CASE("ReplayDB: a refused open leaves no copy of the MAC or encryption key behind",
+          "[replay][security][regression]") {
+    // Review RC-3 / XC-4: the keys were plain std::array members that only
+    // ~ReplayDB wiped, and no destructor runs for an object whose
+    // constructor throws. Every refused open (CreateNew on an existing
+    // store, a counter-bound store without its counter, a MAC failure, ...)
+    // left both keys in the storage the object was built in: here an
+    // std::optional, as in the CLI.
+    init_once();
+    using Catch::Matchers::ContainsSubstring;
+    TempReplayDB t;
+    t.db.reset();
+    const Bytes mac = read_all(t.key);
+    REQUIRE(mac.size() == crypto_generichash_KEYBYTES);
+    std::array<std::uint8_t, crypto_aead_xchacha20poly1305_ietf_KEYBYTES> enc{};
+    static constexpr char kInfo[] = "replaydb-enc";
+    REQUIRE(crypto_generichash(enc.data(), enc.size(), mac.data(), mac.size(),
+                               reinterpret_cast<const unsigned char*>(kInfo), sizeof(kInfo) - 1) == 0);
+
+    std::optional<ReplayDB> slot;
+    // True when the bytes of `slot` contain `secret` anywhere.
+    const auto slot_holds = [&slot](std::span<const std::uint8_t> secret) {
+        const auto* first = reinterpret_cast<const std::uint8_t*>(&slot);
+        const Bytes bytes(first, first + sizeof(slot));
+        return !std::ranges::search(bytes, secret).empty();
+    };
+
+    // The scan finds the keys while an object holds them.
+    slot.emplace(t.path, t.key);
+    REQUIRE(slot_holds(mac));
+    REQUIRE(slot_holds(enc));
+    slot.reset();
+    REQUIRE_FALSE(slot_holds(mac));
+    REQUIRE_FALSE(slot_holds(enc));
+
+    REQUIRE_THROWS_WITH(slot.emplace(t.path, t.key, std::nullopt, ReplayDbOpen::CreateNew),
+                        ContainsSubstring("already exists"));
+    CHECK_FALSE(slot_holds(mac));
+    CHECK_FALSE(slot_holds(enc));
+
+    std::filesystem::remove(t.path);
+    const std::filesystem::path ctr = t.path.string() + ".ctr";
+    const RemoveOnExit          cleanup{{ctr}};
+    { const ReplayDB bound(t.path, t.key, ctr, ReplayDbOpen::CreateNew); }
+    REQUIRE_THROWS_WITH(slot.emplace(t.path, t.key), ContainsSubstring("bound"));
+    CHECK_FALSE(slot_holds(mac));
+    CHECK_FALSE(slot_holds(enc));
+}
+
 TEST_CASE("ReplayDB: with an external counter a deleted store cannot be recreated",
           "[replay][security][regression]") {
     init_once();
@@ -791,6 +1276,7 @@ TEST_CASE("ReplayDB: with an external counter a deleted store cannot be recreate
     CHECK_THROWS_WITH(ReplayDB(t.path, t.key, ctr), Catch::Matchers::ContainsSubstring("not found"));
     CHECK_THROWS_WITH(ReplayDB(t.path, t.key, ctr, ReplayDbOpen::CreateNew),
                       Catch::Matchers::ContainsSubstring("rollback"));
+    CHECK_FALSE(std::filesystem::exists(t.path));  // The refused creation left nothing behind.
     std::filesystem::remove(ctr);
 }
 
@@ -805,6 +1291,317 @@ TEST_CASE("ReplayDB: a failed external-counter write fails the operation",
     const auto unwritable = std::filesystem::path(t.path.string() + ".nodir") / "ctr.bin";
     REQUIRE_THROWS_WITH(ReplayDB(t.path, t.key, unwritable, ReplayDbOpen::CreateNew),
                         Catch::Matchers::ContainsSubstring("counter"));
+    // The failed creation leaves no store behind. It used to leave one, so a
+    // retry after fixing the counter path failed with "already exists".
+    REQUIRE_FALSE(std::filesystem::exists(t.path));
+    REQUIRE(stray_temp_files(t.path).empty());
+}
+
+TEST_CASE("ReplayDB: CreateNew never exposes an empty or partial store",
+          "[replay][security][regression]") {
+    // Review RC-4: CreateNew claimed the final path with O_EXCL and filled
+    // it only at the end, after writing the external counter. A crash, kill
+    // or power cut in between left an empty file there, which then blocked
+    // both opening ("db too small or corrupted") and re-initialising
+    // ("already exists") until someone deleted it by hand. An observer that
+    // polls the path stands in for the crash: whatever it sees is what a
+    // crash at that moment would leave behind.
+    init_once();
+    for (int round = 0; round < 20; ++round) {
+        CAPTURE(round);
+        TempReplayDB t;
+        t.db.reset();
+        std::filesystem::remove(t.path);
+        const std::filesystem::path ctr = t.path.string() + ".ctr";
+        const RemoveOnExit          cleanup{{ctr}};
+
+        std::atomic<bool> done{false};
+        std::uintmax_t    smallest = std::numeric_limits<std::uintmax_t>::max();  // Observer only, until join.
+        std::latch        polling{1};
+        std::jthread      observer{[&] {
+            polling.count_down();
+            while (!done.load()) {
+                std::error_code      ec;
+                const std::uintmax_t size = std::filesystem::file_size(t.path, ec);
+                if (!ec) smallest = std::min(smallest, size);
+            }
+        }};
+        polling.wait();
+        { const ReplayDB created(t.path, t.key, ctr, ReplayDbOpen::CreateNew); }
+        done = true;
+        observer.join();
+        REQUIRE(smallest >= std::filesystem::file_size(t.path));
+        REQUIRE(stray_temp_files(t.path).empty());
+    }
+
+    // All that a crash can leave behind now is a temporary file, which
+    // blocks nothing.
+    TempReplayDB t;
+    t.db.reset();
+    std::filesystem::remove(t.path);
+    const std::filesystem::path stray = t.path.string() + ".tmp-0123456789abcdef";
+    const RemoveOnExit          cleanup{{stray}};
+    write_all(stray, Bytes(40, 0xAB));
+    REQUIRE_NOTHROW(ReplayDB(t.path, t.key, std::nullopt, ReplayDbOpen::CreateNew));
+    REQUIRE_NOTHROW(ReplayDB(t.path, t.key));
+}
+
+TEST_CASE("ReplayDB: next_scoped hands out each value once and rolls back on failure",
+          "[replay]") {
+    init_once();
+    TempReplayDB t;
+    ReplayDB& db = *t.get();
+    REQUIRE(db.next_scoped("tx", std::nullopt, std::nullopt) == 1);
+    REQUIRE(db.next_scoped("tx", std::nullopt, std::nullopt) == 2);
+    REQUIRE(db.next_scoped("tx", std::string("snd"), std::nullopt) == 1);  // Independent scope.
+    // The receiver-only scope is the key get()/set() use, so sender DBs
+    // written by the old get-then-set code continue their sequence.
+    REQUIRE(db.get("tx") == 2);
+
+    block_store_path(t.path);
+    REQUIRE_THROWS(db.next_scoped("tx", std::nullopt, std::nullopt));
+    REQUIRE_THROWS(db.next_scoped("new", std::nullopt, std::nullopt));
+    std::filesystem::remove_all(t.path);
+    REQUIRE(db.get("tx") == 2);
+    REQUIRE(db.get("new") == 0);
+    REQUIRE(db.next_scoped("tx", std::nullopt, std::nullopt) == 3);
+
+    // An exhausted scope is refused instead of wrapping to 0.
+    db.set("max", UINT64_MAX);
+    REQUIRE_THROWS_AS(db.next_scoped("max", std::nullopt, std::nullopt), std::overflow_error);
+    REQUIRE(db.get("max") == UINT64_MAX);
+
+    t.db.reset();
+    t.db.emplace(t.path, t.key);
+    REQUIRE(t.get()->next_scoped("tx", std::nullopt, std::nullopt) == 4);
+}
+
+TEST_CASE("ReplayDB: a counter-bound store refuses to open without its counter",
+          "[replay][security][regression]") {
+    // A store created with an external counter could be reopened without
+    // one, which silently switched rollback detection off: restore an older
+    // copy, leave out --tpm-counter, and old packets were accepted again.
+    init_once();
+    using Catch::Matchers::ContainsSubstring;
+    TempReplayDB t;
+    t.db.reset();
+    std::filesystem::remove(t.path);
+    const std::filesystem::path ctr    = t.path.string() + ".ctr";
+    const std::filesystem::path backup = t.path.string() + ".ctr.bak";
+    const RemoveOnExit cleanup{{ctr, backup}};
+    {
+        ReplayDB db(t.path, t.key, ctr, ReplayDbOpen::CreateNew);
+        REQUIRE(db.advance_scoped("rx", std::string("snd"), std::nullopt, 3));
+    }
+
+    SECTION("no counter path") {
+        REQUIRE_THROWS_WITH(ReplayDB(t.path, t.key),
+                            ContainsSubstring("bound to an external monotonic counter"));
+    }
+    SECTION("counter file deleted") {
+        std::filesystem::rename(ctr, backup);
+        REQUIRE_THROWS_WITH(ReplayDB(t.path, t.key, ctr), ContainsSubstring("counter file is missing"));
+        std::filesystem::rename(backup, ctr);
+        REQUIRE_NOTHROW(ReplayDB(t.path, t.key, ctr));
+    }
+    SECTION("an older copy restored: caught with the counter, refused without it") {
+        const Bytes older = read_all(t.path);
+        {
+            ReplayDB db(t.path, t.key, ctr);
+            REQUIRE(db.advance_scoped("rx", std::string("snd"), std::nullopt, 10));
+        }
+        write_all(t.path, older);
+        REQUIRE_THROWS_WITH(ReplayDB(t.path, t.key, ctr), ContainsSubstring("rollback"));
+        REQUIRE_THROWS_WITH(ReplayDB(t.path, t.key), ContainsSubstring("bound"));
+    }
+    SECTION("with its counter it opens, and stays bound across writes") {
+        {
+            ReplayDB db(t.path, t.key, ctr);
+            REQUIRE(db.get_scoped("rx", std::string("snd"), std::nullopt) == 3);
+            REQUIRE(db.advance_scoped("rx", std::string("snd"), std::nullopt, 4));
+        }
+        REQUIRE_THROWS_WITH(ReplayDB(t.path, t.key), ContainsSubstring("bound"));
+    }
+    SECTION("an unbound store is bound by its first write with a counter") {
+        TempReplayDB u;  // Created without a counter: opens without one, as before.
+        u.db.reset();
+        const std::filesystem::path uctr = u.path.string() + ".ctr";
+        const RemoveOnExit ucleanup{{uctr}};
+        REQUIRE_NOTHROW(ReplayDB(u.path, u.key));
+        write_counter(uctr, 0);  // An existing store never gets its counter file made for it.
+        REQUIRE_NOTHROW(ReplayDB(u.path, u.key, uctr));  // Opening alone writes nothing.
+        REQUIRE_NOTHROW(ReplayDB(u.path, u.key));
+        {
+            ReplayDB db(u.path, u.key, uctr);
+            REQUIRE(db.advance_scoped("rx", std::string("snd"), std::nullopt, 1));
+        }
+        REQUIRE(read_counter(uctr) == 2);  // Created as version 1, written once.
+        REQUIRE_THROWS_WITH(ReplayDB(u.path, u.key), ContainsSubstring("bound"));
+        REQUIRE_NOTHROW(ReplayDB(u.path, u.key, uctr));
+    }
+}
+
+TEST_CASE("ReplayDB: a configured counter whose file is missing is refused, never re-created",
+          "[replay][security][regression]") {
+    // Review RC-2 / XC-3: with a counter path set but its file missing, the
+    // version check was skipped, an unbound store opened, and its next
+    // write re-created the counter at the store's own version. So a copy
+    // from before the binding, restored with the counter file deleted,
+    // opened, accepted old packets again and reset the counter to its own
+    // older version.
+    init_once();
+    using Catch::Matchers::ContainsSubstring;
+    TempReplayDB t;  // Unbound, version 1.
+    REQUIRE(t.get()->advance_scoped("rx", std::string("snd"), std::nullopt, 5));
+    t.db.reset();
+    const Bytes                 unbound_copy = read_all(t.path);  // A backup from before the counter.
+    const std::filesystem::path ctr          = t.path.string() + ".ctr";
+    const RemoveOnExit          cleanup{{ctr}};
+
+    REQUIRE_THROWS_WITH(ReplayDB(t.path, t.key, ctr), ContainsSubstring("counter file is missing"));
+    REQUIRE_FALSE(std::filesystem::exists(ctr));
+
+    write_counter(ctr, 0);
+    {
+        ReplayDB db(t.path, t.key, ctr);
+        REQUIRE(db.advance_scoped("rx", std::string("snd"), std::nullopt, 9));  // Binds the store.
+    }
+    REQUIRE(read_counter(ctr) == 3);
+    const Bytes bound_copy = read_all(t.path);
+
+    SECTION("a pre-binding copy restored, the counter file deleted") {
+        write_all(t.path, unbound_copy);
+        std::filesystem::remove(ctr);
+        REQUIRE_THROWS_WITH(ReplayDB(t.path, t.key, ctr), ContainsSubstring("counter file is missing"));
+        REQUIRE_FALSE(std::filesystem::exists(ctr));
+        REQUIRE(read_all(t.path) == unbound_copy);
+    }
+    SECTION("the counter file deleted while the store is open") {
+        ReplayDB db(t.path, t.key, ctr);
+        std::filesystem::remove(ctr);
+        REQUIRE_THROWS_WITH(db.advance_scoped("rx", std::string("snd"), std::nullopt, 10),
+                            ContainsSubstring("counter file is missing"));
+        REQUIRE_FALSE(std::filesystem::exists(ctr));
+        REQUIRE(read_all(t.path) == bound_copy);
+        REQUIRE(db.get_scoped("rx", std::string("snd"), std::nullopt) == 9);
+    }
+}
+
+TEST_CASE("ReplayDB: stores without metadata open as before; unknown metadata is refused",
+          "[replay][compat]") {
+    init_once();
+    using Catch::Matchers::ContainsSubstring;
+    TempReplayDB t;
+    t.db.reset();
+    // A store as every earlier version wrote it: counter lines only.
+    write_store_v1(t.path, t.key, 5, "rx=peer&snd=-&sid=-:9\n");
+    {
+        ReplayDB db(t.path, t.key);  // No counter path needed.
+        REQUIRE(db.get("peer") == 9);
+    }
+    // The binding is a line of the authenticated content.
+    write_store_v1(t.path, t.key, 5, "#counter-bound:1\nrx=peer&snd=-&sid=-:9\n");
+    REQUIRE_THROWS_WITH(ReplayDB(t.path, t.key), ContainsSubstring("bound"));
+    // Metadata this version does not understand is refused, not skipped,
+    // also a flag without a value (Review RC-8: a line without ':' was
+    // dropped before the metadata check saw it).
+    for (const std::string meta : {"#counter-bound:2\n", "#future-flag:1\n", "#require-tpm\n",
+                                   "#counter-bound\n", "#\n"}) {
+        CAPTURE(meta);
+        write_store_v1(t.path, t.key, 5, meta + "rx=peer&snd=-&sid=-:9\n");
+        REQUIRE_THROWS_WITH(ReplayDB(t.path, t.key), ContainsSubstring("unsupported metadata"));
+    }
+}
+
+TEST_CASE("ReplayDB: scope keys cannot inject store lines", "[replay][security][regression]") {
+    // Review RC-6: the store is one "key:counter" line per scope, and key
+    // parts were written as given. A newline in any part injected lines: a
+    // '#' line made every later open fail with "unsupported metadata", and
+    // a counter line for another scope could reset that scope's counter.
+    init_once();
+    TempReplayDB t;
+    ReplayDB&    db = *t.get();
+    REQUIRE(db.advance_scoped("rx", std::string("snd"), std::nullopt, 3));
+    const Bytes before = read_all(t.path);
+    const std::vector<std::string> bad = {
+        "s\n#x", "s\r", std::string("s\0x", 3), "x\nrx=rx&snd=snd&sid=-:0\nrx=z", "\n"};
+    for (const std::string& b : bad) {
+        CAPTURE(b);
+        CHECK_THROWS_AS(db.advance_scoped("rx", std::string("snd"), b, 5), std::invalid_argument);
+        CHECK_THROWS_AS(db.advance_scoped("rx", b, std::nullopt, 5), std::invalid_argument);
+        CHECK_THROWS_AS(db.advance_scoped(b, std::nullopt, std::nullopt, 5), std::invalid_argument);
+        CHECK_THROWS_AS(db.next_scoped(b, std::nullopt, std::nullopt), std::invalid_argument);
+        CHECK_THROWS_AS(db.set_scoped("rx", b, std::nullopt, 5), std::invalid_argument);
+        CHECK_THROWS_AS(db.set(b, 5), std::invalid_argument);
+        CHECK_THROWS_AS(db.get_scoped("rx", std::nullopt, b), std::invalid_argument);
+        CHECK_THROWS_AS(db.get(b), std::invalid_argument);
+    }
+    CHECK(read_all(t.path) == before);  // Nothing was written.
+    t.db.reset();
+    t.db.emplace(t.path, t.key);  // The store still opens, unchanged.
+    REQUIRE(t.get()->get_scoped("rx", std::string("snd"), std::nullopt) == 3);
+    REQUIRE(t.get()->advance_scoped("rx", std::string("snd"), std::string("h:73"), 1));  // Hex is fine.
+}
+
+TEST_CASE("ReplayDB: CreateNew loses cleanly against an existing file",
+          "[replay][security][regression]") {
+    // CreateNew checked exists() and wrote the file later, so creators racing
+    // on one path could all "succeed", each replacing the store before it.
+    init_once();
+    using Catch::Matchers::ContainsSubstring;
+
+    SECTION("an existing store is left untouched") {
+        TempReplayDB t;
+        REQUIRE(t.get()->advance_scoped("rx", std::string("snd"), std::nullopt, 7));
+        t.db.reset();
+        const Bytes before = read_all(t.path);
+        REQUIRE_THROWS_WITH(ReplayDB(t.path, t.key, std::nullopt, ReplayDbOpen::CreateNew),
+                            ContainsSubstring("already exists"));
+        REQUIRE(read_all(t.path) == before);
+        REQUIRE(stray_temp_files(t.path).empty());
+        REQUIRE(ReplayDB(t.path, t.key).get_scoped("rx", std::string("snd"), std::nullopt) == 7);
+    }
+    SECTION("of many racing creators exactly one wins") {
+        constexpr int kCreators = 8;
+        constexpr int kRounds   = 10;
+        // Each creator has its own MAC key, so the store on disk shows who won.
+        std::array<TempReplayDB, kCreators> creators;
+        for (int round = 0; round < kRounds; ++round) {
+            CAPTURE(round);
+            TempReplayDB target;  // A fresh path, removed again on scope exit.
+            target.db.reset();
+            std::filesystem::remove(target.path);
+
+            std::array<bool, kCreators>        won{};
+            std::array<std::string, kCreators> errors;
+            std::latch                         start{kCreators};
+            {
+                std::vector<std::jthread> threads;
+                for (std::size_t i = 0; i < kCreators; ++i) {
+                    threads.emplace_back([&, i] {
+                        start.arrive_and_wait();
+                        try {
+                            const ReplayDB db(target.path, creators[i].key, std::nullopt,
+                                              ReplayDbOpen::CreateNew);
+                            won[i] = true;
+                        } catch (const std::exception& e) {
+                            errors[i] = e.what();
+                        }
+                    });
+                }
+            }
+            REQUIRE(std::ranges::count(won, true) == 1);
+            const auto winner = static_cast<std::size_t>(std::ranges::find(won, true) - won.begin());
+            for (std::size_t i = 0; i < kCreators; ++i) {
+                if (i == winner) continue;
+                CAPTURE(i);
+                CHECK_THAT(errors[i], ContainsSubstring("already exists"));
+                CHECK_THROWS(ReplayDB(target.path, creators[i].key));  // Not this creator's store.
+            }
+            REQUIRE_NOTHROW(ReplayDB(target.path, creators[winner].key));
+            REQUIRE(stray_temp_files(target.path).empty());
+        }
+    }
 }
 
 TEST_CASE("encrypt refuses what decrypt would reject: payload and AAD caps",
@@ -909,6 +1706,42 @@ TEST_CASE("packet v4: KEM path replay requires sender authentication and commits
     auto replay = decrypt_packet_kem(kp.public_key, kp.secret_key, *wire, dec);
     REQUIRE_FALSE(replay.has_value());
     REQUIRE(replay.error().code == ErrorCode::ReplayDetected);
+}
+
+TEST_CASE("packet v4: KEM path sender counters never repeat and strictly increase",
+          "[packet][replay][pqc][regression]") {
+    // Same sender-counter fixes as the X25519 path: an atomic take-next with
+    // a replay DB, the clock counter without one.
+    init_once();
+    auto kem = pqc::KEMFactory{}.create(pqc::KEMType::HYBRID_X25519_MLKEM1024);
+    auto kp  = kem->generate_keypair();
+    constexpr int kRounds    = 12;
+    constexpr int kSenders   = 8;
+    constexpr int kPerSender = 4;
+
+    SECTION("sharing a replay DB: every counter from 1 to N exactly once") {
+        TempReplayDB tx_db;
+        const auto all = counters_from_concurrent_senders(kRounds, kSenders, kPerSender, [&] {
+            return encrypt_packet_kem(pqc::KEMType::HYBRID_X25519_MLKEM1024, kp.public_key, kPlain,
+                                      EncryptOptions{.replay_db = tx_db.get()});
+        });
+        REQUIRE(all == one_to(kRounds * kSenders * kPerSender));
+    }
+    SECTION("without a replay DB: increasing, and accepted by a tracking receiver") {
+        MemSigner signer;
+        TempReplayDB rx_db;
+        const DecryptOptions dec{.expected_signer_ed25519_pk = signer.pk(), .replay_db = rx_db.get()};
+        std::vector<std::uint64_t> counters;
+        for (int i = 0; i < 16; ++i) {
+            CAPTURE(i);
+            auto wire = encrypt_packet_kem(pqc::KEMType::HYBRID_X25519_MLKEM1024, kp.public_key, kPlain,
+                                           EncryptOptions{.signer = &signer});
+            REQUIRE(wire.has_value());
+            counters.push_back(parse(*wire).counter);
+            REQUIRE(decrypt_packet_kem(kp.public_key, kp.secret_key, *wire, dec).has_value());
+        }
+        REQUIRE(strictly_increasing(counters));
+    }
 }
 
 namespace {

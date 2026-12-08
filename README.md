@@ -8,26 +8,26 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![C++23](https://img.shields.io/badge/C%2B%2B-23-blue)](#build)
 
-Nocturne-KX is a C++23 cryptographic communication toolkit built around a hybrid post-quantum KEM. It combines classical X25519 ECDH with ML-KEM-1024 (CRYSTALS-Kyber, NIST FIPS 203) and Ed25519 signatures with ML-DSA-87 (CRYSTALS-Dilithium, NIST FIPS 204) through SP 800-56C R2 combiners, so an attacker has to break both the classical and post-quantum layers to recover plaintext. All cryptographic operations go through libsodium or liboqs — no hand-rolled primitives anywhere in the codebase.
+Nocturne-KX is a C++23 cryptographic communication toolkit built around a hybrid post-quantum KEM. It combines classical X25519 ECDH with ML-KEM-1024 (CRYSTALS-Kyber, NIST FIPS 203); the two shared secrets are hashed together with keyed BLAKE2b, so recovering a packet key needs both. Packets can be signed with Ed25519, ML-DSA-87 (CRYSTALS-Dilithium, NIST FIPS 204) or both concatenated, in which case both signatures must verify. Every primitive comes from libsodium or liboqs. The constructions built on top of them (the KEM combiner, the packet key schedule and format) are this project's own; they are not NIST SP 800-56C constructions and have not had an independent review.
 
-The library ships as a single static binary with no runtime dependencies beyond libsodium.
+It ships as one command-line binary, dynamically linked against libsodium, OpenSSL (TLS builds), the C++ runtime and liboqs (statically when CMake builds liboqs itself). Each invocation does one job and exits: there is no daemon, server mode or configuration file. It is a research prototype without an independent security audit.
 
 
 ## What it provides
 
 **Hybrid PQC key exchange.** Three KEM modes: classical X25519, hybrid X25519 + ML-KEM-1024, and pure ML-KEM-1024. The receiver auto-detects the mode from the packet header; no out-of-band negotiation needed.
 
-**Bidirectional replay protection.** Per-session monotonic counters stored in an on-disk encrypted database. The counter file is AEAD-authenticated and written atomically via `rename(2)`, so a crash mid-write doesn't silently roll back replay state. A second decrypt of the same packet returns `ReplayDetected` and exits 2.
+**Replay protection (opt-in).** With `--replay-db`, monotonic counters per (receiver, signer) are kept in an on-disk database encrypted under a key derived from a 32-byte MAC key file. The DB must be created once with `replay-db-init`, and the receiver must pin a signer (`--expect-signer` / `--expect-pqc-signer`). A second decrypt of the same packet returns `ReplayDetected` and exits 2. Writes go to a temporary file that is renamed over the DB, without `fsync`. Restoring an older copy of the DB is detected only with `--tpm-counter`, which despite its name is a plain counter file, not a TPM.
 
-**Hash-chained audit log.** Every encrypt and decrypt writes a JSONL record whose BLAKE2b-256 hash is chained to the previous entry. Records can be Ed25519-signed per-entry. `audit-verify` checks the entire chain in a single pass.
+**Hash-chained audit log (limited).** With `--audit-log`, the CLI appends JSONL records whose BLAKE2b-256 hash is chained to the previous entry, optionally Ed25519-signed per record, and `audit-verify` checks the chain. Today it records only replay-DB rollback and counter-file failures plus an optional anchor record: encrypt and decrypt are not logged. Verification does not detect records cut from the end, and an unsigned log can be rewritten (NKX-AUD-020). See the [audit guide](https://bufffer.github.io/nocturne-kx/guide/audit).
 
-**SIGMA-style handshake and Double Ratchet.** For long-lived sessions, the optional handshake layer runs a 3-message SIGMA-I style exchange (Ed25519 identities bound into a BLAKE2b transcript, X25519 ephemerals, MAC key confirmation). It is not yet wired to the packet layer or to the separate Signal-style double ratchet with DH ratchet, send/receive chains, and skipped-key cache capped at 128 entries.
+**SIGMA-style handshake and Double Ratchet (library only).** The handshake layer runs a 3-message SIGMA-I style exchange (Ed25519 identities bound into a BLAKE2b transcript, X25519 ephemerals, MAC key confirmation). The separate Signal-style Double Ratchet has a DH ratchet, per-direction chains and a skipped-key store capped at 1000 entries. Neither is wired to the packet layer or the CLI beyond `hs-demo` and `dr-demo`. Packets themselves have no forward secrecy: they are encrypted to the receiver's long-term key, and `--ratchet` does not change that (NKX-AUD-007).
 
-**PKCS#11 HSM integration.** A full OASIS PKCS#11 v2.40 adapter validated in CI against SoftHSM2. The CLI also ships a `FileHSM` for development: Ed25519 keys encrypted at rest with Argon2id-derived XChaCha20-Poly1305, passphrase via `NOCTURNE_HSM_PASSPHRASE` env var.
+**PKCS#11 HSM signing.** The classical Ed25519 signing key can stay in a PKCS#11 token and sign there (`CKM_EDDSA`, through the v2.40 function list); KEM keys and PQC signing keys are always files. The `PKCS11HSM` class is tested in CI against SoftHSM2 only. For development the CLI also reads an Ed25519 key from a file (`FileHSM`), raw or in the passphrase-protected `NCHSM2` format (Argon2id-derived XChaCha20-Poly1305, passphrase via `NOCTURNE_HSM_PASSPHRASE`); nothing in the toolkit writes `NCHSM2` files.
 
-**TLS 1.3 transport.** Optional OpenSSL transport layer with mTLS support and 4-byte big-endian length-prefixed framing. Mirrors the in-memory `MemoryTransport` used in tests.
+**TLS 1.3 transport.** Optional OpenSSL transport layer with mTLS support and 4-byte big-endian length-prefixed framing. Mirrors the in-memory `MemoryTransport` used in tests. The client verifies the server by default (the chain against `--ca` or the system trust store, the name against `--sni` or `--host`), and the receiver bounds every wait and skips clients that fail; see [TLS transport](#tls-transport).
 
-**Side-channel mitigations.** `sodium_memcmp` for all secret comparisons, `sodium_memzero` on key material, branchless `ct_select`, and explicit cache-line flushes. Timing safety rests on the constant-time primitives in libsodium and liboqs; there are no random delays.
+**Side channels.** Timing safety rests on the constant-time primitives in libsodium and liboqs, with `sodium_memcmp` for secret comparisons; the project adds no random delays, cache flushes or memory fences of its own (NKX-AUD-018). Key material is wiped with `sodium_memzero`, though not every copy (NKX-AUD-017).
 
 
 ## Build
@@ -39,7 +39,7 @@ The library ships as a single static binary with no runtime dependencies beyond 
 | CMake | >= 3.20 | |
 | GCC or Clang | C++23 | `std::expected`, `std::span` |
 | libsodium | >= 1.0.18 | |
-| liboqs | 0.12.0 | Auto-fetched via FetchContent if not installed |
+| liboqs | >= 0.12.0 (0.16.0 recommended) | If not installed (or with `-DBUILD_LIBOQS=ON`), 0.16.0 is fetched, SHA-256 pinned, with ML-KEM-1024 and ML-DSA-87 only |
 | OpenSSL | >= 3.0 | Optional, required for `ENABLE_TLS_TRANSPORT=ON` |
 | Catch2 | v3 | Optional, required for `BUILD_TESTS=ON` |
 
@@ -65,7 +65,7 @@ cmake -B build \
 cmake --build build -j
 ```
 
-The binary lands at `build/nocturne-kx`. Run `./build/nocturne-kx self-test` before doing anything else — it checks that libsodium and liboqs both initialise correctly.
+The binary lands at `build/nocturne-kx`. Run `./build/nocturne-kx self-test` before doing anything else. It checks only the classical path (X25519 and Ed25519 key generation, key derivation, one X25519 packet round trip, an Ed25519 signature, a replay-DB store/read) and writes two scratch files to the current directory; it does not touch liboqs, HSMs or TLS. The hybrid round trip below is the first test of ML-KEM and ML-DSA.
 
 
 ## CLI quickstart
@@ -82,6 +82,14 @@ The binary lands at `build/nocturne-kx`. Run `./build/nocturne-kx self-test` bef
 # -> sender_hybrid_sig_pk.bin (2624 B), sender_hybrid_sig_sk.bin (4960 B)
 ```
 
+**Replay DBs** (once; optional, but replay protection is off without them)
+
+```bash
+head -c 32 /dev/urandom > ./keys/replay.macsk      # 32-byte MAC key
+./build/nocturne-kx replay-db-init --replay-db ./tx.db --mac-key ./keys/replay.macsk
+./build/nocturne-kx replay-db-init --replay-db ./rx.db --mac-key ./keys/replay.macsk
+```
+
 **Encrypt**
 
 ```bash
@@ -92,12 +100,12 @@ echo "meet at midnight" | ./build/nocturne-kx encrypt \
   --pqc-sign-pk   ./keys/sender_hybrid_sig_pk.bin \
   --pqc-sig-type  hybrid \
   --aad     "session-7f3a" \
-  --replay-db ./replay.db \
+  --replay-db ./tx.db --mac-key ./keys/replay.macsk \
   --in /dev/stdin --out msg.pkt
-# ok: 4859 bytes written
+# Encrypted (Hybrid X25519+ML-KEM-1024 + Hybrid-Ed25519-ML-DSA-87) -> "msg.pkt" (6457 bytes)
 ```
 
-The packet carries a 78-byte header, 1600 B KEM ciphertext, the AEAD-encrypted payload, and a 4691 B hybrid signature. Every field is length-prefixed and little-endian.
+The packet carries a 70-byte fixed header, the 32-byte signer key id, the 1601 B KEM ciphertext (with a 5-byte type and length prefix), the AAD, the AEAD-encrypted payload with its 16 B tag, and the 4691 B hybrid signature. Variable-length fields are prefixed with a little-endian 32-bit length.
 
 **Decrypt**
 
@@ -107,32 +115,36 @@ The packet carries a 78-byte header, 1600 B KEM ciphertext, the AEAD-encrypted p
   --rx-sk ./keys/receiver_hybrid_sk.bin \
   --expect-pqc-signer ./keys/sender_hybrid_sig_pk.bin \
   --pqc-sig-type hybrid \
-  --replay-db ./replay.db \
+  --replay-db ./rx.db --mac-key ./keys/replay.macsk \
   --in msg.pkt --out plaintext
 
 cat plaintext
 # meet at midnight
 ```
 
-**Replay rejection**
+**Replay rejection** (the same decrypt again)
 
 ```bash
 ./build/nocturne-kx decrypt \
   --rx-pk ./keys/receiver_hybrid_pk.bin \
   --rx-sk ./keys/receiver_hybrid_sk.bin \
-  --replay-db ./replay.db \
+  --expect-pqc-signer ./keys/sender_hybrid_sig_pk.bin \
+  --pqc-sig-type hybrid \
+  --replay-db ./rx.db --mac-key ./keys/replay.macsk \
   --in msg.pkt --out /dev/null
-# ReplayDetected: counter 1 <= last seen 1
+# ERR: ReplayDetected: replay detected: counter too small
 # exit 2
 ```
 
 **Audit chain verification**
 
 ```bash
-./build/nocturne-kx audit-verify ./audit.log \
+./build/nocturne-kx audit-verify ./logs/audit.jsonl \
   --expect-signer ./keys/auditor_pk.bin
-# ok: 247 records verified
-# chain head: 7f3a...c4d2
+# Audit chain verification
+#   file:             "./logs/audit.jsonl"
+#   records checked:  3
+#   ok:               yes
 ```
 
 
@@ -140,23 +152,27 @@ cat plaintext
 
 | Mode | Flag | Ciphertext | Shared secret | Post-quantum |
 |---|---|---|---|---|
-| `x25519` | `--kem x25519` | 32 B | 32 B | No |
-| `hybrid` | `--kem hybrid` | 1600 B | 32 B (combined) | Yes |
-| `mlkem1024` | `--kem mlkem1024` | 1568 B | 32 B | Yes (only) |
+| `x25519` | `--kem x25519` (default) | 32 B (ephemeral public key) | 32 B | No |
+| `hybrid` | `--kem hybrid` | 1601 B (1 B version + 32 B X25519 + 1568 B ML-KEM) | 32 B (combined) | Yes |
+| `mlkem` | `--kem mlkem` | 1568 B | 32 B | Yes (only) |
 
-Hybrid mode feeds both shared secrets through the SP 800-56C R2 KDF with `NOCTURNE_PROTOCOL_VERSION=4` as domain separator. This is the default and recommended mode.
+Hybrid mode combines the two shared secrets as `BLAKE2b-256(key = "nocturne-hybrid-kem-v1", ss_x25519 || ss_mlkem || u32be(4) || "encapsulation")`, where 4 is `pqc::PROTOCOL_VERSION`. This combiner is project-specific: it is not the NIST SP 800-56C Rev. 2 KDF, and it does not bind the KEM ciphertexts or public keys (NKX-AUD-008). Inside a packet the KEM type and ciphertext are covered by the AEAD associated data, so a modified ciphertext is rejected; code that uses `HybridKEM` on its own must bind the ciphertext itself. `hybrid` is the recommended mode, but the CLI default is `x25519`.
 
 
 ## HSM integration
 
-For production key storage, point the signer at a PKCS#11 URI:
+Only the classical Ed25519 signing key can live in a PKCS#11 token. Point the signer at it with `hsm://<token_label>:<key_label>`:
 
 ```bash
+export PKCS11_LIB=/usr/lib/softhsm/libsofthsm2.so
+export NOCTURNE_HSM_PIN=1234
 ./build/nocturne-kx encrypt \
-  --rx-pk ./keys/receiver_hybrid_pk.bin \
-  --sign-hsm-uri "pkcs11:token=NocturneToken;object=sender-key" \
+  --rx-pk ./keys/receiver_hybrid_pk.bin --kem hybrid \
+  --sign-hsm-uri "hsm://NocturneToken:sender-key" \
   --in message.txt --out msg.pkt
 ```
+
+The key pair must already exist on the token under that label, with a public-key object: the CLI does not create HSM keys, and it binds the public key into the packet.
 
 Environment variables:
 
@@ -164,31 +180,27 @@ Environment variables:
 |---|---|
 | `PKCS11_LIB` | Path to the PKCS#11 shared library |
 | `NOCTURNE_HSM_PIN` | HSM user PIN |
-| `NOCTURNE_HSM_FIPS` | Set to `1` to enforce FIPS-only mechanisms |
+| `NOCTURNE_HSM_FIPS` | `1` sets a label that `get_status()` reports as `fips_mode`. Nothing is enforced: no slot or mechanism is refused |
 | `NOCTURNE_HSM_PASSPHRASE` | Passphrase for FileHSM-encrypted keys (dev only) |
 
-The CI pipeline runs the PKCS#11 adapter against SoftHSM2. See [`.github/workflows/cmake.yml`](.github/workflows/cmake.yml) for the "SoftHSM PKCS#11 integration" step.
+CI runs the `nocturne::hsm::PKCS11HSM` tests against a SoftHSM2 token; see the "SoftHSM PKCS#11 integration" step in [`.github/workflows/cmake.yml`](.github/workflows/cmake.yml). The CLI's `hsm://` path itself is not exercised by CI, and no other token has been tested.
 
 
 ## TLS transport
 
-```bash
-# Start receiver
-./build/nocturne-kx tls-recv \
-  --cert server.pem --key server-key.pem \
-  --rx-pk ./keys/receiver_hybrid_pk.bin \
-  --rx-sk ./keys/receiver_hybrid_sk.bin \
-  --port 9443
+`tls-send` / `tls-recv` carry one packet made by `encrypt` over TLS 1.3; `decrypt` it afterwards.
 
-# Send from another terminal
-./build/nocturne-kx tls-send \
-  --host 127.0.0.1 --port 9443 \
-  --rx-pk ./keys/receiver_hybrid_pk.bin \
-  --kem hybrid \
-  --in message.txt
+```bash
+# Receiver: waits for one packet, writes it, exits
+./build/nocturne-kx tls-recv --port 9443 --bind 127.0.0.1 \
+  --cert server.pem --key server-key.pem --out msg.pkt
+
+# Sender, from another terminal
+./build/nocturne-kx tls-send --host 127.0.0.1 --port 9443 \
+  --ca ca.pem --sni localhost --in msg.pkt
 ```
 
-The TLS layer requires `ENABLE_TLS_TRANSPORT=ON` at build time and OpenSSL >= 3.0.
+`tls-send` verifies the server certificate by default: the chain against `--ca` (or the system trust store) and the name against `--sni` (or `--host`); `--insecure-skip-verify` turns this off for testing. `tls-recv` keeps listening until a client delivers a packet: a client that fails the handshake, stalls past a time limit or sends nothing is reported and skipped. Without `--bind` it listens on every interface, IPv4 and IPv6. The TLS layer requires `ENABLE_TLS_TRANSPORT=ON` at build time and OpenSSL >= 3.0.
 
 
 ## Documentation
@@ -198,7 +210,7 @@ Full documentation is at **[bufffer.github.io/nocturne-kx](https://bufffer.githu
 - Architecture and module map
 - Wire format (every byte, in order)
 - KEM and signature mode reference
-- HSM setup with SoftHSM2 and Thales Luna
+- HSM setup with SoftHSM2
 - Audit log internals
 - Replay protection internals
 - Full CLI reference
@@ -212,12 +224,12 @@ cmake --build build -j
 cd build && ctest --output-on-failure
 ```
 
-CI runs four workflows on every push: sanitizer build (ASAN + UBSAN + MSAN), comprehensive integration tests including SoftHSM PKCS#11, fuzzing with libFuzzer, and a security audit (CodeQL, Trivy, cppcheck, Gitleaks).
+CI (GitHub Actions) runs on pushes and pull requests to `main`. The `CMake` workflow builds and runs the whole test suite on Linux (including a SoftHSM2 PKCS#11 test) and natively on Windows (MSYS2 UCRT64), runs it again under ASan, UBSan and TSan, fuzzes the packet parser with libFuzzer for two minutes, and runs cppcheck; any failure fails the run. Other workflows run CLI feature tests and scanners such as CodeQL, Trivy and Gitleaks; several scanner steps only report (clang-tidy, Grype, Trivy, Dockle, FOSSA).
 
 
 ## Security
 
-All cryptographic operations are either libsodium calls, liboqs calls, or combinations through an OASIS/NIST-published combiner. If you find a hand-rolled cipher, hash, or constant-time comparison anywhere in `src/`, treat it as a bug.
+Every cipher, hash, MAC, signature, KEM and RNG call is a libsodium or liboqs call. The constructions that combine them (the hybrid KEM combiner, the packet key schedule and format, the replay DB store, the handshake) are this project's own and have not had an independent review. `src/core/side_channel.cpp` also has a few small hand-written constant-time helpers (`ct_select`, `constant_time_conditional_copy`, the deprecated `constant_time_string_compare`). Treat any hand-rolled cipher, hash or MAC in `src/` as a bug.
 
 To report a vulnerability, email **serdarogluibrahim@gmail.com**. Do not open a public issue.
 

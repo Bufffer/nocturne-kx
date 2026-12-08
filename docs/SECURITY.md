@@ -15,47 +15,49 @@ Nocturne-KX's security rests on these hardness assumptions holding simultaneousl
 |---|---|---|
 | Classical KEM | X25519 | CDH in Curve25519 |
 | PQ KEM | ML-KEM-1024 (NIST FIPS 203) | Module-LWE |
-| KEM combiner | SP 800-56C R2 HKDF-SHA-256 | Hybrid-safe: one component breaking does not break the combined secret |
+| KEM combiner | Keyed BLAKE2b-256 over both shared secrets (project-specific, not SP 800-56C) | Keyed BLAKE2b is a PRF: the combined secret stays secret while either input does. It does not bind the KEM ciphertexts or public keys (NKX-AUD-008); packets bind the ciphertext through the AEAD associated data |
 | AEAD | XChaCha20-Poly1305 | Indistinguishable under chosen ciphertext, 256-bit key, 192-bit nonce |
 | Classical signatures | Ed25519 (RFC 8032, deterministic) | ECDLP in Edwards25519 |
 | PQ signatures | ML-DSA-87 (NIST FIPS 204) | Module-LWE, security level 5 |
 | Hash / MAC | BLAKE2b-256 | Collision resistance |
-| KDF | HKDF-SHA-256 | PRF security of HMAC-SHA-256 |
+| KDF | Keyed BLAKE2b-256 with a label per purpose | PRF security of keyed BLAKE2b |
 
-Every operation goes through libsodium or liboqs. No hand-rolled primitive exists anywhere in `src/`. If a code review surfaces one, open an issue immediately.
+Every primitive is a libsodium or liboqs call. The constructions built from them (KEM combiner, packet key schedule and format, replay DB, handshake) are this project's own and have not had an independent review.
 
-## Production hardening checklist
+## Hardening checklist
 
 **Key material**
-- [ ] Secret keys stored at mode 0600, owned by the nocturne service account.
-- [ ] Production keys provisioned inside an HSM; never exported to disk. See [HSM guide](./guide/hsm).
-- [ ] `NOCTURNE_HSM_PASSPHRASE` set via `EnvironmentFile`, not on the command line (it would appear in `ps` output).
-- [ ] Audit signing key kept offline or in a separate HSM slot; only the verifier's public key lives on the server.
+- [ ] Secret keys stored at mode 0600, owned by the nocturne service account. `gen-receiver` and `gen-signer` write them with your default permissions, so set this yourself.
+- [ ] The Ed25519 signing key kept on a PKCS#11 token (`hsm://`). It is the only key an HSM can hold: the KEM, PQC, replay MAC and audit keys are files, so protect those files. See [HSM guide](./guide/hsm).
+- [ ] FileHSM passphrase given with `--hsm-pass-file` or `NOCTURNE_HSM_PASSPHRASE` (set via `EnvironmentFile`), never with `--hsm-pass` on the command line (it would appear in `ps` output).
+- [ ] Audit signing key (`--audit-sign-key`) readable only by the service account. The CLI reads it as a raw file on every run, so it cannot stay offline or in an HSM, and a compromised server exposes it.
 
 **Replay database**
-- [ ] `replay.db.macsk` at mode 0600, separate directory from the DB file.
-- [ ] DB backed up daily; recovery procedure tested.
-- [ ] Single-writer enforced: no two processes share the same DB path.
+- [ ] The replay MAC key file (`--mac-key`) at mode 0600, in a different directory from the DB file.
+- [ ] A recovery plan that accounts for rollback: restoring an older DB re-opens the replay window (detected only with `--tpm-counter`), so rotate keys after a restore. See the [operations guide](./OPERATIONS#replay-database).
+- [ ] Single-writer enforced (for example with `flock`): nothing in nocturne-kx stops two processes from sharing the same DB path.
 
 **Audit log**
-- [ ] Append-only filesystem mount or S3 Object Lock for `/var/log/nocturne/`.
-- [ ] `audit-verify` run nightly via cron; alert on non-zero exit.
-- [ ] SIEM forwarding enabled for `ReplayDetected` and `AeadAuthFailed` events.
+- [ ] Log copied off the host to append-only or object-locked storage (for example S3 Object Lock). Do not make `<log>.chain` append-only: the CLI rewrites it after every record.
+- [ ] `audit-verify` run nightly via cron; alert on non-zero exit. It cannot see records cut from the end of the log.
+- [ ] `ReplayDetected` and `AeadAuthFailed` collected from stderr (exit 2) by your wrapper: the audit log does not record them, and the CLI forwards nothing to a SIEM.
 
 **Process isolation**
 - [ ] `NoNewPrivileges=true`, `PrivateTmp=true`, `ProtectSystem=strict` in the systemd unit.
 
 **Network**
-- [ ] TLS 1.3 enforced for all `tls-send` / `tls-recv` sessions; `ENABLE_TLS_TRANSPORT=ON` at build time.
+- [ ] `tls-send` never run with `--insecure-skip-verify` outside tests. Pass `--ca` to trust only your own CA instead of the system trust store, and `--sni` when the certificate name differs from `--host`. TLS 1.3 is the only version either side offers.
 - [ ] mTLS (`--require-client-cert`) for service-to-service communication.
+- [ ] `tls-recv` given an explicit `--bind` and kept behind a firewall: it runs until one packet arrives and skips clients that fail or stall, but it is not built to face untrusted networks.
 
 ## What Nocturne-KX does not protect against
 
 - **Endpoint compromise.** If the process's memory is readable by an attacker, session keys are exposed. Secure enclaves (SGX, TrustZone) are out of scope.
+- **Compromise of a receiver's long-term key.** Packets have no forward secrecy: whoever obtains a receiver's secret key can decrypt every packet ever sent to it. `--ratchet` adds a second ephemeral DH, but with the same long-term key, so it changes nothing (NKX-AUD-007). The Double Ratchet in `src/double_ratchet.hpp` has forward secrecy but is not used by packets.
 - **Network metadata.** Packet sizes and timing are observable. Traffic analysis is not addressed.
 - **Denial of service.** The library does not rate-limit. Callers must enforce limits at the transport or service layer, per connection or per authenticated peer. `MAX_PACKET_SIZE` bounds the work done for a single packet.
-- **Compromised HSM PIN.** If an attacker obtains the HSM PIN and physical/network access to the token, they can sign arbitrary messages. Dual-control rotation requires two operators, which raises the bar but does not eliminate the risk.
-- **Quantum breaks on classical components.** In hybrid mode, breaking ML-KEM-1024 alone does not recover the combined secret, but the classical X25519 component is not quantum-safe. Pure `--kem mlkem1024` mode removes the classical dependency at the cost of interoperability with non-PQC peers.
+- **Compromised HSM PIN.** If an attacker obtains the HSM PIN and physical/network access to the token, they can sign arbitrary messages. Nothing in Nocturne-KX limits this: the CLI has no rotation command, and the two approvals `KeyRotationManager` collects are unauthenticated names that the requester can supply itself, not two-person control (NKX-AUD-022).
+- **Quantum breaks on classical components.** In hybrid mode, breaking ML-KEM-1024 alone does not recover the combined secret, but the classical X25519 component is not quantum-safe. Pure `--kem mlkem` mode removes the classical dependency at the cost of interoperability with non-PQC peers.
 
 ## Reporting vulnerabilities
 

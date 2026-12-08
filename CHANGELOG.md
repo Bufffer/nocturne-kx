@@ -49,6 +49,22 @@ Error code integer values (src/core/error.hpp) are a SIEM-stable contract and ar
 
 Internal sanitizer run (AddressSanitizer + UndefinedBehaviorSanitizer) on sanitizer build. 5 findings, all resolved. **9/9 tests pass** under `-fsanitize=address,undefined` with `-DENABLE_HARDENING=ON`. No independent external audit has been conducted.
 
+### Documentation
+
+Claims that the code did not back were corrected (NKX-AUD-027). Entries in the 1.0.0-alpha section below were corrected in place where they described behaviour the code never had.
+
+- **No FIPS mode (NKX-AUD-023):** `-DENABLE_FIPS=ON` only defined `NOCTURNE_FIPS_MODE`, which no code read, while the build summary printed "FIPS mode: ON". The option is gone; passing it now prints a CMake warning, and the Dockerfile no longer sets it. PKCS11HSM's `require_fips` (and `NOCTURNE_HSM_FIPS`) is documented as what it is: a label that `get_status()` reports, never enforced. PKCS#11 v2.40 has no standard FIPS token flag to check.
+- **Hybrid KEM combiner (NKX-AUD-008):** the docs called it an "SP 800-56C R2" (HKDF-SHA-256) combiner. It is a project-specific keyed-BLAKE2b hash over both shared secrets that does not bind the KEM ciphertexts or public keys; packets bind the ciphertext through the AEAD associated data, stand-alone `HybridKEM` users must do it themselves. The docs now give the real construction and labels, the 1601-byte hybrid ciphertext, and the real CLI defaults (`--kem x25519`, no PQC signature; hybrid is recommended, not default). A hybrid PQC signature does not satisfy a receiver that pins only `--expect-signer`.
+- **`--ratchet` gives no forward secrecy (NKX-AUD-007):** the docs and `EncryptOptions::use_ratchet` promised forward secrecy, and the root SECURITY.md listed "forward secrecy via Double Ratchet". The extra DH is with the receiver's same long-term key, and the Double Ratchet is not wired to packets, so packets have no forward secrecy. The docs say so; the flag itself is unchanged.
+- **Audit log (NKX-AUD-020):** the README said every encrypt and decrypt writes a record and the docs promised "every CLI invocation" is logged, a WORM mirror, a `<seq>.json` mirror layout, sorted-key JSON canonicalisation and an output format `audit-verify` never had. The CLI logs only replay-DB rollback / counter-file failures and an optional anchor; the mirror only clears the owner-write bit; `audit-verify` prints line-numbered errors, exits 3 on failure, and does not detect tail truncation, an emptied log, or a rewritten unsigned log. The audit guide and the `audit-verify` page now describe the real format, behaviour and limits (including that a bare file name such as `--audit-log audit.jsonl` is silently not written, and that rotating a log needs its `.chain` file moved with it). PKCS11HSM's audit trail is in memory only; the CLI does not mirror it.
+- **Replay DB and the "TPM" counter:** the docs called `--tpm-counter` TPM-backed (with a `/dev/tpm0/counter-7` example) and the DB writes crash-atomic, and documented an API (`has_seen` / `record`), a recreate-on-delete workflow, a "no management command" statement and error messages that no longer exist. The counter is a plain file; writes are temp file + rename without fsync (NKX-AUD-005); replay protection is opt-in and needs `replay-db-init`, `--mac-key` and a pinned signer; the sender needs its own DB or it sends random counters. README, quickstart and CodeShowcase examples now include `replay-db-init`, `--mac-key` and the pinned signer, so they run as written.
+- **HSM (NKX-AUD-022):** the README's example used a `pkcs11:` URI that the CLI rejects ("unsupported HSM URI scheme") and called the adapter a full PKCS#11 implementation for production key storage. The HSM guide listed Thales, Utimaco, YubiHSM2 and AWS CloudHSM as production providers (one example used an `rsa-key-01` label), a configurable four-session pool, a recipe that signs with a key it never creates, a call flow and CI coverage the code does not have, and several pages promised dual-control rotation. Only the Ed25519 signing key can live on a token; only SoftHSM2 is tested, and only through the `PKCS11HSM` class, not the CLI's `hsm://` path; the CLI can neither create nor export HSM keys; the pool is a fixed two sessions; `KeyRotationManager`'s approvals are unauthenticated names and only the tests use it.
+- **Security policy, side channels and CI (NKX-AUD-018, NKX-AUD-026):** the root SECURITY.md still listed random timing delays (removed), cache-line flushing and memory barriers as protection against timing, cache and speculative-execution attacks, quantum resistance without saying the default KEM is classical, an SP 800-90A "compliance" claim for libsodium's RNG, an audit "in progress" whose `AUDIT_REPORT.md` does not exist, and placeholder contact addresses. The README listed MSan and "four workflows on every push"; the security checklist asked for HSM-only keys, an offline audit signing key, daily replay-DB backups and SIEM forwarding of events the CLI never logs; the threat model treated `rotation_id` as a way to retire keys; `file_io.hpp` called its truncate-then-write helpers atomic with strong exception safety. They now describe what the code and CI do, and the 1.0.0-alpha handshake, Double Ratchet, rotation, side-channel and CI entries are corrected in place.
+- **Wire format:** the wire-format page, the interactive diagram and the home page still described packet version 3: no signer-binding flags or fields, a nonce "derived deterministically per session" (it is random per packet), a "per-receiver" counter, a 1600 B hybrid KEM ciphertext (1601 B), the Ed25519 signature before the PQC block (it comes last), a 16 MiB packet cap and a 2 KiB KEM cap (the code caps each field at 1 MiB, the AAD at 64 KiB and the KEM ciphertext at 4 KiB), and signatures over "every byte that precedes" them (they cover the packet with the signature fields removed). They now follow `packet.hpp`, `flags.hpp` and `aead_associated_data()`. The architecture diagram no longer calls the replay DB atomic.
+- **CLI reference:** the CLI overview listed error codes 1-14 with names that do not exist (the real `ErrorCode` values are 100-1003), said global options may appear anywhere (before the subcommand they break `encrypt`, `decrypt`, `replay-db-init` and `tls-*`), described `audit-log` as printing log records (it prints a fixed text), `self-test` as checking the KEM and liboqs (classical path only) and `security-check` as an entropy check, and gave exit codes that the binary does not use. The `encrypt` page described a v3 packet and gave a classical size 16 bytes too small; `gen-receiver` promised `0600` key files, HSM-generated receiver keys and `NCHSM2` receiver keys. The pages now give the real codes, sizes and exit statuses, measured from the binary.
+- **TLS transport (NKX-AUD-011, NKX-AUD-012, NKX-AUD-013):** the README's example passed `--rx-pk`, `--rx-sk` and `--kem` to `tls-recv` / `tls-send`, which reject them; the docs called `--sni` required with `--ca`, promised SNI host-name pinning and "the conservative end of every dial", gave `0.0.0.0` as the default listen address and exit code 1 for usage errors. In fact `tls-send` does not verify the server without `--ca` and checks the host name only with `--sni`; `tls-recv` serves one connection, ends on a failed handshake and has no timeouts; without `--bind` it listens on IPv6 only on Windows; every failure exits 2.
+- **Deployment (NKX-AUD-025):** the Dockerfile called itself a production image with a read-only filesystem; the k8s manifest and the compose file described a daemon with a ConfigMap, `NOCTURNE_AUDIT_LOG` / `NOCTURNE_LOG_LEVEL` variables, Prometheus metrics, health probes, a Service on port 8443 and a SoftHSM container serving PKCS#11; the README and docs called the CLI a static binary. nocturne-kx is a one-shot, dynamically linked CLI that reads four environment variables; the image's default `--help` exits 1, and the musl-built binary is not expected to start on the glibc runtime. The manifests now say they are templates that do not work, drop the settings nothing reads and sketch a Kubernetes Job; `scripts/deploy.sh` carries a warning. The operations guide's systemd unit serialises instances with `flock`, takes the packet path through `%f`, can write its output, and keeps `EnvironmentFile` comments on their own lines (systemd reads a trailing comment as part of the value).
+
 ---
 
 ## [1.0.0-alpha] - 2026-06-13
@@ -60,38 +76,38 @@ First tagged release. The codebase is feature-complete for the hybrid PQC use ca
 **Post-quantum cryptography**
 - ML-KEM-1024 KEM wrapper over liboqs (NIST FIPS 203). Three modes: `x25519`, `hybrid` (X25519 + ML-KEM-1024), `mlkem1024`.
 - ML-DSA-87 signature wrapper over liboqs (NIST FIPS 204). Three modes: `ed25519`, `hybrid` (Ed25519 + ML-DSA-87), `mldsa`.
-- Hybrid KEM combiner following NIST SP 800-56C R2 HKDF-SHA-256. `NOCTURNE_PROTOCOL_VERSION=4` is the domain separator; bumping the combiner increments this constant without touching the wire format version.
+- Hybrid KEM combiner: keyed BLAKE2b-256 (key `"nocturne-hybrid-kem-v1"`) over both shared secrets and `NOCTURNE_PROTOCOL_VERSION=4`; bumping the combiner increments this constant without touching the wire format version. (Corrected: this entry used to call it an SP 800-56C R2 HKDF-SHA-256 combiner. It is project-specific and does not bind the KEM ciphertexts or public keys, NKX-AUD-008.)
 - `KEMInterface` / `KEMFactory` / `SignatureScheme` / `SignatureFactory` — polymorphic PQC interfaces. All methods `[[nodiscard]]`, all return `Result<T>`.
 - `FLAG_HAS_PQC_KEM` (0x04) and `FLAG_HAS_PQC_SIG` (0x08) wire flags. Receiver auto-detects mode from the flags byte.
 
 **Replay protection**
-- `ReplayDB`: per-session monotonic counter database. On-disk format: `[8B version|MSB=encryption-flag][24B nonce][4B ct_len][AEAD ct]`. AAD = plaintext version prevents downgrade. Writes go to `.tmp` then `rename(2)` for atomicity.
+- `ReplayDB`: per-session monotonic counter database. On-disk format: `[8B version|MSB=encryption-flag][24B nonce][4B ct_len][AEAD ct]`. AAD = plaintext version prevents downgrade. Writes go to `.tmp` then `rename(2)` (corrected: without fsync, and with a delete-then-rename fallback, so this is not crash-atomic).
 - Bidirectional counter separation: sender→receiver and receiver→sender counters are independent key-spaces inside the same DB file. An attacker cannot exhaust one side by replaying the other.
-- Optional TPM-backed monotonic counter binding for rollback-resistant deployments.
+- Optional external monotonic counter for rollback detection (`--tpm-counter`). Corrected: this entry called it TPM-backed; it is a plain file, in the same trust domain as the DB unless stored elsewhere.
 
 **HSM integration**
-- `nocturne::hsm::HSMInterface` — enterprise HSM abstract interface with `generate_key`, `rotate_key`, `delete_key`, `get_audit_trail`, key policy, FIPS reporting.
-- `nocturne::hsm::PKCS11HSM` — full OASIS PKCS#11 v2.40 implementation. `CK_FUNCTION_LIST` has the correct `CK_VERSION` prefix + 68 function pointer slots in spec order (P7.1). Validated in CI against SoftHSM2.
-- `nocturne::hsm::FileHSM` — dev HSM storing Ed25519 keys in `NCHSM2`-encrypted files (Argon2id-derived XChaCha20-Poly1305, passphrase via `NOCTURNE_HSM_PASSPHRASE`).
+- `nocturne::hsm::HSMInterface` — enterprise HSM abstract interface with `generate_key`, `rotate_key`, `delete_key`, `get_audit_trail` (in memory), key policy, and a `fips_mode` status label that is reported, never enforced.
+- `nocturne::hsm::PKCS11HSM` — PKCS#11 v2.40 client for Ed25519 keys. `CK_FUNCTION_LIST` has the correct `CK_VERSION` prefix + 68 function pointer slots in spec order (P7.1). Validated in CI against SoftHSM2. (Corrected: this entry called it a full PKCS#11 implementation. It covers Ed25519 key generation, signing and verification with `CKM_EDDSA`, a PKCS#11 v3.0 mechanism, plus random generation; no other token has been tested.)
+- `nocturne::hsm::FileHSM` — dev HSM storing Ed25519 keys in files. (Corrected: this entry said `NCHSM2`-encrypted files. It writes raw 64-byte keys; only the CLI's inline `FileHSM` reads `NCHSM2` files, and nothing in the toolkit writes them.)
 - Inline CLI adapter (`PKCS11HSM` in `nocturne-kx.cpp`) forwards to the production `nocturne::hsm::PKCS11HSM` via `PKCS11_LIB` + `NOCTURNE_HSM_PIN` env vars.
 
 **Protocol and transport**
 - v3 wire format with v4 KDF combiner. Packet: version byte, flags byte, KEM ciphertext, AEAD ciphertext, optional PQ signature. All length fields little-endian u32.
 - `encrypt_packet` / `decrypt_packet` and their `*_kem` siblings in `src/protocol/messaging.hpp`. Single point of policy; every step returns `Result<T>`.
-- SIGMA 3-message handshake with Ed25519 identity and X25519 ephemeral, BLAKE2b transcript binding. `TrustStore` for peer pinning.
-- Signal-style Double Ratchet: DH ratchet, send/receive chains, skipped-key cache capped at 128, `MAX_GAP=10000`, deterministic nonce.
+- SIGMA 3-message handshake with Ed25519 identity and X25519 ephemeral, BLAKE2b transcript binding. `TrustStore` for peer pinning. (Corrected: this version did not bind the identities into the transcript and had no key confirmation, so it was not SIGMA, NKX-AUD-009; handshake v2 adds both.)
+- Signal-style Double Ratchet: DH ratchet, send/receive chains, skipped-key cache capped at 128, `MAX_GAP=10000`, deterministic nonce. (Corrected: this implementation reused chain keys and nonces across the two directions; see the Double Ratchet rewrite under Unreleased.)
 - Frame transport: `NEGOTIATE/DATA/ACK/NAK/CLOSE`, sequence numbers, retry queue, `MemoryTransport` loopback.
 - TLS 1.3 transport (`TlsAcceptor` + `TcpTlsTransport`): OpenSSL, mTLS, SNI, 4-byte BE length prefix. CLI subcommands `tls-send` / `tls-recv`.
 
 **Audit and observability**
-- `AuditLogger`: JSONL records chained by BLAKE2b-256. Optional per-record Ed25519 signature. Optional WORM directory mirror.
-- `audit-verify` CLI subcommand: walks the entire log, recomputes every hash, verifies signatures, reports chain-break sequence number.
+- `AuditLogger`: JSONL records chained by BLAKE2b-256. Optional per-record Ed25519 signature. Optional mirror directory whose files have the owner-write bit cleared (corrected: this entry called it a WORM mirror; the owner can undo it).
+- `audit-verify` CLI subcommand: walks the entire log, recomputes every hash, verifies signatures, reports the failing line numbers. (Corrected: it cannot detect records cut from the end or an emptied log.)
 - `SIEMConnector`: wired sinks for SYSLOG_UDP (RFC 5424), SYSLOG_TCP (RFC 6587), SYSLOG_TLS (RFC 5425, TLS 1.3), CEF, LEEF. HTTP sinks (Splunk HEC, Elasticsearch, Kafka) are stubbed pending libcurl / librdkafka dependency decision.
-- `KeyRotationManager`: dual-control rotation with `generate_initial_key` / `rotate`; drives `HSMInterface::generate_key`.
+- `KeyRotationManager`: dual-control rotation with `generate_initial_key` / `rotate`; drives `HSMInterface::generate_key`. (Corrected: its approvals are unauthenticated names that the requester may supply, so it is not dual control, NKX-AUD-022.)
 
 **Side-channel mitigations**
 - `sodium_memcmp` for all secret comparisons, `sodium_memzero` on key material.
-- Branchless `ct_select`, random 100–500 µs delay on authentication failure, `clflush` + memory barrier.
+- Branchless `ct_select`, random 100–500 µs delay on authentication failure, `clflush` + memory barrier. (Corrected: the delay ran on every call, not only on failures, and did nothing on Windows; it has since been removed. The `clflush` evicts a single cache line and is not a cache-attack defence, NKX-AUD-018.)
 - `SecureAllocator` with `sodium_mlock` and guard pages.
 
 **Error handling**
@@ -104,7 +120,7 @@ First tagged release. The codebase is feature-complete for the hybrid PQC use ca
 - Lighthouse CI post-deploy: performance, accessibility, best-practices, SEO audits.
 
 **CI**
-- Four workflows: `cmake.yml` (sanitizers ASAN/UBSAN/MSAN + libFuzzer + cppcheck), `comprehensive-test.yml` (16 integration tests including hybrid PQC over localhost TLS), `security-audit.yml` (CodeQL, Trivy, Gitleaks), `docs.yml` (VitePress + Doxygen + Lighthouse).
+- Four workflows: `cmake.yml` (sanitizers ASAN/UBSAN/MSAN + libFuzzer + cppcheck), `comprehensive-test.yml` (16 integration tests including hybrid PQC over localhost TLS), `security-audit.yml` (CodeQL, Trivy, Gitleaks), `docs.yml` (VitePress + Doxygen + Lighthouse). (Corrected: in this release the sanitizer jobs built without tests and ran nothing, the fuzzer and cppcheck steps were disabled, and `ctest` failures were ignored, NKX-AUD-026; CodeQL, Trivy and Gitleaks run in `security-scan.yml`. `cmake.yml` now gates on ASan, UBSan, TSan, Windows, fuzzing and cppcheck.)
 - SoftHSM PKCS#11 integration: must-pass step generates a key in SoftHSM2, signs with it, verifies against the returned public key.
 
 ### Fixed
@@ -115,7 +131,7 @@ First tagged release. The codebase is feature-complete for the hybrid PQC use ca
 
 ### Security
 
-All cryptographic operations use libsodium or liboqs. No hand-rolled cipher, hash, or constant-time comparison exists in `src/`. If a code review surfaces one, open an issue immediately.
+Every primitive is a libsodium or liboqs call. (Corrected: this entry used to say that no hand-rolled constant-time comparison exists in `src/`; `src/core/side_channel.cpp` has small hand-written constant-time helpers, and the hybrid KEM combiner and packet key schedule are project-specific constructions.) If a code review surfaces a hand-rolled cipher, hash or MAC, open an issue immediately.
 
 ---
 

@@ -43,7 +43,8 @@ namespace pqc {
  * @brief ML-KEM-1024 wrapper class
  *
  * Provides RAII wrapper around liboqs ML-KEM-1024 implementation
- * with automatic cleanup and side-channel protection.
+ * with automatic cleanup. Timing safety comes from liboqs'
+ * constant-time implementation.
  */
 class MLKEMWrapper : public KEMInterface {
 public:
@@ -112,7 +113,6 @@ public:
      * @brief Generate ML-KEM-1024 keypair
      *
      * Uses secure random number generation from liboqs (which uses OS RNG).
-     * Applies side-channel protections during generation.
      *
      * @return KEMKeyPair with public and secret keys
      * @throws std::runtime_error if key generation fails
@@ -138,12 +138,6 @@ public:
             side_channel::secure_zero_memory(
                 kp.secret_key.data(), kp.secret_key.size());
             throw std::runtime_error("ML-KEM-1024 keypair generation failed (OQS_KEM_keypair)");
-        }
-
-        // Side-channel protection: flush cache
-        if (Config::instance().side_channel_protection) {
-            side_channel::flush_cache_line(kp.secret_key.data());
-            side_channel::memory_barrier();
         }
 
         // Verbose logging
@@ -200,12 +194,6 @@ public:
             side_channel::secure_zero_memory(
                 ss.secret.data(), ss.secret.size());
             throw std::runtime_error("ML-KEM-1024 encapsulation failed (OQS_KEM_encaps)");
-        }
-
-        // Side-channel protection: flush
-        if (Config::instance().side_channel_protection) {
-            side_channel::flush_cache_line(ss.secret.data());
-            side_channel::memory_barrier();
         }
 
         if (Config::instance().verbose_logging) {
@@ -273,12 +261,6 @@ public:
             throw std::runtime_error(
                 "ML-KEM-1024 decapsulation failed (OQS_KEM_decaps). "
                 "Possible causes: wrong secret key, corrupted ciphertext, or memory error.");
-        }
-
-        // Side-channel protection: flush
-        if (Config::instance().side_channel_protection) {
-            side_channel::flush_cache_line(ss.secret.data());
-            side_channel::memory_barrier();
         }
 
         if (Config::instance().verbose_logging) {

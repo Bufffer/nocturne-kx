@@ -70,9 +70,6 @@ public:
         crypto_sign_detached(signature.data(), &sig_len,
                            data.data(), data.size(), secret_key_.data());
 
-        flush_cache_line(secret_key_.data());
-        memory_barrier();
-
         sign_count_.fetch_add(1, std::memory_order_relaxed);
         log_audit("SIGN", "SUCCESS");
 

@@ -11,13 +11,12 @@ option(ENABLE_PQC "Enable Post-Quantum Cryptography support" ON)
 option(ENABLE_TLS_TRANSPORT "Enable TCP/TLS transport adapter (OpenSSL)" ON)
 option(BUILD_TESTS "Build tests" OFF)
 option(BUILD_FUZZER "Build fuzzer" OFF)
-option(BUILD_LIBOQS "Build liboqs from source (auto-detected)" OFF)
+option(BUILD_LIBOQS "Build the pinned liboqs release from source even if a system liboqs is installed" OFF)
 
-# Hardening / FIPS / LTO / sanitizers — all opt-in, used by the Dockerfile
+# Hardening / LTO / sanitizers — all opt-in, used by the Dockerfile
 # to produce the hardened distroless build. Off by default so casual `cmake
 # -B build && cmake --build build` keeps working on developer machines.
 option(ENABLE_HARDENING "Enable security hardening flags (RELRO, CET, stack-protector, _FORTIFY_SOURCE)" OFF)
-option(ENABLE_FIPS "Enable FIPS 140-3 mode (defines NOCTURNE_FIPS_MODE)" OFF)
 option(ENABLE_LTO "Enable Link-Time Optimization" OFF)
 option(ENABLE_SANITIZERS "Enable AddressSanitizer + UndefinedBehaviorSanitizer" OFF)
 
@@ -26,13 +25,6 @@ option(ENABLE_SANITIZERS "Enable AddressSanitizer + UndefinedBehaviorSanitizer" 
 # ============================================================================
 set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wall -Wextra -Wpedantic")
 set(CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE} -O3 -DNDEBUG")
-
-# Platform-specific flags for side-channel protection
-if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-    if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|i386")
-        set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -msse2")
-    endif()
-endif()
 
 # Windows: <windows.h> pulls in <wingdi.h>, whose ERROR macro (0) breaks the
 # Severity::ERROR / AuditSeverity::ERROR enumerators. Nothing here uses GDI.
@@ -61,8 +53,13 @@ if(ENABLE_HARDENING)
     add_link_options(-pie ${NOCTURNE_HARDENING_FLAGS})
 endif()
 
+# There is no FIPS 140-3 mode (NKX-AUD-023). libsodium and liboqs are not
+# validated modules, and X25519 key agreement, XChaCha20-Poly1305, BLAKE2b
+# and Argon2id are not FIPS-approved algorithms. ENABLE_FIPS used to define a
+# macro that no code read; a build that still asks for it is told so instead.
 if(ENABLE_FIPS)
-    add_compile_definitions(NOCTURNE_FIPS_MODE)
+    message(WARNING "ENABLE_FIPS is ignored: Nocturne-KX has no FIPS 140-3 mode "
+                    "(libsodium and liboqs are not FIPS-validated modules).")
 endif()
 
 if(ENABLE_LTO AND NOT BUILD_FUZZER)
@@ -79,7 +76,32 @@ endif()
 # DEPENDENCIES
 # ============================================================================
 
-# libsodium (required)
+# Read `#define <macro> "<version>"` from <header> into <out_var>. Stops the
+# configuration when the header or the macro is missing, or when the version
+# is older than <minimum>, so a build never silently uses an unsupported
+# dependency (NKX-AUD-028).
+function(nocturne_require_header_version out_var name header macro minimum)
+    set(_version "")
+    if(EXISTS "${header}")
+        file(STRINGS "${header}" _define LIMIT_COUNT 1
+             REGEX "^[ \t]*#[ \t]*define[ \t]+${macro}[ \t]+\"[^\"]+\"")
+        if(_define MATCHES "\"([^\"]+)\"")
+            set(_version "${CMAKE_MATCH_1}")
+        endif()
+    endif()
+    if(_version STREQUAL "")
+        message(FATAL_ERROR "Cannot read ${macro} from ${header}; "
+                            "${name} >= ${minimum} is required.")
+    endif()
+    if(_version VERSION_LESS minimum)
+        message(FATAL_ERROR "${name} ${_version} (${header}) is too old; "
+                            "${name} >= ${minimum} is required.")
+    endif()
+    set(${out_var} "${_version}" PARENT_SCOPE)
+endfunction()
+
+# libsodium (required). 1.0.18 is the documented minimum (README).
+set(NOCTURNE_LIBSODIUM_MIN_VERSION 1.0.18)
 if(WIN32)
     # Windows: Try vcpkg or manual paths
     find_library(SODIUM_LIBRARY NAMES sodium libsodium PATHS
@@ -92,9 +114,12 @@ if(WIN32)
     )
 
     if(SODIUM_LIBRARY AND SODIUM_INCLUDE_DIR)
+        nocturne_require_header_version(SODIUM_VERSION libsodium
+            "${SODIUM_INCLUDE_DIR}/sodium/version.h" SODIUM_VERSION_STRING
+            ${NOCTURNE_LIBSODIUM_MIN_VERSION})
         set(SODIUM_LIBRARIES ${SODIUM_LIBRARY})
         set(SODIUM_INCLUDE_DIRS ${SODIUM_INCLUDE_DIR})
-        message(STATUS "Found libsodium: ${SODIUM_LIBRARY}")
+        message(STATUS "Found libsodium ${SODIUM_VERSION}: ${SODIUM_LIBRARY}")
     else()
         message(WARNING "libsodium not found on Windows. Install via vcpkg:")
         message(WARNING "  vcpkg install libsodium:x64-windows")
@@ -102,7 +127,7 @@ if(WIN32)
 else()
     # Unix: Use pkg-config
     find_package(PkgConfig REQUIRED)
-    pkg_check_modules(SODIUM REQUIRED libsodium)
+    pkg_check_modules(SODIUM REQUIRED libsodium>=${NOCTURNE_LIBSODIUM_MIN_VERSION})
 endif()
 
 # OpenSSL (TLS transport adapter) - optional
@@ -111,7 +136,16 @@ endif()
 # tls-send / tls-recv subcommands (so nocturne-kx links OpenSSL too).
 if(ENABLE_TLS_TRANSPORT)
     find_package(OpenSSL QUIET)
-    if(OpenSSL_FOUND)
+    # The transport needs OpenSSL 3.0 or later (SSL_get0_peer_certificate);
+    # an older one turns it off here instead of failing the build (Review
+    # TLS-7). The version is compared here rather than passed to
+    # find_package(): in config mode, OpenSSL's OpenSSLConfigVersion.cmake
+    # refuses a request below its own major version, so asking for 3.0
+    # would turn OpenSSL 4 away.
+    if(OpenSSL_FOUND AND OPENSSL_VERSION AND OPENSSL_VERSION VERSION_LESS 3.0)
+        message(STATUS "OpenSSL ${OPENSSL_VERSION} is older than 3.0; TLS transport adapter disabled.")
+        set(ENABLE_TLS_TRANSPORT OFF)
+    elseif(OpenSSL_FOUND)
         message(STATUS "Found OpenSSL: ${OPENSSL_VERSION} (${OPENSSL_SSL_LIBRARY})")
         add_compile_definitions(NOCTURNE_ENABLE_TLS_TRANSPORT)
     else()
@@ -121,8 +155,17 @@ if(ENABLE_TLS_TRANSPORT)
 endif()
 
 # liboqs (Post-Quantum Cryptography) - optional but recommended
-# Override discovery with -DLIBOQS_ROOT=<path> or the LIBOQS_ROOT env var.
+# Override discovery with -DLIBOQS_ROOT=<path> or the LIBOQS_ROOT env var;
+# -DBUILD_LIBOQS=ON skips discovery and builds the pinned release below.
 if(ENABLE_PQC)
+    # Oldest liboqs whose "ML-DSA-87" is the final FIPS 204 algorithm. 0.10 and
+    # 0.11 ship the draft under the same name, so their signatures do not
+    # interoperate with ours.
+    set(NOCTURNE_LIBOQS_MIN_VERSION 0.12.0)
+    # Release built by the fallback below, and the first one without the
+    # advisories published against 0.15.0 and older.
+    set(NOCTURNE_LIBOQS_PINNED_VERSION 0.16.0)
+
     set(LIBOQS_ROOT "" CACHE PATH "Optional root of a prebuilt liboqs install (contains include/ and lib/)")
     if(NOT LIBOQS_ROOT AND DEFINED ENV{LIBOQS_ROOT})
         set(LIBOQS_ROOT "$ENV{LIBOQS_ROOT}")
@@ -144,36 +187,51 @@ if(ENABLE_PQC)
     endif()
 
     # First try to find system-installed (or LIBOQS_ROOT-pointed) liboqs.
-    find_library(LIBOQS_LIBRARY NAMES oqs
-        HINTS ${_LIBOQS_HINT_LIB_DIRS}
-        PATHS "/usr/local/lib" "/usr/lib"
-    )
+    if(NOT BUILD_LIBOQS)
+        find_library(LIBOQS_LIBRARY NAMES oqs
+            HINTS ${_LIBOQS_HINT_LIB_DIRS}
+            PATHS "/usr/local/lib" "/usr/lib"
+        )
 
-    find_path(LIBOQS_INCLUDE_DIR oqs/oqs.h
-        HINTS ${_LIBOQS_HINT_INC_DIRS}
-        PATHS "/usr/local/include" "/usr/include"
-    )
+        find_path(LIBOQS_INCLUDE_DIR oqs/oqs.h
+            HINTS ${_LIBOQS_HINT_INC_DIRS}
+            PATHS "/usr/local/include" "/usr/include"
+        )
+    endif()
 
-    if(LIBOQS_LIBRARY AND LIBOQS_INCLUDE_DIR)
+    if(NOT BUILD_LIBOQS AND LIBOQS_LIBRARY AND LIBOQS_INCLUDE_DIR)
         message(STATUS "Found system liboqs: ${LIBOQS_LIBRARY}")
         message(STATUS "liboqs include: ${LIBOQS_INCLUDE_DIR}")
+        set(_LIBOQS_CONFIG_HEADER "${LIBOQS_INCLUDE_DIR}/oqs/oqsconfig.h")
         set(LIBOQS_FOUND TRUE)
     else()
-        # If not found, build liboqs from source using FetchContent
-        message(STATUS "System liboqs not found. Building from source...")
+        # Build the pinned release from source. URL_HASH pins the exact
+        # archive bytes, so a moved tag or a tampered download fails the
+        # configure step instead of being compiled in.
+        message(STATUS "Building liboqs ${NOCTURNE_LIBOQS_PINNED_VERSION} from source...")
         include(FetchContent)
+        if(POLICY CMP0135)
+            cmake_policy(SET CMP0135 NEW)  # extracted files get the extraction time
+        endif()
 
         FetchContent_Declare(
             liboqs
-            GIT_REPOSITORY https://github.com/open-quantum-safe/liboqs.git
-            GIT_TAG        0.12.0  # Latest stable release
-            GIT_SHALLOW    TRUE
+            # liboqs 0.16.0: tag 0.16.0 = commit 5a1a854b0dc9f2141bdc771c555ee60c37950183
+            URL      https://github.com/open-quantum-safe/liboqs/archive/refs/tags/0.16.0.tar.gz
+            URL_HASH SHA256=162d5b510518ee5f285f82fa1f16402a885176e818bf1b1a4c3c91c9a2f01eae
         )
 
         # Configure liboqs build options
         set(OQS_USE_OPENSSL OFF CACHE BOOL "Use OpenSSL" FORCE)
         set(OQS_BUILD_ONLY_LIB ON CACHE BOOL "Build only library" FORCE)
-        set(OQS_DIST_BUILD OFF CACHE BOOL "Distribution build" FORCE)
+        # Portable code with run-time CPU dispatch; OFF compiles for the build
+        # machine's CPU (-march=native), and the binary can die with SIGILL on
+        # an older one.
+        set(OQS_DIST_BUILD ON CACHE BOOL "Distribution build" FORCE)
+        # Only the algorithms Nocturne-KX calls (src/pqc/kem/mlkem_wrapper.hpp,
+        # src/pqc/sig/mldsa_wrapper.hpp); every other scheme stays out of the
+        # binary, together with its advisories.
+        set(OQS_MINIMAL_BUILD "KEM_ml_kem_1024;SIG_ml_dsa_87" CACHE STRING "liboqs algorithms to build" FORCE)
         set(OQS_ENABLE_TEST_CONSTANT_TIME OFF CACHE BOOL "Disable constant time tests" FORCE)
 
         # Fetch and build liboqs
@@ -183,9 +241,22 @@ if(ENABLE_PQC)
         set(LIBOQS_LIBRARY oqs)
         # Include both build directory (generated headers) and source directory
         set(LIBOQS_INCLUDE_DIR ${liboqs_BINARY_DIR}/include ${liboqs_SOURCE_DIR}/src)
+        set(_LIBOQS_CONFIG_HEADER "${liboqs_BINARY_DIR}/include/oqs/oqsconfig.h")
         set(LIBOQS_FOUND TRUE)
 
         message(STATUS "liboqs built from source successfully")
+    endif()
+
+    nocturne_require_header_version(LIBOQS_VERSION liboqs
+        "${_LIBOQS_CONFIG_HEADER}" OQS_VERSION_TEXT ${NOCTURNE_LIBOQS_MIN_VERSION})
+    message(STATUS "liboqs version: ${LIBOQS_VERSION}")
+    if(LIBOQS_VERSION VERSION_LESS NOCTURNE_LIBOQS_PINNED_VERSION)
+        message(WARNING
+            "liboqs ${LIBOQS_VERSION} is older than ${NOCTURNE_LIBOQS_PINNED_VERSION}, which "
+            "fixes published advisories (CVE-2026-44518, CVE-2026-44519, CVE-2026-46344, "
+            "CVE-2026-47738) in schemes a full liboqs build ships. ML-KEM-1024 and ML-DSA-87, "
+            "the only schemes Nocturne-KX calls, are not affected. Upgrade liboqs, or "
+            "configure with -DBUILD_LIBOQS=ON to build the pinned release.")
     endif()
 endif()
 
@@ -255,9 +326,13 @@ if(NOT BUILD_FUZZER)
         target_link_libraries(nocturne-kx ws2_32)
     endif()
 
-    # tls-send / tls-recv subcommands use src/tcp_tls_transport.hpp.
+    # tls-send / tls-recv subcommands use src/tcp_tls_transport.hpp, which
+    # on Windows also reads the system ROOT store (CryptoAPI, crypt32).
     if(ENABLE_TLS_TRANSPORT)
         target_link_libraries(nocturne-kx OpenSSL::SSL OpenSSL::Crypto)
+        if(WIN32)
+            target_link_libraries(nocturne-kx crypt32)
+        endif()
     endif()
 
     if(ENABLE_PQC)
@@ -392,6 +467,27 @@ if(BUILD_TESTS)
         )
         add_test(NAME core-foundation-test COMMAND core-foundation-test)
 
+        # CLI secret hygiene and input limits: owner-only, atomically
+        # written key files (NKX-AUD-017), capped reads (NKX-AUD-031), the
+        # in-process FileHSM passphrase, and global options on either side
+        # of the subcommand (NKX-AUD-019).
+        add_executable(cli-secrets-test
+            tests/core/test_file_io.cpp
+            tests/cli/test_cli_options.cpp
+            src/core/file_io.cpp
+            src/core/side_channel.cpp
+            src/security/inline/memory_protection.cpp
+        )
+        target_link_libraries(cli-secrets-test PRIVATE
+            Catch2::Catch2WithMain
+            ${SODIUM_LIBRARIES}
+        )
+        target_include_directories(cli-secrets-test PRIVATE
+            ${SODIUM_INCLUDE_DIRS}
+            ${CMAKE_CURRENT_SOURCE_DIR}/src
+        )
+        add_test(NAME cli-secrets-test COMMAND cli-secrets-test)
+
         # Protocol integration tests
         add_executable(protocol-integration-test
             tests/protocol/test_integration.cpp
@@ -514,7 +610,7 @@ if(BUILD_TESTS)
                 ${CMAKE_CURRENT_SOURCE_DIR}/src
             )
             if(WIN32)
-                target_link_libraries(tcp-tls-transport-test PRIVATE Ws2_32)
+                target_link_libraries(tcp-tls-transport-test PRIVATE Ws2_32 crypt32)
             endif()
             add_test(NAME tcp-tls-transport-test COMMAND tcp-tls-transport-test)
         endif()
@@ -573,8 +669,8 @@ if(BUILD_FUZZER)
     # macro guards the main()), so it pulls in the encrypt_packet_kem /
     # decrypt_packet_kem references to KEMFactory. Those symbols live in
     # kem_interface.cpp and kem_factory.cpp — link them explicitly here.
-    # The factory's PQC backends are gated by #ifdef NOCTURNE_ENABLE_PQC, so
-    # this stays compatible with the fuzzer's ENABLE_PQC=OFF build.
+    # The factory's PQC backends are gated by #ifdef NOCTURNE_ENABLE_PQC;
+    # with ENABLE_PQC=ON they need liboqs, wired up below.
     add_executable(nocturne-fuzzer
         tests/fuzzer_main.cpp
         src/core/side_channel.cpp
@@ -596,6 +692,10 @@ if(BUILD_FUZZER)
 
     # Link libraries
     target_link_libraries(nocturne-fuzzer ${SODIUM_LIBRARIES})
+    if(ENABLE_PQC)
+        target_include_directories(nocturne-fuzzer PRIVATE ${LIBOQS_INCLUDE_DIR})
+        target_link_libraries(nocturne-fuzzer ${LIBOQS_LIBRARY})
+    endif()
 
     # Use Clang's default stdlib (libstdc++ on Ubuntu/Debian). libFuzzer's
     # runtime is shipped pre-built against libstdc++, so forcing -stdlib=libc++
@@ -615,6 +715,12 @@ if(BUILD_FUZZER)
     endif()
 
     message(STATUS "Fuzzer target configured with compiler: ${CMAKE_CXX_COMPILER_ID}")
+endif()
+
+# Per-module libFuzzer harnesses (fuzz-<name>, Clang + BUILD_FUZZER) and their
+# standalone CTest drivers (fuzz-<name>-driver, BUILD_TESTS).
+if(BUILD_FUZZER OR BUILD_TESTS)
+    include(tests/fuzz/fuzz_targets.cmake)
 endif()
 
 # ============================================================================
@@ -638,6 +744,24 @@ if(BUILD_TESTS)
     if(ENABLE_PQC AND TARGET pqc-basic-test)
         install(TARGETS pqc-basic-test DESTINATION bin)
     endif()
+
+    # Configure-time dependency versions (NKX-AUD-028): configures this
+    # project against fake liboqs/libsodium installs and expects too-old ones
+    # to be refused. Parameters go through a generated file so that list
+    # values such as CMAKE_PREFIX_PATH reach the script unchanged.
+    set(_dep_test_dir "${CMAKE_CURRENT_BINARY_DIR}/dependency-version-test")
+    file(WRITE "${_dep_test_dir}/params.cmake"
+        "set(NKX_SOURCE_DIR [==[${CMAKE_CURRENT_SOURCE_DIR}]==])\n"
+        "set(NKX_WORK_DIR [==[${_dep_test_dir}/work]==])\n"
+        "set(NKX_GENERATOR [==[${CMAKE_GENERATOR}]==])\n"
+        "set(NKX_MAKE_PROGRAM [==[${CMAKE_MAKE_PROGRAM}]==])\n"
+        "set(NKX_C_COMPILER [==[${CMAKE_C_COMPILER}]==])\n"
+        "set(NKX_CXX_COMPILER [==[${CMAKE_CXX_COMPILER}]==])\n"
+        "set(NKX_TOOLCHAIN_FILE [==[${CMAKE_TOOLCHAIN_FILE}]==])\n"
+        "set(NKX_PREFIX_PATH [==[${CMAKE_PREFIX_PATH}]==])\n")
+    add_test(NAME dependency-version-test
+             COMMAND ${CMAKE_COMMAND} -DNKX_PARAMS=${_dep_test_dir}/params.cmake
+                     -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/cmake/dependency_versions.cmake)
 
     # CLI end-to-end tests: drive the real nocturne-kx binary (key
     # generation, encrypt/decrypt, header tampering, signatures, replay DB,
@@ -674,13 +798,12 @@ message(STATUS "")
 message(STATUS "Features:")
 message(STATUS "  Post-Quantum:    ${ENABLE_PQC}")
 if(ENABLE_PQC)
-    message(STATUS "  liboqs:          ${LIBOQS_LIBRARY}")
+    message(STATUS "  liboqs:          ${LIBOQS_LIBRARY} (${LIBOQS_VERSION})")
 endif()
 message(STATUS "  TLS Transport:   ${ENABLE_TLS_TRANSPORT}")
 message(STATUS "  Tests:           ${BUILD_TESTS}")
 message(STATUS "  Fuzzer:          ${BUILD_FUZZER}")
 message(STATUS "  Hardening:       ${ENABLE_HARDENING}")
-message(STATUS "  FIPS mode:       ${ENABLE_FIPS}")
 message(STATUS "  LTO:             ${ENABLE_LTO}")
 message(STATUS "  Sanitizers:      ${ENABLE_SANITIZERS}")
 message(STATUS "")

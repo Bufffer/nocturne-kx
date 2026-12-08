@@ -15,15 +15,15 @@ interface Feature {
 const features: Feature[] = [
   {
     title: 'Hybrid post-quantum KEM',
-    body: 'X25519 ⊕ ML-KEM-1024 with NIST SP 800-56C combiner. Defence-in-depth: an attacker must break both.',
+    body: 'X25519 ⊕ ML-KEM-1024, both secrets hashed together with keyed BLAKE2b. Recovering a packet key needs both.',
     href: './pqc/kem',
     iconPath:
       'M12 2 4 6v6c0 5 3.5 9.5 8 10 4.5-.5 8-5 8-10V6l-8-4Z',
     accent: 'cyan'
   },
   {
-    title: 'Bidirectional replay protection',
-    body: 'Prefix-based counter separation on a MAC-protected on-disk DB.',
+    title: 'Replay protection',
+    body: 'Opt-in per-signer counters in an encrypted on-disk DB. Needs a pinned signer; rollback detection needs the external counter file.',
     href: './guide/replay',
     iconPath:
       'M3 12a9 9 0 1 0 3.5-7.1M3 4v6h6',
@@ -31,7 +31,7 @@ const features: Feature[] = [
   },
   {
     title: 'PKCS#11 HSM integration',
-    body: 'Production-grade adapter, Thales, Utimaco, YubiHSM2, AWS CloudHSM, SoftHSM2. CKM_EDDSA + session pool.',
+    body: 'The Ed25519 signing key can stay on a PKCS#11 token (CKM_EDDSA). Tested with SoftHSM2 only; KEM and PQC keys are files.',
     href: './guide/hsm',
     iconPath:
       'M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z',
@@ -39,7 +39,7 @@ const features: Feature[] = [
   },
   {
     title: 'Hash-chained audit log',
-    body: 'BLAKE2b chain + per-record Ed25519 signatures + optional WORM directory. verify_chain replays the whole history.',
+    body: 'BLAKE2b chain + optional per-record Ed25519 signatures. Records only replay-DB rollback events today; truncation is not detected.',
     href: './guide/audit',
     iconPath:
       'M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Zm0 0v6h6M9 13h6M9 17h6',
@@ -47,7 +47,7 @@ const features: Feature[] = [
   },
   {
     title: 'Side-channel mitigations',
-    body: 'sodium_memcmp + sodium_memzero + clflush + branchless ct_select on top of constant-time libsodium/liboqs.',
+    body: 'Constant-time libsodium/liboqs primitives with sodium_memcmp and sodium_memzero. No random delays, cache flushes or fences: they were not a defence.',
     href: './architecture',
     iconPath:
       'M12 2v4M12 18v4M4.93 4.93l2.83 2.83M16.24 16.24l2.83 2.83M2 12h4M18 12h4M4.93 19.07l2.83-2.83M16.24 7.76l2.83-2.83',
@@ -55,7 +55,7 @@ const features: Feature[] = [
   },
   {
     title: 'Single binary, no GC',
-    body: 'C++23, libsodium, optional liboqs. Static or dynamic. ENABLE_HARDENING for hardened Docker builds.',
+    body: 'C++23 on libsodium, plus liboqs and OpenSSL when enabled. One invocation per message, no daemon. ENABLE_HARDENING adds RELRO, PIE and stack-protector flags.',
     href: './guide/quickstart',
     iconPath:
       'M20 17l-8-4-8 4M20 17l-8 4-8-4M20 17V7l-8-4-8 4v10M12 13V3',
@@ -68,11 +68,11 @@ const features: Feature[] = [
   <section class="nx-features">
     <header class="nx-features__header">
       <h2 class="nx-features__title">
-        Six primitives. One binary. Audit-trail by default.
+        Six primitives. One binary.
       </h2>
       <p class="nx-features__sub">
-        Nocturne-KX folds modern cryptography into the operational shape of a Unix tool.
-        text in, ciphertext out, every operation hash-chained.
+        Nocturne-KX folds modern cryptography into the operational shape of a Unix tool:
+        text in, ciphertext out, one invocation per message.
       </p>
     </header>
 

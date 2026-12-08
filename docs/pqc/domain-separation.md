@@ -17,22 +17,30 @@ bound to another, and the AEAD silently failed at decryption time
 without the receiver ever knowing why.
 
 
-After the fix, both sides bind to `NOCTURNE_PROTOCOL_VERSION` (currently
-4), distinct from the packet `ver` byte (currently 3). See
+After the fix, both sides bind to `pqc::PROTOCOL_VERSION` (currently
+4). It is a separate constant from the packet `ver` byte, which is also
+4 today. See
 [wire-format version policy](../guide/wire-format#version-policy).
 
 ## The labels
 
-| Context | Label string |
-|---------|--------------|
-| Hybrid KEM combiner | `"NOCTURNE/KEM/v" + PROTOCOL_VERSION + "/combine"` |
-| AEAD key derivation | `"NOCTURNE/AEAD/v" + PROTOCOL_VERSION + "/key"` |
-| DH ratchet root | `"NOCTURNE/RATCHET/v" + PROTOCOL_VERSION + "/root"` |
-| ReplayDB encryption key | `"NOCTURNE/REPLAY/v1/macsk"` |
+Every derivation is a BLAKE2b hash; most use their label as the BLAKE2b
+key.
 
-`PROTOCOL_VERSION` is the **logical** protocol version (currently 4),
-distinct from the packet `ver` byte (currently 3), see
-[wire format / version policy](../guide/wire-format#version-policy).
+| Context | Construction |
+|---------|--------------|
+| Hybrid KEM combiner | `BLAKE2b-256(key = "nocturne-hybrid-kem-v1", x25519_ss ‖ mlkem_ss ‖ u32be(PROTOCOL_VERSION) ‖ "encapsulation")` |
+| AEAD key, KEM modes | `BLAKE2b-256(key = "nocturne-kem-tx-v4", kem_secret)` |
+| AEAD key, X25519 mode | `BLAKE2b-256(key = "nocturne-tx-v3", crypto_kx session key)` |
+| `--ratchet` mix | `BLAKE2b-256(key = "nocturne-ratchet-v3", aead_key ‖ dh)` |
+| Packet associated data | prefix `"nocturne-pkt-aad-v4"` |
+| PQC signer key id | `BLAKE2b-256("nocturne-pqc-signer-id-v1" ‖ type ‖ u32le(len) ‖ pk)` |
+| ReplayDB encryption key | `BLAKE2b-256(key = "replaydb-enc", mac_key)` |
+| Handshake v2 | transcript prefix `"NOCTURNE-HS-V2"`, KDF context `"NKXHS002"` |
+| Double Ratchet | `"NocturneDR-v2"` (AD), `"NocturneDR-v2-RK"` / `-CK` / `-MK` (KDFs) |
+
+Only `PROTOCOL_VERSION` is a variable input; the version suffixes in the
+labels are fixed strings.
 
 ## Why this matters
 
@@ -72,7 +80,8 @@ sanitizer jobs couldn't. The lesson is now permanent:
 
 Bump `PROTOCOL_VERSION` when:
 
-- The combiner construction changes (e.g. SP 800-56C R2 → R3).
+- The combiner construction changes (e.g. to bind the KEM ciphertexts,
+  NKX-AUD-008).
 - The combiner inputs change (e.g. adding HQC alongside ML-KEM).
 - The AEAD key derivation function changes.
 
@@ -87,9 +96,10 @@ collision.
 
 ## Verifying domain separation
 
-The audit log records the negotiated `PROTOCOL_VERSION` per
-operation. If you ever see two records with the same plaintext,
-same key, and different ciphertexts, the labels are doing their job.
-If you see the same ciphertext under two different contexts, file an
-issue, that's a domain-separation regression and we want to know
-immediately.
+Nothing records the protocol version at run time; the audit log does
+not log encrypt or decrypt operations at all. The labels are the fixed
+strings in the table above. Apart from the PQC signer key id, no
+derivation has a known-answer test (NKX-AUD-032), so a changed label
+shows up only when a peer built from older code fails to decrypt. If you
+see the same ciphertext under two different contexts, file an issue;
+that is a domain-separation regression.

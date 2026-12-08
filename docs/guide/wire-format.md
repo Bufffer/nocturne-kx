@@ -1,9 +1,9 @@
 ---
 title: Wire format
-description: Every byte of the Nocturne-KX v3 packet, in order, with width and meaning.
+description: Every byte of the Nocturne-KX v4 packet, in order, with width and meaning.
 ---
 
-# Wire format <span class="nx-badge nx-badge--violet">v3</span>
+# Wire format <span class="nx-badge nx-badge--violet">v4</span>
 
 A Nocturne-KX packet is a length-prefixed binary frame. The shape is
 identical across classical X25519, hybrid X25519 ⊕ ML-KEM-1024, and
@@ -17,14 +17,17 @@ without re-parsing the rest.
 | Bit  | Constant            | Meaning                                          |
 |------|---------------------|--------------------------------------------------|
 | 0x01 | `FLAG_HAS_SIG`      | Detached Ed25519 signature at the tail.          |
-| 0x02 | `FLAG_HAS_RATCHET`  | DH-ratchet `ratchet_pk` block present.           |
+| 0x02 | `FLAG_HAS_RATCHET`  | `ratchet_pk` present (`--ratchet`). Its DH is with the receiver's long-term key: no forward secrecy. |
 | 0x04 | `FLAG_HAS_PQC_KEM`  | `eph_pk` is zeroed; KEM block present after head.|
-| 0x08 | `FLAG_HAS_PQC_SIG`  | Variable-length PQ signature at the tail.        |
+| 0x08 | `FLAG_HAS_PQC_SIG`  | Variable-length PQ signature block, before the Ed25519 signature. |
+| 0x10 | `FLAG_HAS_SIGNER_ED`  | 32-byte Ed25519 signer public key (signer binding). |
+| 0x20 | `FLAG_HAS_SIGNER_PQC` | 32-byte PQC signer key id (`pqc_signer_id`). |
 
-Bits are proven distinct single bits at compile time
-(`std::has_single_bit` + OR-sum) in `src/protocol/packet.hpp`. Adding a
-future flag is a one-line change there; the static_assert refuses to
-build until the value lands in the right slot.
+The deserializer rejects any other bit (`PacketFlagInconsistent`). Bits
+are proven distinct single bits at compile time (`std::has_single_bit` +
+OR-sum) in `src/core/flags.hpp`. Adding a future flag is a one-line
+change there; the static_assert refuses to build until the value lands
+in the right slot.
 
 ## Canonical byte order
 
@@ -36,38 +39,44 @@ never reorder bytes inside a primitive).
 ## Authenticated boundaries
 
 
-- **AEAD authenticates:** the canonical-bytes header prefix, the
-  `aad` field, and the ciphertext itself. Poly1305 tag is 16 B,
-  appended inline to the ciphertext per
-  `crypto_aead_xchacha20poly1305_ietf_encrypt`.
-- **Signature(s) authenticate:** every byte that precedes the
-  signature block. Reordering the signature behind another field
-  would let an attacker swap the AAD; the layout pins it.
+- **AEAD authenticates** (`aead_associated_data()` in
+  `src/protocol/packet.cpp`): a `"nocturne-pkt-aad-v4"` label, the
+  version, the flags with the two signature bits masked, `rotation_id`,
+  `eph_pk`, `nonce`, `counter`, and when present `ratchet_pk`, the
+  signer key, the signer key id and the KEM type, length and
+  ciphertext, then the length-prefixed `aad`,
+  plus the ciphertext itself. The Poly1305 tag is 16 B, appended inline
+  to the ciphertext per `crypto_aead_xchacha20poly1305_ietf_encrypt`.
+- **Signature(s) authenticate:** the whole packet serialised with the
+  signature flags cleared and the signature fields removed. Both
+  signers sign that same region, so adding or dropping one signature
+  does not invalidate the other. A receiver checks only the signatures
+  it pins; unsigned packets authenticate nobody.
 
 ## Maximum sizes
 
 | Field         | Cap                                | Source                              |
 |---------------|------------------------------------|-------------------------------------|
-| `MAX_PACKET_SIZE`   | 16 MiB                       | Frame-protocol DoS guard            |
-| `MAX_PQC_CT_SIZE`   | 2 KiB                        | `static_assert` against ML-KEM-1024 |
-| `MAX_PQC_SIG_SIZE`  | 8 KiB                        | `static_assert` against ML-DSA-87   |
-| `aad_len` + `ct_len`| `u32`                        | Wire field                          |
+| `MAX_PACKET_SIZE`     | 1 MiB                      | Largest single field `deserialize` reads |
+| `MAX_AAD_SIZE`        | 64 KiB                     | `aad_len`                           |
+| `MAX_CIPHERTEXT_SIZE` | 1 MiB                      | `ct_len`                            |
+| `MAX_PQC_KEM_CT_SIZE` | 4 KiB                      | KEM ciphertext (hybrid is 1601 B)   |
+| `MAX_PQC_SIG_SIZE`    | 8 KiB                      | PQC signature (hybrid is 4691 B)    |
 
 Oversized fields are rejected at `deserialize` time with
-`ErrorCode::PacketFieldOversized`, see `src/core/error.hpp` for the
-SIEM-stable error number.
+`ErrorCode::PacketFieldOversized` (202, see `src/core/error.hpp`).
 
 ## Version policy
 
-`NOCTURNE_PROTOCOL_VERSION` (currently 4) is **distinct** from the
-packet's `ver` byte (currently 3). The protocol version is the value
-bound into the KDF combiner for hybrid KEM secret derivation; the
-packet version is the on-the-wire format tag. They evolve on different
-axes:
+`pqc::PROTOCOL_VERSION` (currently 4, in `src/pqc/pqc_config.hpp`) is
+**distinct** from the packet's `ver` byte (`VERSION`, also 4 since the
+header-authentication change). The protocol version is the value bound
+into the KDF combiner for hybrid KEM secret derivation; the packet
+version is the on-the-wire format tag. They evolve on different axes:
 
-- A new hybrid combiner bumps `NOCTURNE_PROTOCOL_VERSION` without
-  touching the wire format.
-- A new wire field bumps `ver` without changing the combiner.
+- A new hybrid combiner bumps `pqc::PROTOCOL_VERSION` without touching
+  the wire format.
+- An incompatible wire change bumps `ver` without changing the combiner.
 
 Conflating these two surfaces silently (sender and receiver derive
 different secrets) was the bug fixed by commit `9b5c00b`, see

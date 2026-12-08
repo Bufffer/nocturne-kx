@@ -285,23 +285,17 @@ namespace nocturne {
 namespace hsm {
 
 /**
- * @brief Production-grade PKCS#11 HSM implementation
+ * @brief PKCS#11 v2.40 HSM implementation (Ed25519 via CKM_EDDSA)
  *
- * Supports:
- * - Thales Luna Network HSM
- * - Gemalto SafeNet
- * - Utimaco SecurityServer
- * - AWS CloudHSM
- * - YubiHSM2
- * - SoftHSM2 (testing only)
+ * Written for any PKCS#11 module that offers CKM_EDDSA (Thales Luna,
+ * Utimaco, AWS CloudHSM, YubiHSM2, ...). Only SoftHSM2 is tested (CI).
  *
  * Features:
- * - FIPS 140-3 Level 3+ compliance
- * - Session pooling for high throughput
- * - Automatic session recovery
- * - Comprehensive audit logging
+ * - No FIPS enforcement: require_fips is a label (see the constructor)
+ * - A fixed pool of sessions opened at start-up; no session recovery
+ * - In-memory audit trail (get_audit_trail); nothing is written to disk
  * - Thread-safe operations
- * - PIN/passphrase secure handling
+ * - PIN copies wiped after C_Login
  */
 class PKCS11HSM : public HSMInterface {
 private:
@@ -321,7 +315,7 @@ private:
     std::string key_label_;              // Guarded by key_cache_.mutex once constructed.
     std::atomic<bool> initialized_{false};
     std::atomic<bool> authenticated_{false};
-    bool require_fips_ = true;
+    bool require_fips_ = true;           // Reported by get_status() only; never enforced.
 
     // Cryptoki state belongs to the process, not to one PKCS11HSM. Each
     // module counts its users process-wide; C_Finalize runs when the last one
@@ -732,7 +726,14 @@ public:
      * @param library_path Path to PKCS#11 library (.so/.dll)
      * @param token_label Token label (e.g., "My HSM Token")
      * @param key_label Key label on HSM
-     * @param require_fips Require FIPS mode
+     * @param require_fips Operator-asserted label, copied into
+     *        HSMStatus::fips_mode by get_status() and used for nothing else.
+     *        It does not query the token, restrict mechanisms or refuse a
+     *        slot: PKCS#11 v2.40 has no standard token flag that reports
+     *        FIPS 140 validation or an approved mode, so this class cannot
+     *        check one (NKX-AUD-023). Confirm a token's FIPS mode with the
+     *        vendor's tools. Defaults to true, so get_status() reports
+     *        fips_mode = true for any token unless the caller passes false.
      */
     PKCS11HSM(const std::string& library_path,
              const std::string& token_label,

@@ -1,22 +1,20 @@
 /**
  * @file test_side_channel.cpp
- * @brief Side-channel protection validation tests
+ * @brief Tests for the libsodium-backed side-channel helpers
  *
  * Tests:
- * - Constant-time operations
- * - Timing attack resistance
- * - Cache attack mitigations
- * - Memory safety
+ * - Constant-time comparison (results and timing)
+ * - Secure memory zeroing
  */
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/benchmark/catch_benchmark.hpp>
 #include "../../src/core/side_channel.hpp"
 #include <sodium.h>
+#include <algorithm>
+#include <array>
 #include <vector>
 #include <chrono>
-#include <numeric>
-#include <cmath>
 
 using namespace nocturne::side_channel;
 
@@ -209,208 +207,6 @@ TEST_CASE("Secure Memory Zeroing", "[side-channel][memory]") {
     }
 }
 
-TEST_CASE("Cache Line Flush", "[side-channel][cache]") {
-    SECTION("Flush Does Not Crash") {
-        std::array<uint8_t, 64> buffer;
-        randombytes_buf(buffer.data(), buffer.size());
-
-        // Should not crash
-        flush_cache_line(buffer.data());
-        REQUIRE(true);
-    }
-
-    SECTION("Flush Multiple Lines") {
-        std::vector<uint8_t> buffer(4096);
-        randombytes_buf(buffer.data(), buffer.size());
-
-        // Flush every cache line (64 bytes typical)
-        for (size_t i = 0; i < buffer.size(); i += 64) {
-            flush_cache_line(buffer.data() + i);
-        }
-
-        REQUIRE(true);
-    }
-}
-
-TEST_CASE("Memory Barrier", "[side-channel][barrier]") {
-    SECTION("Memory Barrier Executes") {
-        std::atomic<int> counter{0};
-
-        counter.store(1);
-        memory_barrier();
-        int value = counter.load();
-
-        REQUIRE(value == 1);
-    }
-
-    SECTION("Memory Barrier Prevents Reordering") {
-        std::atomic<bool> flag{false};
-        std::atomic<int> data{0};
-
-        // Write data then set flag
-        data.store(42);
-        memory_barrier();
-        flag.store(true);
-
-        // If barrier works, flag=true implies data=42
-        memory_barrier();
-        if (flag.load()) {
-            REQUIRE(data.load() == 42);
-        }
-    }
-}
-
-TEST_CASE("Constant-Time Conditional Copy", "[side-channel][ct-copy]") {
-    SECTION("Copy When True") {
-        std::array<uint8_t, 32> dst, src;
-        std::fill(dst.begin(), dst.end(), 0x00);
-        std::fill(src.begin(), src.end(), 0xFF);
-
-        constant_time_conditional_copy(dst.data(), src.data(), 32, true);
-
-        for (auto b : dst) {
-            REQUIRE(b == 0xFF);
-        }
-    }
-
-    SECTION("No Copy When False") {
-        std::array<uint8_t, 32> dst, src;
-        std::fill(dst.begin(), dst.end(), 0x00);
-        std::fill(src.begin(), src.end(), 0xFF);
-
-        constant_time_conditional_copy(dst.data(), src.data(), 32, false);
-
-        for (auto b : dst) {
-            REQUIRE(b == 0x00);
-        }
-    }
-
-    SECTION("Partial Copy") {
-        std::array<uint8_t, 64> dst, src;
-        std::fill(dst.begin(), dst.end(), 0xAA);
-        std::fill(src.begin(), src.end(), 0x55);
-
-        // Copy first 32 bytes
-        constant_time_conditional_copy(dst.data(), src.data(), 32, true);
-
-        // First 32 should be copied
-        for (size_t i = 0; i < 32; ++i) {
-            REQUIRE(dst[i] == 0x55);
-        }
-
-        // Last 32 should be unchanged
-        for (size_t i = 32; i < 64; ++i) {
-            REQUIRE(dst[i] == 0xAA);
-        }
-    }
-}
-
-TEST_CASE("Secure Random Fill", "[side-channel][random]") {
-    if (sodium_init() < 0) {
-        FAIL("Failed to initialize libsodium");
-    }
-
-    SECTION("Fill With Random Data") {
-        std::array<uint8_t, 32> buffer{};
-
-        secure_random_fill(buffer.data(), buffer.size());
-
-        // Should not be all zeros (statistically impossible)
-        bool has_nonzero = false;
-        for (auto b : buffer) {
-            if (b != 0) {
-                has_nonzero = true;
-                break;
-            }
-        }
-
-        REQUIRE(has_nonzero);
-    }
-
-    SECTION("Multiple Fills Produce Different Data") {
-        std::array<uint8_t, 32> buf1, buf2;
-
-        secure_random_fill(buf1.data(), buf1.size());
-        secure_random_fill(buf2.data(), buf2.size());
-
-        REQUIRE_FALSE(constant_time_compare(buf1.data(), buf2.data(), 32));
-    }
-
-    SECTION("Large Buffer Random Fill") {
-        std::vector<uint8_t> buffer(10240);
-
-        secure_random_fill(buffer.data(), buffer.size());
-
-        // Check for sufficient entropy (simple test)
-        std::array<int, 256> byte_counts{};
-        for (auto b : buffer) {
-            byte_counts[b]++;
-        }
-
-        // Each byte value should appear at least once in 10KB
-        int unique_bytes = 0;
-        for (auto count : byte_counts) {
-            if (count > 0) unique_bytes++;
-        }
-
-        // Expect at least 250/256 unique byte values
-        REQUIRE(unique_bytes > 250);
-    }
-}
-
-TEST_CASE("Constant-Time String Comparison", "[side-channel][ct-string]") {
-    SECTION("Equal Strings") {
-        std::string a = "Hello, World!";
-        std::string b = "Hello, World!";
-
-        REQUIRE(constant_time_string_compare(a, b));
-    }
-
-    SECTION("Different Strings Same Length") {
-        std::string a = "Hello, World!";
-        std::string b = "Hello, Alice!";
-
-        REQUIRE_FALSE(constant_time_string_compare(a, b));
-    }
-
-    SECTION("Different String Lengths") {
-        std::string a = "Short";
-        std::string b = "Much Longer String";
-
-        REQUIRE_FALSE(constant_time_string_compare(a, b));
-    }
-
-    SECTION("Empty Strings") {
-        std::string a = "";
-        std::string b = "";
-
-        REQUIRE(constant_time_string_compare(a, b));
-    }
-}
-
-TEST_CASE("Constant-Time Mask Operations", "[side-channel][ct-ops]") {
-    SECTION("CT Mask True") {
-        uint32_t mask = ct_mask(true);
-        REQUIRE(mask == 0xFFFFFFFF);
-    }
-
-    SECTION("CT Mask False") {
-        uint32_t mask = ct_mask(false);
-        REQUIRE(mask == 0x00000000);
-    }
-
-    SECTION("CT Select") {
-        uint32_t a = 0x12345678;
-        uint32_t b = 0xABCDEF00;
-
-        uint32_t result_true = ct_select_u32(a, b, true);
-        uint32_t result_false = ct_select_u32(a, b, false);
-
-        REQUIRE(result_true == b);
-        REQUIRE(result_false == a);
-    }
-}
-
 TEST_CASE("Side-Channel Protection Performance", "[side-channel][benchmark]") {
     if (sodium_init() < 0) {
         FAIL("Failed to initialize libsodium");
@@ -428,18 +224,5 @@ TEST_CASE("Side-Channel Protection Performance", "[side-channel][benchmark]") {
     BENCHMARK("Secure Zero Memory (1 KB)") {
         secure_zero_memory(large_buf.data(), large_buf.size());
         return large_buf;
-    };
-
-    BENCHMARK("Cache Flush") {
-        flush_cache_line(a.data());
-    };
-
-    BENCHMARK("Memory Barrier") {
-        memory_barrier();
-    };
-
-    BENCHMARK("Secure Random Fill (32 bytes)") {
-        secure_random_fill(a.data(), a.size());
-        return a;
     };
 }

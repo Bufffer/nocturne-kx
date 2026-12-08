@@ -1,0 +1,417 @@
+/// @file test_file_io.cpp
+/// @brief write_secret_file(): owner-only, atomic key files (NKX-AUD-017).
+///        read_all() / read_all_into(): inputs refused before they are
+///        buffered (NKX-AUD-031), read without a library buffer.
+
+#include <catch2/catch_test_macros.hpp>
+#include <catch2/matchers/catch_matchers_string.hpp>
+
+#include "core/file_io.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <string>
+#include <string_view>
+#include <system_error>
+#include <thread>
+#include <vector>
+
+#include <sodium.h>
+
+#ifdef _WIN32
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  ifndef NOMINMAX
+#    define NOMINMAX
+#  endif
+#  include <windows.h>
+#  include <aclapi.h>
+#else
+#  include <sys/stat.h>
+#  include <sys/types.h>
+#endif
+
+namespace fs = std::filesystem;
+using Catch::Matchers::ContainsSubstring;
+using nocturne::Bytes;
+
+namespace {
+
+/// A fresh directory under the system temp directory, removed with its
+/// contents at the end of the test.
+class ScratchDir {
+  public:
+    ScratchDir() {
+        nocturne::check_sodium();
+        std::array<std::uint8_t, 8> rnd{};
+        randombytes_buf(rnd.data(), rnd.size());
+        static constexpr std::string_view kHex = "0123456789abcdef";
+        std::string name = "nkx-file-io-";
+        for (const std::uint8_t b : rnd) {
+            name += kHex[b >> 4];
+            name += kHex[b & 0x0F];
+        }
+        path_ = fs::temp_directory_path() / name;
+        fs::create_directories(path_);
+    }
+    ~ScratchDir() {
+        std::error_code ec;
+        fs::remove_all(path_, ec);
+    }
+    ScratchDir(const ScratchDir&)            = delete;
+    ScratchDir& operator=(const ScratchDir&) = delete;
+
+    [[nodiscard]] const fs::path& path() const noexcept { return path_; }
+
+  private:
+    fs::path path_;
+};
+
+void write_plain_file(const fs::path& p, const Bytes& data) {
+    std::ofstream f{p, std::ios::binary | std::ios::trunc};
+    f.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
+    REQUIRE(f.good());
+}
+
+Bytes file_bytes(const fs::path& p) {
+    std::ifstream f{p, std::ios::binary};
+    return Bytes{std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>()};
+}
+
+std::vector<std::string> entries_of(const fs::path& dir) {
+    std::vector<std::string> names;
+    for (const auto& e : fs::directory_iterator(dir)) names.push_back(e.path().filename().string());
+    std::sort(names.begin(), names.end());
+    return names;
+}
+
+#ifdef _WIN32
+
+/// The SID of the user this process runs as.
+std::vector<std::byte> current_user() {
+    HANDLE token = nullptr;
+    REQUIRE(::OpenProcessToken(::GetCurrentProcess(), TOKEN_QUERY, &token));
+    DWORD len = 0;
+    ::GetTokenInformation(token, TokenUser, nullptr, 0, &len);
+    std::vector<std::byte> buf(len);
+    const BOOL ok = ::GetTokenInformation(token, TokenUser, buf.data(), len, &len);
+    ::CloseHandle(token);
+    REQUIRE(ok);
+    return buf;
+}
+
+/// Windows' 0600: a protected DACL (nothing inherited) with exactly one
+/// entry, which allows the current user.
+bool owner_only(const fs::path& p) {
+    PACL                 dacl = nullptr;
+    PSECURITY_DESCRIPTOR sd   = nullptr;
+    if (::GetNamedSecurityInfoW(p.c_str(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+                                nullptr, nullptr, &dacl, nullptr, &sd) != ERROR_SUCCESS) {
+        return false;
+    }
+    struct Freer {
+        PSECURITY_DESCRIPTOR sd;
+        ~Freer() { ::LocalFree(sd); }
+    } const freer{sd};
+
+    SECURITY_DESCRIPTOR_CONTROL control  = 0;
+    DWORD                       revision = 0;
+    if (!::GetSecurityDescriptorControl(sd, &control, &revision) ||
+        (control & SE_DACL_PROTECTED) == 0 || dacl == nullptr || dacl->AceCount != 1) {
+        return false;
+    }
+    void* ace = nullptr;
+    if (!::GetAce(dacl, 0, &ace)) return false;
+    auto* const allowed = static_cast<ACCESS_ALLOWED_ACE*>(ace);
+    if (allowed->Header.AceType != ACCESS_ALLOWED_ACE_TYPE) return false;
+
+    auto user = current_user();
+    const PSID user_sid = reinterpret_cast<TOKEN_USER*>(user.data())->User.Sid;
+    return ::EqualSid(&allowed->SidStart, user_sid) != FALSE;
+}
+
+#else
+
+/// POSIX: exactly mode 0600.
+bool owner_only(const fs::path& p) {
+    struct stat st{};
+    REQUIRE(::lstat(p.c_str(), &st) == 0);
+    return (st.st_mode & 07777) == 0600;
+}
+
+/// Pins the usual default umask (022) for a scope. The old writer created
+/// secret keys 0644 under it.
+class Umask022 {
+  public:
+    Umask022() noexcept : old_{::umask(022)} {}
+    ~Umask022() { ::umask(old_); }
+    Umask022(const Umask022&)            = delete;
+    Umask022& operator=(const Umask022&) = delete;
+
+  private:
+    mode_t old_;
+};
+
+#endif
+
+}  // namespace
+
+TEST_CASE("write_secret_file creates a key file that only its owner can read",
+          "[file_io][secrets]") {
+    ScratchDir     dir;
+    const fs::path target = dir.path() / "receiver_x25519_sk.bin";
+    const Bytes    secret{0x01, 0x02, 0x03, 0xFE, 0xFF};
+    {
+#ifndef _WIN32
+        const Umask022 usual_umask;
+#endif
+        nocturne::write_secret_file(target, secret);
+    }
+
+    CHECK(owner_only(target));
+    CHECK(file_bytes(target) == secret);
+    // The temporary file it wrote first was renamed, not left behind.
+    CHECK(entries_of(dir.path()) == std::vector<std::string>{"receiver_x25519_sk.bin"});
+}
+
+TEST_CASE("write_secret_file replaces a readable key file instead of writing into it",
+          "[file_io][secrets]") {
+    ScratchDir     dir;
+    const fs::path target = dir.path() / "sender_ed25519_sk.bin";
+    write_plain_file(target, Bytes(64, 0xAA));  // An old key, default permissions.
+#ifndef _WIN32
+    REQUIRE(::chmod(target.c_str(), 0644) == 0);
+#endif
+    REQUIRE_FALSE(owner_only(target));
+
+    const Bytes secret(64, 0x5C);
+    nocturne::write_secret_file(target, secret);
+
+    CHECK(owner_only(target));
+    CHECK(file_bytes(target) == secret);
+    CHECK(entries_of(dir.path()) == std::vector<std::string>{"sender_ed25519_sk.bin"});
+}
+
+#ifndef _WIN32
+TEST_CASE("write_secret_file replaces a symlink and leaves the file it points to alone",
+          "[file_io][secrets]") {
+    ScratchDir     dir;
+    const fs::path victim = dir.path() / "victim.txt";
+    const Bytes    original{'k', 'e', 'e', 'p'};
+    write_plain_file(victim, original);
+    const fs::path link = dir.path() / "sk.bin";
+    fs::create_symlink(victim, link);
+
+    nocturne::write_secret_file(link, Bytes(32, 0x11));
+
+    CHECK(file_bytes(victim) == original);
+    CHECK_FALSE(fs::is_symlink(link));
+    CHECK(owner_only(link));
+}
+#endif
+
+TEST_CASE("write_key_pair writes the secret key owner-only and the public key normally",
+          "[file_io][secrets]") {
+    ScratchDir     dir;
+    const fs::path pk = dir.path() / "receiver_x25519_pk.bin";
+    const fs::path sk = dir.path() / "receiver_x25519_sk.bin";
+    write_plain_file(pk, Bytes(32, 0x01));  // An old pair, replaced as a whole.
+    write_plain_file(sk, Bytes(32, 0x02));
+    {
+#ifndef _WIN32
+        const Umask022 usual_umask;
+#endif
+        nocturne::write_key_pair(pk, Bytes(32, 0xAA), sk, Bytes(32, 0xBB));
+    }
+
+    CHECK(file_bytes(pk) == Bytes(32, 0xAA));
+    CHECK(file_bytes(sk) == Bytes(32, 0xBB));
+    CHECK(owner_only(sk));
+    CHECK_FALSE(owner_only(pk));
+    CHECK(entries_of(dir.path()) ==
+          std::vector<std::string>{"receiver_x25519_pk.bin", "receiver_x25519_sk.bin"});
+}
+
+TEST_CASE("write_key_pair changes neither file when either cannot be written",
+          "[file_io][secrets]") {
+    // gen-receiver/gen-signer used to replace the public key in place and
+    // only then try the secret key, so a failure there left a new pk next
+    // to the old sk (Review CLI-7).
+    ScratchDir     dir;
+    const fs::path pk      = dir.path() / "pk.bin";
+    const fs::path sk      = dir.path() / "sk.bin";
+    const fs::path missing = dir.path() / "missing-dir";
+    write_plain_file(pk, Bytes(32, 0x01));
+    write_plain_file(sk, Bytes(32, 0x02));
+
+    CHECK_THROWS_AS(nocturne::write_key_pair(pk, Bytes(32, 0xAA), missing / "sk.bin", Bytes(32, 0xBB)),
+                    nocturne::IOError);
+    CHECK(file_bytes(pk) == Bytes(32, 0x01));
+
+    CHECK_THROWS_AS(nocturne::write_key_pair(missing / "pk.bin", Bytes(32, 0xAA), sk, Bytes(32, 0xBB)),
+                    nocturne::IOError);
+    CHECK(file_bytes(sk) == Bytes(32, 0x02));
+
+    // No staged file is left behind either.
+    CHECK(entries_of(dir.path()) == std::vector<std::string>{"pk.bin", "sk.bin"});
+}
+
+TEST_CASE("is_owner_only tells an owner-only key file from a readable one",
+          "[file_io][secrets]") {
+    // security-check judged Windows files by std::filesystem's permission
+    // bits, which copy the owner's bits to group and others there, so every
+    // key looked world-readable, owner-only ones included (Review CLI-9).
+    ScratchDir     dir;
+    const fs::path secret = dir.path() / "receiver_x25519_sk.bin";
+    const fs::path plain  = dir.path() / "receiver_x25519_pk.bin";
+    nocturne::write_secret_file(secret, Bytes(32, 0x11));
+    write_plain_file(plain, Bytes(32, 0x22));
+#ifndef _WIN32
+    REQUIRE(::chmod(plain.c_str(), 0644) == 0);
+#endif
+
+    CHECK(nocturne::is_owner_only(secret));
+    CHECK_FALSE(nocturne::is_owner_only(plain));
+    CHECK_THROWS_AS(nocturne::is_owner_only(dir.path() / "absent.bin"), nocturne::IOError);
+}
+
+TEST_CASE("write_secret_file fails without leaving anything behind",
+          "[file_io][secrets]") {
+    ScratchDir     dir;
+    const fs::path target = dir.path() / "missing-dir" / "sk.bin";
+
+    CHECK_THROWS_AS(nocturne::write_secret_file(target, Bytes(32, 0x22)), nocturne::IOError);
+    CHECK(fs::is_empty(dir.path()));
+}
+
+TEST_CASE("read_all with a cap reads up to the cap and refuses one byte more",
+          "[file_io][limits]") {
+    ScratchDir     dir;
+    const fs::path p = dir.path() / "input.bin";
+    write_plain_file(p, Bytes(100, 0x42));
+
+    CHECK(nocturne::read_all(p, 100) == Bytes(100, 0x42));
+    CHECK_THROWS_WITH(nocturne::read_all(p, 99), ContainsSubstring("exceeds the 99-byte limit"));
+    CHECK_THROWS_AS(nocturne::read_all(p, 99), nocturne::IOError);
+    CHECK(nocturne::read_all(p) == Bytes(100, 0x42));  // Within the default cap.
+
+    const fs::path empty = dir.path() / "empty.bin";
+    write_plain_file(empty, Bytes{});
+    CHECK(nocturne::read_all(empty, 0).empty());
+
+    CHECK_THROWS_AS(nocturne::read_all(dir.path() / "absent.bin", 100), nocturne::IOError);
+}
+
+TEST_CASE("the one-argument read_all is capped too", "[file_io][limits]") {
+    ScratchDir     dir;
+    const fs::path p = dir.path() / "large.bin";
+    { std::ofstream create{p, std::ios::binary}; }
+    std::error_code ec;
+    fs::resize_file(p, nocturne::kReadAllDefaultMaxBytes + 1, ec);
+    if (ec) SKIP("cannot create a " << nocturne::kReadAllDefaultMaxBytes + 1 << "-byte file: " << ec.message());
+
+    // It used to read a file of any size, and a stream until it ended or
+    // memory ran out (Review CLI-5 / XC-6).
+    CHECK_THROWS_WITH(nocturne::read_all(p), ContainsSubstring("exceeds the 67108864-byte limit"));
+}
+
+TEST_CASE("read_all_into reads a file into the caller's buffer and refuses one byte more",
+          "[file_io][limits][secrets]") {
+    ScratchDir     dir;
+    const fs::path p = dir.path() / "key.bin";
+    write_plain_file(p, Bytes{1, 2, 3, 4});
+
+    std::array<std::uint8_t, 4> exact{};
+    CHECK(nocturne::read_all_into(p, exact) == 4);
+    CHECK(exact == std::array<std::uint8_t, 4>{1, 2, 3, 4});
+
+    std::array<std::uint8_t, 6> roomy{};
+    roomy.fill(0xEE);
+    CHECK(nocturne::read_all_into(p, roomy) == 4);
+    CHECK(roomy == std::array<std::uint8_t, 6>{1, 2, 3, 4, 0xEE, 0xEE});  // The rest is left alone.
+
+    std::array<std::uint8_t, 3> small{};
+    small.fill(0xEE);
+    CHECK_THROWS_WITH(nocturne::read_all_into(p, small), ContainsSubstring("exceeds the 3-byte limit"));
+    CHECK(small == std::array<std::uint8_t, 3>{});  // Wiped on failure.
+
+    const fs::path empty = dir.path() / "empty.bin";
+    write_plain_file(empty, Bytes{});
+    CHECK(nocturne::read_all_into(empty, exact) == 0);
+    CHECK_THROWS_AS(nocturne::read_all_into(dir.path() / "absent.bin", exact), nocturne::IOError);
+}
+
+#ifdef _WIN32
+TEST_CASE("read_all reads a pipe to its end and bounds it", "[file_io][limits]") {
+    // A named pipe whose server writes `data` and then closes its end: the
+    // client sees the end of the input as ERROR_BROKEN_PIPE.
+    const auto serve = [](const std::wstring& name, const Bytes& data) {
+        HANDLE pipe = ::CreateNamedPipeW(name.c_str(), PIPE_ACCESS_OUTBOUND,
+                                         PIPE_TYPE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS, 1,
+                                         64 * 1024, 64 * 1024, 0, nullptr);
+        REQUIRE(pipe != INVALID_HANDLE_VALUE);
+        return std::thread{[pipe, &data] {
+            if (::ConnectNamedPipe(pipe, nullptr) || ::GetLastError() == ERROR_PIPE_CONNECTED) {
+                for (std::size_t off = 0; off < data.size();) {
+                    DWORD       written = 0;
+                    const DWORD chunk   = static_cast<DWORD>(std::min<std::size_t>(data.size() - off, 4096));
+                    if (!::WriteFile(pipe, data.data() + off, chunk, &written, nullptr)) break;
+                    off += written;
+                }
+                ::FlushFileBuffers(pipe);
+            }
+            ::CloseHandle(pipe);
+        }};
+    };
+    std::array<std::uint8_t, 8> rnd{};
+    randombytes_buf(rnd.data(), rnd.size());
+    std::wstring name = LR"(\\.\pipe\nkx-file-io-)";
+    for (const std::uint8_t b : rnd) name += static_cast<wchar_t>(L'a' + (b % 26));
+
+    Bytes data(200 * 1024);  // Several chunks: the buffer has to grow.
+    for (std::size_t i = 0; i < data.size(); ++i) data[i] = static_cast<std::uint8_t>(i * 7);
+
+    std::thread server = serve(name, data);
+    CHECK(nocturne::read_all(name, data.size()) == data);
+    server.join();
+
+    server = serve(name + L"-over", data);
+    CHECK_THROWS_WITH(nocturne::read_all(name + L"-over", data.size() - 1),
+                      ContainsSubstring("exceeds the 204799-byte limit"));
+    server.join();
+
+    CHECK(nocturne::read_all("NUL", 16).empty());
+}
+#endif
+
+#ifndef _WIN32
+TEST_CASE("read_all refuses a huge file before allocating for it", "[file_io][limits]") {
+    ScratchDir     dir;
+    const fs::path p = dir.path() / "huge.bin";
+    { std::ofstream create{p, std::ios::binary}; }
+    std::error_code ec;
+    fs::resize_file(p, std::uintmax_t{64} << 30, ec);  // 64 GiB, sparse: no disk space used.
+    if (ec) SKIP("this file system cannot hold a sparse 64 GiB file: " << ec.message());
+
+    // Reading this whole used to mean a 64 GiB allocation.
+    CHECK_THROWS_WITH(nocturne::read_all(p, 1024 * 1024),
+                      ContainsSubstring("exceeds the 1048576-byte limit"));
+}
+
+TEST_CASE("read_all bounds a stream that reports no size", "[file_io][limits]") {
+    // /dev/zero never ends, so only the bounded read stops it.
+    CHECK_THROWS_WITH(nocturne::read_all("/dev/zero", 4096),
+                      ContainsSubstring("exceeds the 4096-byte limit"));
+    CHECK_THROWS_WITH(nocturne::read_all("/dev/zero"), ContainsSubstring("exceeds the 67108864-byte limit"));
+    CHECK(nocturne::read_all("/dev/null", 4096).empty());
+
+    std::array<std::uint8_t, 64> key{};
+    CHECK_THROWS_WITH(nocturne::read_all_into("/dev/zero", key), ContainsSubstring("exceeds the 64-byte limit"));
+    CHECK(nocturne::read_all_into("/dev/null", key) == 0);
+}
+#endif

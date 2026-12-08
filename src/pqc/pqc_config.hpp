@@ -95,16 +95,6 @@
 #endif
 #endif
 
-/**
- * @brief Enable side-channel protection in PQC operations
- *
- * Applies constant-time operations, cache flushing, and random delays
- * to PQC key generation, encapsulation, and signing.
- */
-#ifndef NOCTURNE_PQC_SIDE_CHANNEL_PROTECTION
-#define NOCTURNE_PQC_SIDE_CHANNEL_PROTECTION 1
-#endif
-
 // ============================================================================
 // TESTING AND DEBUGGING
 // ============================================================================
@@ -217,7 +207,6 @@ struct Config {
     bool pqc_enabled = NOCTURNE_ENABLE_PQC;
     bool algorithm_agility = NOCTURNE_ENABLE_ALGORITHM_AGILITY;
     bool backward_compat = NOCTURNE_ENABLE_BACKWARD_COMPAT;
-    bool side_channel_protection = NOCTURNE_PQC_SIDE_CHANNEL_PROTECTION;
     bool verbose_logging = NOCTURNE_PQC_VERBOSE_LOGGING;
     int rollout_percentage = NOCTURNE_PQC_ROLLOUT_PERCENTAGE;
     bool allow_fallback = NOCTURNE_ALLOW_PQC_FALLBACK;

@@ -28,7 +28,7 @@ jobs:
 
     steps:
     - name: Checkout code
-      uses: actions/checkout@v4
+      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
     - name: Install dependencies
       run: |
@@ -46,6 +46,9 @@ jobs:
     # ------------------------------------------------------------------------
     # cppcheck (C/C++ static analyzer)
     # ------------------------------------------------------------------------
+    # Report only, by design (--error-exitcode=0): --enable=all includes
+    # style and performance checks. The gating cppcheck run is the
+    # security-scan job in cmake.yml.
     - name: Run cppcheck
       run: |
         cppcheck \
@@ -59,7 +62,7 @@ jobs:
           src/ nocturne-kx.cpp
 
     - name: Upload cppcheck results
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
       with:
         name: cppcheck-report
         path: cppcheck-report.xml
@@ -74,6 +77,11 @@ jobs:
           -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
           -DCMAKE_CXX_COMPILER=clang++
 
+    # Report only, not a gate. Warnings alone never fail clang-tidy; what
+    # fails it here is compile errors: the runner's default clang (18) cannot
+    # build this code's std::expected usage (cmake.yml needs clang-19 +
+    # libstdc++-14 for that). A non-zero exit is therefore surfaced as a
+    # warning annotation instead of being discarded by `|| true`.
     - name: Run clang-tidy
       run: |
         clang-tidy \
@@ -81,24 +89,27 @@ jobs:
           --checks='*,-fuchsia-*,-google-*,-llvm-*,-modernize-use-trailing-return-type' \
           src/**/*.cpp \
           nocturne-kx.cpp \
-          || true  # Don't fail build on warnings (for now)
+          || echo "::warning title=clang-tidy (report only)::clang-tidy exited with $?"
 
     # ------------------------------------------------------------------------
     # CodeQL Analysis (GitHub Security)
     # ------------------------------------------------------------------------
     - name: Initialize CodeQL
-      uses: github/codeql-action/init@v4
+      uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
       with:
         languages: cpp
         queries: security-extended
 
+    # Own build directory: `build` is configured with clang++ (18) above and
+    # would keep that compiler, which cannot compile src/core/result.hpp.
+    # The default GCC builds the project (cmake.yml's main job).
     - name: Build for CodeQL
       run: |
-        cmake -B build -DCMAKE_BUILD_TYPE=Release
-        cmake --build build
+        cmake -B build-codeql -DCMAKE_BUILD_TYPE=Release
+        cmake --build build-codeql
 
     - name: Perform CodeQL Analysis
-      uses: github/codeql-action/analyze@v4
+      uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
       with:
         category: "/language:cpp"
 
@@ -111,14 +122,17 @@ jobs:
 
     steps:
     - name: Checkout code
-      uses: actions/checkout@v4
+      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
     # ------------------------------------------------------------------------
     # SBOM Generation (Software Bill of Materials)
     # ------------------------------------------------------------------------
+    # Installer fetched from a fixed commit (tag v1.57.2) and told which
+    # release to install; it checks the binary against the release's
+    # checksums.txt.
     - name: Install syft
       run: |
-        curl -sSfL https://raw.githubusercontent.com/anchore/syft/main/install.sh | sh -s -- -b /usr/local/bin
+        curl -sSfL https://raw.githubusercontent.com/anchore/syft/1a72047fd46c72e0a12ee77e24b23d2316753d08/install.sh | sh -s -- -b /usr/local/bin v1.57.2
 
     - name: Generate SBOM
       run: |
@@ -126,7 +140,7 @@ jobs:
         syft dir:. -o cyclonedx-json > sbom.cyclonedx.json
 
     - name: Upload SBOM artifacts
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
       with:
         name: sbom
         path: |
@@ -136,16 +150,19 @@ jobs:
     # ------------------------------------------------------------------------
     # Vulnerability Scanning with Grype
     # ------------------------------------------------------------------------
+    # Same scheme as syft: installer at a fixed commit (tag v0.122.1).
     - name: Install grype
       run: |
-        curl -sSfL https://raw.githubusercontent.com/anchore/grype/main/install.sh | sh -s -- -b /usr/local/bin
+        curl -sSfL https://raw.githubusercontent.com/anchore/grype/8f3ddeddc4a4ed6314248aaf0a7c510f98db8882/install.sh | sh -s -- -b /usr/local/bin v0.122.1
 
+    # --fail-on high is the gate; `|| true` used to cancel it.
     - name: Scan for vulnerabilities
       run: |
-        grype dir:. --fail-on high --output json > grype-report.json || true
+        grype dir:. --fail-on high --output json > grype-report.json
 
     - name: Upload vulnerability report
-      uses: actions/upload-artifact@v4
+      if: always()  # the report matters most when the scan failed
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
       with:
         name: vulnerability-report
         path: grype-report.json
@@ -164,13 +181,13 @@ jobs:
 
     steps:
     - name: Checkout code
-      uses: actions/checkout@v4
+      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
     - name: Set up Docker Buildx
-      uses: docker/setup-buildx-action@v3
+      uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
 
     - name: Build Docker image
-      uses: docker/build-push-action@v5
+      uses: docker/build-push-action@ca052bb54ab0790a636c9b5f226502c73d547a25 # v5.4.0
       with:
         context: .
         file: ./Dockerfile
@@ -184,7 +201,7 @@ jobs:
     # Trivy Container Scan
     # ------------------------------------------------------------------------
     - name: Run Trivy vulnerability scanner
-      uses: aquasecurity/trivy-action@master
+      uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
       with:
         image-ref: ${{ env.IMAGE_NAME }}:${{ env.IMAGE_TAG }}
         format: 'sarif'
@@ -192,20 +209,20 @@ jobs:
         severity: 'CRITICAL,HIGH'
 
     - name: Upload Trivy results to GitHub Security
-      uses: github/codeql-action/upload-sarif@v4
+      uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
       if: always()
       with:
         sarif_file: 'trivy-results.sarif'
 
     - name: Run Trivy (JSON output)
-      uses: aquasecurity/trivy-action@master
+      uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
       with:
         image-ref: ${{ env.IMAGE_NAME }}:${{ env.IMAGE_TAG }}
         format: 'json'
         output: 'trivy-report.json'
 
     - name: Upload Trivy JSON report
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
       with:
         name: trivy-report
         path: trivy-report.json
@@ -214,11 +231,16 @@ jobs:
     # Dockle Container Linter
     # ------------------------------------------------------------------------
     - name: Run Dockle
-      uses: erzz/dockle-action@v1
+      uses: erzz/dockle-action@e8a7c41f36f1236ca3282b298d425ffbfdb2e922 # v1.4.1
       with:
         image: ${{ env.IMAGE_NAME }}:${{ env.IMAGE_TAG }}
-        exit-code: '0'  # Don't fail on warnings
-        exit-level: fatal
+        dockle-version: '0.4.15'  # the action downloads "latest" otherwise
+        # Fail on FATAL findings only; WARN/INFO are reported. The old
+        # `exit-level: fatal` is not an input of this action (GitHub ignores
+        # unknown inputs with a warning), so `exit-code: '0'` was all that
+        # applied and it hid FATAL findings as well.
+        failure-threshold: FATAL
+        exit-code: '1'
 
   # ===========================================================================
   # Secret Scanning
@@ -229,7 +251,7 @@ jobs:
 
     steps:
     - name: Checkout code
-      uses: actions/checkout@v4
+      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       with:
         fetch-depth: 0  # Full history for gitleaks
 
@@ -237,7 +259,7 @@ jobs:
     # Gitleaks (Secret detection)
     # ------------------------------------------------------------------------
     - name: Run Gitleaks
-      uses: gitleaks/gitleaks-action@v2
+      uses: gitleaks/gitleaks-action@ff98106e4c7b2bc287b24eaf42907196329070c7 # v2.3.9
       env:
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
@@ -247,12 +269,13 @@ jobs:
     - name: TruffleHog OSS
       # Skip on push to main where BASE==HEAD
       if: github.event_name == 'pull_request' || github.event.before != github.event.after
-      uses: trufflesecurity/trufflehog@main
+      uses: trufflesecurity/trufflehog@4ef51f69ca6347aaa76a5e64a87eac9c0c909f71 # v3.100.1
       with:
         path: ./
         base: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
         head: HEAD
         extra_args: --debug --only-verified
+        version: 3.100.1  # scanner image tag; the action runs ":latest" otherwise
 
   # ===========================================================================
   # License Compliance
@@ -260,20 +283,26 @@ jobs:
   license-check:
     name: License Compliance Check
     runs-on: ubuntu-latest
+    # FOSSA needs an API key. Without the secret the FOSSA steps show as
+    # skipped; with it, a failed analysis fails the job. (It used to run
+    # `fossa analyze || true`, which hid both cases.)
+    env:
+      FOSSA_API_KEY: ${{ secrets.FOSSA_API_KEY }}
 
     steps:
     - name: Checkout code
-      uses: actions/checkout@v4
+      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
+    # Installer at a fixed commit (tag v3.24.0), installing that release.
     - name: Install FOSSA CLI
+      if: env.FOSSA_API_KEY != ''
       run: |
-        curl -H 'Cache-Control: no-cache' https://raw.githubusercontent.com/fossas/fossa-cli/master/install-latest.sh | bash
+        curl -sSfL https://raw.githubusercontent.com/fossas/fossa-cli/04b76a3d2f94c71443f45f1c255d714b51f20ec4/install-latest.sh | bash -s -- -b /usr/local/bin v3.24.0
 
     - name: Run FOSSA analysis
+      if: env.FOSSA_API_KEY != ''
       run: |
-        fossa analyze || true  # May require FOSSA_API_KEY
-      env:
-        FOSSA_API_KEY: ${{ secrets.FOSSA_API_KEY }}
+        fossa analyze
 
   # ===========================================================================
   # Supply Chain Security
@@ -288,20 +317,20 @@ jobs:
 
     steps:
     - name: Checkout code
-      uses: actions/checkout@v4
+      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
     # ------------------------------------------------------------------------
     # Scorecard (OpenSSF)
     # ------------------------------------------------------------------------
     - name: Run Scorecard
-      uses: ossf/scorecard-action@v2.4.0
+      uses: ossf/scorecard-action@62b2cac7ed8198b15735ed49ab1e5cf35480ba46 # v2.4.0
       with:
         results_file: scorecard-results.sarif
         results_format: sarif
         publish_results: false  # Disabled - requires interactive OAuth
 
     - name: Upload Scorecard results
-      uses: github/codeql-action/upload-sarif@v4
+      uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
       with:
         sarif_file: scorecard-results.sarif
 
@@ -316,17 +345,19 @@ jobs:
 
     steps:
     - name: Download all artifacts
-      uses: actions/download-artifact@v4
+      uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
 
     - name: Generate security summary
       run: |
         echo "# Security Scan Summary" >> $GITHUB_STEP_SUMMARY
         echo "" >> $GITHUB_STEP_SUMMARY
-        echo "## Scans Completed" >> $GITHUB_STEP_SUMMARY
-        echo "- ✅ Static Analysis (cppcheck, clang-tidy, CodeQL)" >> $GITHUB_STEP_SUMMARY
-        echo "- ✅ Dependency Scan (SBOM, Grype)" >> $GITHUB_STEP_SUMMARY
-        echo "- ✅ Container Scan (Trivy, Dockle)" >> $GITHUB_STEP_SUMMARY
-        echo "- ✅ Secret Detection (Gitleaks, TruffleHog)" >> $GITHUB_STEP_SUMMARY
+        # Real job results; this list used to print ✅ for every scan, even
+        # for jobs that had failed.
+        echo "## Scan Results" >> $GITHUB_STEP_SUMMARY
+        echo "- Static Analysis (cppcheck, clang-tidy, CodeQL): ${{ needs.static-analysis.result }}" >> $GITHUB_STEP_SUMMARY
+        echo "- Dependency Scan (SBOM, Grype): ${{ needs.dependency-scan.result }}" >> $GITHUB_STEP_SUMMARY
+        echo "- Container Scan (Trivy, Dockle): ${{ needs.container-scan.result }}" >> $GITHUB_STEP_SUMMARY
+        echo "- Secret Detection (Gitleaks, TruffleHog): ${{ needs.secret-scan.result }}" >> $GITHUB_STEP_SUMMARY
         echo "" >> $GITHUB_STEP_SUMMARY
         echo "## Artifacts" >> $GITHUB_STEP_SUMMARY
         echo "- SBOM (SPDX, CycloneDX)" >> $GITHUB_STEP_SUMMARY

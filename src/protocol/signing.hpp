@@ -2,10 +2,10 @@
 /// @brief Ed25519 detached signature wrappers.
 ///
 /// These wrappers exist so call sites don't repeat the libsodium
-/// invocation pattern (with its `unsigned long long*` siglen out-param
-/// and the constant-time verify postlude) at every signer / verifier
-/// site. Both functions are inline header-only because they're tiny
-/// and called from the hot encrypt/decrypt path.
+/// invocation pattern (with its `unsigned long long*` siglen out-param)
+/// at every signer / verifier site. Both functions are inline
+/// header-only because they're tiny and called from the hot
+/// encrypt/decrypt path.
 ///
 /// **What this file is NOT.** The post-quantum signature stack (ML-DSA
 /// + hybrid) lives in @ref src/pqc/sig/. This header is intentionally
@@ -18,7 +18,6 @@
 #pragma once
 
 #include "../core/byte_span.hpp"
-#include "../core/side_channel.hpp"
 
 #include <array>
 #include <cstdint>
@@ -66,10 +65,8 @@ ed25519_sign(BytesView                                                       mes
 /// @par Pre  @p pk is a valid Ed25519 public key (libsodium does not
 ///           verify membership in the prime-order subgroup beyond a
 ///           cheap canonical-form check).
-/// @par Side-channel: a randomized delay + memory barrier are inserted
-///                    after the verify to break coarse timing oracles
-///                    that try to distinguish "tag check failed" from
-///                    "tag check passed" by call-site latency.
+/// @par Side-channel: none needed; the message, public key and signature
+///                    are all public.
 /// @par Exception safety: noexcept.
 [[nodiscard]] inline bool ed25519_verify(
     BytesView                                                    message,
@@ -78,8 +75,6 @@ ed25519_sign(BytesView                                                       mes
 {
     const int result = crypto_sign_verify_detached(
         sig.data(), message.data(), message.size(), pk.data());
-
-    side_channel::memory_barrier();
 
     return result == 0;
 }

@@ -145,8 +145,8 @@ onUnmounted(() => {
 
       <p class="nx-hero__tagline">
         Nocturne-KX is a C++23 cryptographic communication toolkit built on libsodium and ML-KEM-1024.
-        Hybrid PQC key exchange, bidirectional replay protection,
-        and PKCS#11 HSM integration in a single binary.
+        Hybrid PQC key exchange, opt-in replay protection,
+        and PKCS#11 HSM signing in a single binary. Research prototype, not independently audited.
       </p>
 
       <div class="nx-hero__actions">
@@ -170,8 +170,8 @@ onUnmounted(() => {
           <div class="nx-metric__label">hybrid KEM ciphertext</div>
         </div>
         <div class="nx-metric">
-          <div class="nx-metric__value">FIPS 140-3</div>
-          <div class="nx-metric__label">PKCS#11 HSM ready</div>
+          <div class="nx-metric__value">PKCS#11</div>
+          <div class="nx-metric__label">HSM signing (Ed25519)</div>
         </div>
         <div class="nx-metric">
           <div class="nx-metric__value">Single binary</div>

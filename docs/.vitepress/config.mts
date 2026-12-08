@@ -10,7 +10,7 @@ export default defineConfig({
   lang: 'en-US',
   title: 'Nocturne-KX',
   description:
-    'Hybrid post-quantum key encapsulation and bidirectional replay protection for nation-state threat models. C++23, libsodium, ML-KEM-1024.',
+    'Hybrid post-quantum key encapsulation and opt-in replay protection. C++23, libsodium, ML-KEM-1024. Research prototype, not independently audited.',
 
   cleanUrls: true,
   lastUpdated: true,
@@ -25,7 +25,7 @@ export default defineConfig({
       {
         property: 'og:description',
         content:
-          'Hybrid PQC KEM, bidirectional replay protection, PKCS#11 HSM. C++23, single binary.'
+          'Hybrid PQC KEM, opt-in replay protection, PKCS#11 HSM signing. C++23, single binary. Research prototype.'
       }
     ],
     ['link', { rel: 'icon', type: 'image/svg+xml', href: '/nocturne-kx/favicon.svg' }],
@@ -121,7 +121,7 @@ export default defineConfig({
 
     footer: {
       message:
-        'Hybrid PQC KEM and bidirectional replay protection. Nocturne-KX™ is a trademark of Halil İbrahim Serdaroğlu.',
+        'Hybrid PQC KEM and opt-in replay protection. Nocturne-KX™ is a trademark of Halil İbrahim Serdaroğlu.',
       copyright: 'Copyright © 2025-2026 Halil İbrahim Serdaroğlu · MIT License'
     },
 

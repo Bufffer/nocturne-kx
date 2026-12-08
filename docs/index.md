@@ -20,7 +20,7 @@ features: []
 
 <section class="nx-section nx-section--narrow">
 
-## Wire format <span class="nx-badge nx-badge--violet">v3</span>
+## Wire format <span class="nx-badge nx-badge--violet">v4</span>
 
 Every Nocturne packet is a length-prefixed, version-tagged binary frame.
 Hover any field for its role and size; everything optional is hatched.
@@ -47,11 +47,14 @@ later" and "lattice-based standards are mandatory" is closing fast.
 Nocturne-KX is the answer for teams that need to ship a single binary
 *today* that:
 
-- defends against state-level adversaries with a hybrid X25519 ⊕ ML-KEM-1024 KEM,
-- protects every channel with bidirectional replay detection on a MAC-protected DB,
-- speaks PKCS#11 v2.40 to real HSMs (Thales, Utimaco, YubiHSM2, AWS CloudHSM, SoftHSM2 for dev),
-- hash-chains every operation into a verifiable, Ed25519-signed audit log,
-- and never leaves clean-up to the caller, `secure_zero_memory` + `flush_cache_line` + `memory_barrier` are the default.
+- encrypts with a hybrid X25519 ⊕ ML-KEM-1024 KEM (`--kem hybrid`), so recording traffic today does not help a future quantum attacker,
+- offers replay detection on an encrypted, MAC-keyed DB (opt-in, and only for packets from a pinned signer),
+- signs with an Ed25519 key held in a PKCS#11 v2.40 token (tested against SoftHSM2; written for Thales, Utimaco, YubiHSM2, AWS CloudHSM),
+- can keep a hash-chained, Ed25519-signed audit log, which today records only replay-DB rollback events,
+- and wipes key material with `sodium_memzero` when it is done with it (not yet every copy, NKX-AUD-017).
+
+It is a research prototype without an independent audit, and packets
+have no forward secrecy.
 
 [Read the threat model →](./guide/threat-model)
 
@@ -62,16 +65,16 @@ Nocturne-KX is the answer for teams that need to ship a single binary
 ## Trusted primitives, conservative choices
 
 ::: tip Cryptographic stack
-**Classical:** X25519 ECDH (RFC 7748), Ed25519 (RFC 8032), XChaCha20-Poly1305 (RFC 8439), BLAKE2b, Argon2id.
+**Classical:** X25519 ECDH (RFC 7748), Ed25519 (RFC 8032), XChaCha20-Poly1305 (draft-irtf-cfrg-xchacha), BLAKE2b, Argon2id.
 **Post-quantum:** ML-KEM-1024 (NIST FIPS 203, Level 5), ML-DSA-87 (NIST FIPS 204, Level 5) via liboqs.
-**Combiner:** NIST SP 800-56C Revision 2 KDF with explicit domain separation per protocol version.
+**Combiner:** keyed BLAKE2b over both shared secrets, labelled per protocol version. Project-specific, not an SP 800-56C KDF; packets authenticate the KEM ciphertext in the AEAD associated data.
 :::
 
 ::: warning Operational defaults
-**Replay:** strict monotonic counter; same-counter packets rejected.
-**Rotation:** `--min-rotation` floor on receiver; stale keys are not silently accepted.
-**Audit:** every CLI invocation writes a JSONL record; chain head is computable in O(records).
-**HSM:** keys never leave the device in plaintext (FIPS 140-3 path); FileHSM exists only for dev.
+**Replay:** off unless you pass `--replay-db` (plus `--mac-key` and a pinned signer); then a counter at or below the last one seen is rejected.
+**Rotation:** `--min-rotation` drops packets whose sender-declared `rotation_id` is below the floor. It does not identify keys; retire a key by pinning its successor.
+**Audit:** `--audit-log` records only replay-DB rollback events and an optional anchor, not encrypt or decrypt.
+**HSM:** only the Ed25519 signing key can live in a PKCS#11 token, and it signs there; FileHSM exists only for dev. There is no FIPS mode.
 :::
 
 </section>

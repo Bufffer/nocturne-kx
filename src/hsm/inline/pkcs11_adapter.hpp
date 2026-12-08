@@ -13,7 +13,9 @@
 ///                         required for sign on most tokens. The PIN
 ///                         buffer is securely zeroed after authenticate
 ///                         returns.
-///   - `NOCTURNE_HSM_FIPS` "1" to enforce FIPS mode (default: 0).
+///   - `NOCTURNE_HSM_FIPS` "1" sets the PKCS11HSM require_fips label
+///                         (default: 0). It is reported, never enforced:
+///                         no slot or mechanism is refused.
 ///
 /// **Why an adapter.** The enterprise `nocturne::hsm::PKCS11HSM` has a
 /// richer surface (audit trail, dual-control approvals, key

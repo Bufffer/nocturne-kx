@@ -86,10 +86,6 @@ public:
             side_channel::secure_zero_memory(kp.secret_key.data(), kp.secret_key.size());
             throw std::runtime_error("ML-DSA-87 keypair generation failed");
         }
-        if (Config::instance().side_channel_protection) {
-            side_channel::flush_cache_line(kp.secret_key.data());
-            side_channel::memory_barrier();
-        }
         return kp;
     }
 

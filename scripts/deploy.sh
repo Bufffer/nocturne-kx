@@ -5,6 +5,13 @@
 # Usage: ./scripts/deploy.sh [environment] [options]
 # Environments: local, dev, staging, production
 # Options: --build-only, --no-security-scan, --skip-tests
+#
+# WARNING (NKX-AUD-025): this script does not deploy a working service.
+# nocturne-kx is a one-shot CLI with no daemon mode, the image is not expected
+# to start (see the Dockerfile), and the Kubernetes Deployment it applies
+# crash-loops, so `kubectl rollout status` times out. run_tests() runs no
+# tests: the distroless image has no /bin/sh and the failure only logs a
+# warning. Trivy and Dockle findings never fail the script.
 # =============================================================================
 
 set -euo pipefail  # Exit on error, undefined var, pipe failure

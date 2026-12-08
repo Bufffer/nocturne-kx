@@ -18,10 +18,12 @@
 /// designated initializer instead of relying on positional defaults.
 ///
 /// @par Thread safety
-///   The functions hold no global state of their own; thread safety
-///   is delegated to whatever @c ReplayDB / @c HSMInterface instance
-///   the caller passes through @c EncryptOptions::replay_db /
-///   @c EncryptOptions::signer.
+///   The only global state is the atomic clock counter senders use
+///   without a replay DB (see @c EncryptOptions::replay_db). Otherwise
+///   thread safety is delegated to whatever @c ReplayDB / @c HSMInterface
+///   instance the caller passes through @c EncryptOptions::replay_db /
+///   @c EncryptOptions::signer. A ReplayDB is shared between threads, not
+///   between processes: it locks its store for as long as it exists.
 /// @par Error contract (P6.1b)
 ///   All four entry points return `Result<Bytes>`. Every adversarial or
 ///   recoverable failure is a typed @ref Error — AEAD auth failure,
@@ -61,9 +63,11 @@ struct EncryptOptions {
     /// @c DecryptOptions::min_rotation_id on the receive side.
     std::uint32_t rotation_id{0};
 
-    /// Mix an ephemeral DH share into the AEAD key for forward secrecy.
-    /// Honored by @ref encrypt_packet; ignored by @ref encrypt_packet_kem
-    /// (the KEM already supplies the ephemeral half).
+    /// Mix a second ephemeral DH share into the AEAD key. This gives NO
+    /// forward secrecy (NKX-AUD-007): the extra DH is with the receiver's
+    /// same long-term X25519 key, so whoever obtains that key recomputes
+    /// it from the public ratchet_pk in the packet. Honored by
+    /// @ref encrypt_packet; ignored by @ref encrypt_packet_kem.
     bool use_ratchet{false};
 
     /// Optional classical Ed25519 signer. When set, the packet is bound to
@@ -75,9 +79,41 @@ struct EncryptOptions {
     /// @c SignerBindingMismatch.
     HSMInterface* signer{nullptr};
 
-    /// Optional on-disk counter tracker. When set, the sender consumes
-    /// a monotonic counter per (receiver, session) tuple and writes it
-    /// into the packet.
+    /// Source of the packet counter, which receivers with a replay DB
+    /// require to strictly increase per (signer, session).
+    ///
+    /// When set, the sender takes the next value of one sequence per
+    /// receiver key (1, 2, 3, ...; shared by all sessions and signers).
+    /// The read, the increment and the write happen under the DB's lock,
+    /// so threads sharing the DB never send the same counter. Processes
+    /// cannot share one DB file at the same time: a ReplayDB holds the
+    /// file's lock from construction to destruction, and another process
+    /// (or a second ReplayDB on the same file) waits up to
+    /// @c ReplayDB::kLockWait and then fails. Share one ReplayDB between
+    /// threads, or run the processes one after another.
+    ///
+    /// When null, the counter is the wall-clock time in microseconds
+    /// since the Unix epoch (@c std::chrono::system_clock), raised to the
+    /// previous value + 1 when needed, so it strictly increases within
+    /// the process. Assumption: the system clock never goes back across
+    /// restarts (no backward NTP step, manual change or RTC reset). If it
+    /// does, or if a process restarts while its counter is still ahead of
+    /// the clock (possible only after bursts above one packet per
+    /// microsecond), receivers reject the new packets as replays until
+    /// the clock passes the last counter they accepted. The counter also
+    /// reveals the sender's clock at encryption time. Do not move a sender
+    /// from clock counters to a DB for a receiver that already saw them:
+    /// DB counters start at 1 and would be rejected. For the same reason a
+    /// sender DB must not be lost or re-created: its counters start at 1
+    /// again, and every receiver that accepted the old ones rejects the
+    /// new ones for good. Recovery takes a new signing key (a fresh scope
+    /// at each receiver) or a new receiver DB, which accepts every earlier
+    /// packet again.
+    ///
+    /// The counter is taken, and the DB written, before the signer is
+    /// checked: an encrypt that then fails (@c HsmUnhealthy,
+    /// @c HsmKeyNotFound, a PQC key-size mismatch) uses up one counter
+    /// value and one DB write. Receivers accept the gap.
     ReplayDB* replay_db{nullptr};
 
     /// Discriminator bound into signature transcripts and replay-counter
@@ -113,7 +149,9 @@ struct DecryptOptions {
     /// after the AEAD tag verifies. The signer binding is the packet's
     /// AEAD- and signature-covered signer identity, so independent
     /// senders have independent counters and a packet cannot be re-signed
-    /// into another signer's scope.
+    /// into another signer's scope. Concurrent receivers share one
+    /// ReplayDB object (threads); another process cannot open the same
+    /// file while one holds it (see @c EncryptOptions::replay_db).
     ReplayDB* replay_db{nullptr};
 
     /// Reject packets whose @c rotation_id is below this floor.

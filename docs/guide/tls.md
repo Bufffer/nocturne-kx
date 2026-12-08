@@ -10,17 +10,23 @@ packet over `TcpTlsTransport`, a sibling of `MemoryTransport`
 implemented on top of OpenSSL.
 
 TLS here is a *transport*, not the cryptography. The packet itself is
-already encrypted, signed, and replay-protected by `encrypt`. TLS
-adds:
+already encrypted by `encrypt` (and signed or replay-protected if you
+asked for that). TLS adds:
 
 - Network reachability over arbitrary IP infrastructure.
 - Optional mutual authentication (mTLS) against a CA bundle.
-- Server certificate verification with SNI hostname pinning.
+- Server certificate verification on every connection: the chain
+  against `--ca` (default: the system trust store; see
+  [Trust store](../cli/tls#trust-store)) and the name against
+  `--sni` (default: `--host`). `--insecure-skip-verify` is the only way
+  to turn it off.
 
 ## Requirements
 
 - Build with `-DENABLE_TLS_TRANSPORT=ON` (default).
-- OpenSSL ≥ 3.0 in the link line (libssl-dev on Debian / Ubuntu).
+- OpenSSL ≥ 3.0 in the link line (libssl-dev on Debian / Ubuntu). With
+  an older OpenSSL (1.1.1 on RHEL 8, Debian 11, Ubuntu 20.04) CMake says
+  so and builds without the TLS transport.
 
 ## Receiver
 
@@ -75,29 +81,42 @@ mTLS client cert:
 | TLS version       | 1.3 only          | No              |
 | Cipher policy     | OpenSSL default 1.3 | No            |
 | Framing           | 4-byte BE length prefix | No        |
-| Max frame size    | 16 MiB            | No              |
+| Max frame size    | one 2 MiB packet + 22 B of frame fields | No |
 | Auto retry        | `SSL_MODE_AUTO_RETRY` | No          |
 | Compression       | Disabled          | No              |
+| Server verification (`tls-send`) | On: chain against `--ca` (or the system trust store), name against `--sni` (or `--host`) | `--insecure-skip-verify` (testing only) |
+| Connections per `tls-recv` | Until one delivers a packet; failing clients are skipped | No |
+| TCP connect limit | 10 s per address  | `TlsConfig::connect_timeout` (library) |
+| Handshake limit   | 10 s in total     | `TlsConfig::handshake_timeout` (library) |
+| Frame start limit | 30 s from the call | `TlsConfig::io_timeout` (library) |
+| Whole frame limit | 30 s per frame    | `TlsConfig::frame_timeout` (library) |
+| Connection limit  | none; `tls-recv`: 8 s and 4 frames | `TlsConfig::connection_timeout` (library) |
 
-The "no override" defaults are intentional, TLS-the-protocol has
-been weakened often enough by knobs that we picked the conservative
-end of every dial.
+Every limit is a fixed deadline: bytes that trickle in do not move it.
+
+The fixed protocol settings (version, ciphers, framing, compression)
+are intentional.
 
 ## Composing with `encrypt`/`decrypt`
 
 ```bash
 # Sender pipeline
-nocturne-kx encrypt --rx-pk bob.pk --kem hybrid --in note.txt --out msg.pkt
-nocturne-kx tls-send --host bob.internal --port 8443 --ca ca.pem --in msg.pkt
+nocturne-kx encrypt --rx-pk bob.pk --kem hybrid \
+  --pqc-sign-key alice_sig.sk --pqc-sign-pk alice_sig.pk --pqc-sig-type hybrid \
+  --in note.txt --out msg.pkt
+nocturne-kx tls-send --host bob.internal --port 8443 --ca ca.pem --sni bob.internal --in msg.pkt
 
 # Receiver pipeline (run on bob's box)
 nocturne-kx tls-recv --port 8443 --cert s.crt --key s.key --out msg.pkt
-nocturne-kx decrypt --rx-pk bob.pk --rx-sk bob.sk --in msg.pkt --out note.txt
+nocturne-kx decrypt --rx-pk bob.pk --rx-sk bob.sk \
+  --expect-pqc-signer alice_sig.pk --pqc-sig-type hybrid \
+  --in msg.pkt --out note.txt
 ```
 
 Why split? Because the on-the-wire packet is *already* end-to-end
-authenticated. TLS is an availability + addressability layer; if it
-breaks tomorrow the packet is still safe to handle out of band
+encrypted, and authenticated when it is signed and the receiver pins
+the signer, as above. TLS is an availability + addressability layer;
+if it breaks tomorrow the packet is still safe to handle out of band
 (USB stick, paper QR, ham radio). The CLI never loses the property
 that ciphertext is independent of transport.
 
@@ -109,6 +128,30 @@ that ciphertext is independent of transport.
   uses `DATA(seq=1) + CLOSE(seq=2)` for a clean one-shot.
 - Certificates are loaded from disk per invocation; no global state
   is shared across runs.
-- The TLS code is exercised in CI on every push: `tests/protocol/test_tcp_tls_transport.cpp`
-  covers TLS 1.3 loopback, mTLS, missing-cert rejection, and graceful
-  peer close.
+- Without `--ca`, OpenSSL's default store is the system trust store on
+  Linux. On Windows it is not (an MSYS2 build looks under
+  `C:/msys64/ucrt64/etc/ssl`, usually empty), so the client also reads
+  the Windows ROOT store through CryptoAPI and keeps only the roots
+  Windows itself would accept for a TLS server: Microsoft restricts some
+  roots to code signing or other purposes, and distrusts others from a
+  date on, through store properties OpenSSL does not see.
+- Every network wait runs against a fixed deadline (see Defaults). An
+  idle limit that each byte restarted let one peer hold `tls-recv`
+  forever with a byte every 29 s. `tls-recv` serves one client at a
+  time and gives each 8 s from accept to its last frame, under the 10 s
+  `tls-send` allows for its handshake, so a sender queued behind a
+  stalling client still gets through. Serving clients in parallel (with
+  a cap) would also stop a client that keeps reconnecting; that is not
+  done yet.
+- `TlsAcceptor::accept` throws `TlsConnectionError` (`TlsTimeoutError`
+  for a stall) when one client fails and stays usable; `tls-recv` logs
+  the error and accepts the next client. When `accept()` itself runs out
+  of descriptors or buffers (`EMFILE`, `ENFILE`, `ENOBUFS`, `ENOMEM`), it
+  pauses 100 ms and throws `TlsAcceptorBusy`, also a
+  `TlsConnectionError`: the client stays queued, and `tls-recv` reports
+  it and keeps listening.
+- The TLS code is exercised in CI on pushes and pull requests to `main`:
+  `tests/protocol/test_tcp_tls_transport.cpp` covers TLS 1.3 loopback,
+  mTLS, missing-cert rejection, graceful peer close, server verification
+  (untrusted CA, wrong host name, the explicit opt-out), the time limits,
+  and clients that fail or do not speak TLS.

@@ -7,7 +7,7 @@ description: Generate a Nocturne-KX receiver KEM keypair (X25519, hybrid, or pur
 
 Generate the keypair the *receiver* of a Nocturne packet needs. The
 public key is what the sender pins via `--rx-pk`; the secret key
-must stay on the receiver's box (or in an HSM).
+must stay on the receiver's box. KEM keys cannot live in an HSM.
 
 ## Synopsis
 
@@ -19,7 +19,7 @@ nocturne-kx gen-receiver <outdir> [--kem x25519|hybrid|mlkem]
 
 | Argument | Default  | Description |
 |----------|----------|-------------|
-| `&lt;outdir&gt;` | required | Directory the key files are written to. Created if missing. |
+| `<outdir>` | required | Directory the key files are written to. Created if missing. |
 | `--kem`    | `x25519` | KEM algorithm. See [KEM modes](../pqc/kem). |
 
 ## Output files
@@ -39,7 +39,7 @@ sizes on read.
 # Default classical X25519
 nocturne-kx gen-receiver ./keys
 
-# Hybrid PQC (recommended for production)
+# Hybrid PQC (recommended)
 nocturne-kx gen-receiver ./keys --kem hybrid
 
 # Pure ML-KEM-1024
@@ -48,18 +48,26 @@ nocturne-kx gen-receiver ./keys --kem mlkem
 
 ## Security notes
 
-- The secret key is written with `0600` permissions where the
-  filesystem honours them. `security-check` reports world-readable
-  permissions as a warning.
-- For production, generate the keypair on the eventual receiver box
-  and never transfer the secret key, or generate inside an HSM and
-  export only the public key.
-- The `NCHSM2` format wraps a secret key under an Argon2id-derived
-  AEAD; pass the passphrase via `NOCTURNE_HSM_PASSPHRASE` to use it.
+- The secret key file is owner-only from the moment it exists: mode
+  `0600` on POSIX, and on Windows a protected ACL that grants only the
+  current user. Both files are written to temporary files first and only
+  then renamed into place, replacing any older pair, so a failure while
+  writing (a full disk, a directory that refuses new files) leaves the old
+  pair as it was. File systems without permissions (FAT, exFAT, some
+  network shares) cannot enforce either. `security-check`, run in the key
+  directory, warns about a secret key file that is not owner-only (on
+  Windows it reads the file's ACL).
+- Generate the keypair on the eventual receiver box and never transfer
+  the secret key.
+- Receiver keys are always raw files. The passphrase-protected `NCHSM2`
+  format is read only for Ed25519 signing keys (`--sign-hsm-uri
+  file://...`, passphrase via `--hsm-pass-file` or
+  `NOCTURNE_HSM_PASSPHRASE`), and nothing in the toolkit writes it.
 
 ## Exit codes
 
 | Code | Meaning |
 |------|---------|
 | 0    | Both files written.                                   |
-| 1    | Bad `--kem` value, missing `&lt;outdir&gt;`, or filesystem error. |
+| 1    | Missing `<outdir>` (usage is printed).                |
+| 2    | Bad `--kem` value, unknown argument, or filesystem error. |

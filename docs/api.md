@@ -5,7 +5,7 @@ description: Auto-generated Doxygen reference for all public headers in Nocturne
 
 # C++ API reference
 
-The full API reference is generated from source headers by Doxygen on every push to `main`. It covers all public interfaces in `src/`: `KEMInterface`, `SignatureScheme`, `HSMInterface`, `ReplayDB`, `AuditLogger`, `Session`, `TrustStore`, and the protocol primitives.
+The full API reference is generated from source headers by Doxygen on pushes to `main` that touch the docs or the sources. It covers all public interfaces in `src/`: `KEMInterface`, `SignatureScheme`, `HSMInterface`, `ReplayDB`, `AuditLogger`, `Session`, `TrustStore`, and the protocol primitives.
 
 <a href="/nocturne-kx/doxygen/index.html" target="_blank" rel="noopener" class="nx-api-link">
   Browse C++ API reference
@@ -19,7 +19,7 @@ The full API reference is generated from source headers by Doxygen on every push
 | `nocturne::hsm` | `HSMInterface`, `PKCS11HSM`, `FileHSM`, `HSMError`, `KeyPolicy`, `KeyRotationManager` |
 | `nocturne::security` | `AuditLogger`, `SIEMConnector`, `KeyRotationManager` |
 | `nocturne::protocol` | `Packet`, `encrypt_packet`, `decrypt_packet`, `EncryptOptions`, `DecryptOptions` |
-| `nocturne::side_channel` | `secure_zero_memory`, `constant_time_compare`, `ct_select`, `flush_cache_line` |
+| `nocturne::side_channel` | `secure_zero_memory`, `constant_time_compare` |
 | `nocturne` (root) | `Result<T>`, `Error`, `ErrorCode`, `BytesView`, `MutableBytesView`, `Session`, `TrustStore` |
 
 ## Important types
@@ -34,7 +34,7 @@ The full API reference is generated from source headers by Doxygen on every push
 
 **`HSMInterface`** (both `src/hsm/hsm_interface.hpp` enterprise and `src/hsm/inline/hsm_interface.hpp` CLI) — abstract key store. The enterprise version adds rotation, audit trail, and policy; the CLI version is the subset the binary actually calls.
 
-**`ReplayDB`** (`src/security/inline/replay_db.hpp`) — AEAD-encrypted, MAC-authenticated, atomically-written on-disk counter store. `has_seen` + `record` are the two entry points.
+**`ReplayDB`** (`src/security/inline/replay_db.hpp`) — AEAD-encrypted on-disk counter store keyed from a MAC key file, written via a temp file and a rename (no fsync). `get_scoped` (read-only check) and `advance_scoped` (commit) are the entry points; `ReplayDbOpen::CreateNew` creates a store.
 
 <style scoped>
 .nx-api-link {

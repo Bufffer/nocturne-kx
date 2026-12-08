@@ -37,6 +37,25 @@ expect_fail() {
     pass "$desc"
 }
 
+# expect_usage_error <description> <pattern> <command...>
+# Like expect_fail, but the exit code must be 1 (a usage error).
+expect_usage_error() {
+    local desc="$1" pattern="$2"; shift 2
+    local out rc
+    set +e
+    out="$("$@" 2>&1)"; rc=$?
+    set -e
+    if [ "$rc" -ne 1 ]; then
+        echo "$out" >&2
+        fail "$desc: exit code $rc, expected 1"
+    fi
+    if ! grep -qiE "$pattern" <<<"$out"; then
+        echo "$out" >&2
+        fail "$desc: output did not match /$pattern/"
+    fi
+    pass "$desc"
+}
+
 # flip_byte <file> <offset>: XOR one byte with 0x01 in place.
 flip_byte() {
     python3 - "$1" "$2" <<'PY'
@@ -58,6 +77,25 @@ pass "dr-demo exchanges and verifies messages"
 "$BIN" hs-demo >/dev/null 2>&1 || fail "hs-demo"
 pass "hs-demo completes"
 
+# ---------------------------------------------------------------- CLI text (NKX-AUD-027)
+# usage(), self-test and security-check must not claim more than the code does.
+"$BIN" help >usage.out 2>&1 || true   # usage exits 1 by design
+grep -qi "no forward secrecy" usage.out || fail "usage must say --ratchet gives no forward secrecy"
+grep -qi "not a TPM" usage.out || fail "usage must say --tpm-counter is a plain file"
+grep -qi "simple DH-based mixing step" usage.out && fail "usage still describes --ratchet as a ratchet"
+pass "usage describes --ratchet and --tpm-counter as they are"
+
+"$BIN" self-test >selftest.out 2>&1 || { cat selftest.out; fail "self-test exit code"; }
+grep -qi "ML-KEM, ML-DSA, HSMs and TLS are not exercised" selftest.out \
+    || fail "self-test must say what it does not cover"
+pass "self-test states its coverage"
+
+NOCTURNE_HSM_PIN=0000 "$BIN" security-check >seccheck.out 2>&1 || fail "security-check exit code"
+grep -q "NOCTURNE_HSM_PIN is set" seccheck.out \
+    || fail "security-check must report the PIN variable the PKCS#11 adapter reads"
+grep -q "HSM_SO_PIN" seccheck.out && fail "security-check reports a variable nothing reads"
+pass "security-check reports the environment variables nocturne-kx reads"
+
 # ---------------------------------------------------------------- keys
 "$BIN" gen-receiver keys >/dev/null
 "$BIN" gen-signer keys >/dev/null
@@ -65,6 +103,86 @@ pass "hs-demo completes"
 chmod 600 keys/*_sk.bin mallory/*_sk.bin
 head -c 32 /dev/urandom >mac.key
 printf 'The quick brown fox jumps over the lazy dog\n' >msg.txt
+
+# ---------------------------------------------------------------- secret key files
+# Secret keys are owner-only from the moment they exist (NKX-AUD-017): mode
+# 0600 on POSIX, a protected DACL for the current user alone on Windows.
+owner_only() {
+    case "$(uname -s)" in
+        MINGW*|MSYS*|CYGWIN*)
+            local acl
+            acl="$(icacls "$(cygpath -w "$1")")" || return 1
+            [ "$(grep -c ':(' <<<"$acl")" -eq 1 ] && ! grep -q '(I)' <<<"$acl" ;;
+        *)  [ "$(stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1")" = "600" ] ;;
+    esac
+}
+(umask 022 && "$BIN" gen-receiver perm >/dev/null && "$BIN" gen-signer perm >/dev/null) \
+    || fail "key generation under umask 022"
+for f in perm/receiver_x25519_sk.bin perm/sender_ed25519_sk.bin; do
+    owner_only "$f" || fail "$f is readable by other users"
+done
+! owner_only perm/receiver_x25519_pk.bin || fail "public key unexpectedly restricted"
+pass "secret key files are created owner-only, public keys are not"
+
+# Regenerating over an old, world-readable key replaces the file instead of
+# writing into it, and leaves no temporary file behind.
+chmod 644 perm/receiver_x25519_sk.bin
+(umask 022 && "$BIN" gen-receiver perm >/dev/null) || fail "key regeneration"
+owner_only perm/receiver_x25519_sk.bin || fail "regenerated secret key is readable by other users"
+[ "$(ls perm | wc -l)" -eq 4 ] || fail "unexpected files in perm/: $(ls perm)"
+pass "regenerating a key replaces a world-readable secret key file"
+
+# security-check reads the real permissions: owner-only keys pass on every
+# platform (on Windows it used to flag them all), a readable copy does not,
+# and it reports the environment variables the CLI actually reads
+# (Review CLI-9).
+check_out="$(cd perm && NOCTURNE_HSM_PASSPHRASE=x "$BIN" security-check 2>&1)" || fail "security-check exit code"
+for f in receiver_x25519_sk.bin sender_ed25519_sk.bin; do
+    grep -q "$f can be read by its owner only" <<<"$check_out" \
+        || { echo "$check_out" >&2; fail "security-check flags the owner-only $f"; }
+done
+grep -q "NOCTURNE_HSM_PASSPHRASE is set" <<<"$check_out" \
+    || { echo "$check_out" >&2; fail "security-check ignores NOCTURNE_HSM_PASSPHRASE"; }
+! grep -qE "HSM_SO_PIN|NOCTURNE_SECRET_KEY" <<<"$check_out" || fail "security-check reports variables nothing reads"
+mkdir -p loose && cp perm/sender_ed25519_sk.bin loose/ && chmod 644 loose/sender_ed25519_sk.bin
+check_out="$(cd loose && "$BIN" security-check 2>&1)" || fail "security-check exit code (loose)"
+grep -q "sender_ed25519_sk.bin is not owner-only" <<<"$check_out" \
+    || { echo "$check_out" >&2; fail "security-check misses a readable key file"; }
+pass "security-check reports real permissions and the variables the CLI reads"
+
+# A directory that refuses new entries while its key files stay writable:
+# regenerating fails before either file changes, so the old pair still
+# works. It used to rewrite the public key in place first (Review CLI-7).
+lock_dir() {   # lock_dir <dir> on|off: refuse (or allow again) new entries
+    case "$(uname -s)" in
+        MINGW*|MSYS*|CYGWIN*)
+            if [ "$2" = on ]; then
+                MSYS_NO_PATHCONV=1 icacls "$(cygpath -w "$1")" /deny "$USERNAME:(WD)" >/dev/null
+            else
+                MSYS_NO_PATHCONV=1 icacls "$(cygpath -w "$1")" /remove:d "$USERNAME" >/dev/null
+            fi ;;
+        *)  if [ "$2" = on ]; then chmod 555 "$1"; else chmod 755 "$1"; fi ;;
+    esac
+}
+if [ "$(id -u)" -eq 0 ]; then
+    echo "  skip - root ignores directory permissions"
+else
+    "$BIN" gen-receiver locked >/dev/null
+    pair_before="$(cksum locked/receiver_x25519_pk.bin locked/receiver_x25519_sk.bin)"
+    lock_dir locked on
+    set +e
+    regen_out="$("$BIN" gen-receiver locked 2>&1)"; regen_rc=$?
+    set -e
+    lock_dir locked off
+    [ "$regen_rc" -ne 0 ] || fail "gen-receiver succeeded in a directory that refuses new files"
+    [ "$(cksum locked/receiver_x25519_pk.bin locked/receiver_x25519_sk.bin)" = "$pair_before" ] \
+        || { echo "$regen_out" >&2; fail "a failed gen-receiver changed the key pair"; }
+    "$BIN" encrypt --rx-pk locked/receiver_x25519_pk.bin --in msg.txt --out lk.bin >/dev/null
+    "$BIN" decrypt --rx-pk locked/receiver_x25519_pk.bin --rx-sk locked/receiver_x25519_sk.bin \
+        --in lk.bin --out lk.txt >/dev/null || fail "the key pair left by a failed gen-receiver does not match"
+    cmp -s msg.txt lk.txt || fail "locked-pair round trip mismatch"
+    pass "a failed regeneration leaves the old key pair intact and matching"
+fi
 
 # ---------------------------------------------------------------- basic round trip
 "$BIN" encrypt --rx-pk keys/receiver_x25519_pk.bin --aad "ctx" --in msg.txt --out c1.bin >/dev/null
@@ -75,6 +193,134 @@ pass "unsigned X25519 round trip"
 
 [ "$(head -c 1 c1.bin | od -An -tu1 | tr -d ' ')" = "4" ] || fail "wire version byte is not 4"
 pass "packets carry wire version 4"
+
+# ---------------------------------------------------------------- global options
+# Global options work before the subcommand as well as after it (NKX-AUD-019).
+"$BIN" --audit-log "$WORK/audit.jsonl" encrypt --rx-pk keys/receiver_x25519_pk.bin \
+    --in msg.txt --out g1.bin >/dev/null || fail "global option before encrypt"
+"$BIN" --audit-log "$WORK/audit.jsonl" decrypt --rx-pk keys/receiver_x25519_pk.bin \
+    --rx-sk keys/receiver_x25519_sk.bin --in g1.bin --out g1.txt >/dev/null \
+    || fail "global option before decrypt"
+cmp -s msg.txt g1.txt || fail "round trip with a leading global option: plaintext mismatch"
+"$BIN" --audit-log "$WORK/audit.jsonl" gen-signer gsig >/dev/null && [ -s gsig/sender_ed25519_sk.bin ] \
+    || fail "global option before gen-signer"
+"$BIN" --audit-log "$WORK/audit.jsonl" memory-stats >/dev/null || fail "global option before memory-stats"
+"$BIN" --tpm-counter tpm.ctr replay-db-init --replay-db tpm.db --mac-key mac.key >/dev/null \
+    && [ -s tpm.db ] && [ -s tpm.ctr ] || fail "--tpm-counter before replay-db-init"
+pass "global options are accepted before the subcommand"
+
+# ---------------------------------------------------------------- TLS transport
+# A client that does not speak TLS must not end tls-recv (NKX-AUD-011), and
+# tls-send verifies the receiver even without --ca (NKX-AUD-012).
+tls_probe="$("$BIN" tls-send 2>&1 || true)"
+if grep -q "built without the TLS transport" <<<"$tls_probe"; then
+    echo "  skip - TLS transport not built"
+elif ! command -v openssl >/dev/null 2>&1; then
+    echo "  skip - openssl CLI not found"
+else
+    # The MSYS variables stop Windows shells from rewriting "/CN=..." as a path.
+    MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' \
+        openssl req -x509 -newkey ed25519 -keyout tls_key.pem -out tls_cert.pem -days 1 \
+        -nodes -subj "/CN=localhost" -addext "subjectAltName=DNS:localhost,IP:127.0.0.1" \
+        >/dev/null 2>&1 || fail "openssl could not create a test certificate"
+
+    # start_tls_recv <out>: runs tls-recv on a free port (sets port, rx_pid).
+    # The first connection to get through sends HTTP instead of a ClientHello.
+    start_tls_recv() {
+        local bad_sent=""
+        for _ in 1 2 3 4 5; do  # a random port can be taken: try another
+            port=$((20000 + RANDOM % 40000))
+            "$BIN" tls-recv --bind 127.0.0.1 --port "$port" --cert tls_cert.pem \
+                --key tls_key.pem --out "$1" >"$1.out" 2>"$1.err" &
+            rx_pid=$!
+            for _ in $(seq 100); do
+                if ( exec 3<>"/dev/tcp/127.0.0.1/$port" && printf 'GET / HTTP/1.0\r\n\r\n' >&3 ) 2>/dev/null; then
+                    bad_sent=1; break
+                fi
+                kill -0 "$rx_pid" 2>/dev/null || break
+                sleep 0.1
+            done
+            [ -n "$bad_sent" ] && return 0
+            kill "$rx_pid" 2>/dev/null || true
+            wait "$rx_pid" 2>/dev/null || true
+        done
+        fail "could not start tls-recv"
+    }
+
+    start_tls_recv rx1.bin
+    if ! "$BIN" tls-send --host 127.0.0.1 --port "$port" --ca tls_cert.pem --sni localhost \
+            --in c1.bin >/dev/null 2>&1; then
+        kill "$rx_pid" 2>/dev/null || true
+        cat rx1.bin.err >&2
+        fail "tls-send after a client that does not speak TLS"
+    fi
+    wait "$rx_pid" || { cat rx1.bin.err >&2; fail "tls-recv exit code"; }
+    cmp -s c1.bin rx1.bin || fail "tls-recv wrote a different packet"
+    grep -q "dropped a connection" rx1.bin.err || fail "tls-recv did not report the bad client"
+    pass "tls-recv survives a client that does not speak TLS"
+
+    # The self-signed certificate is in no system trust store.
+    start_tls_recv rx2.bin
+    expect_fail "tls-send without --ca rejects an untrusted receiver" \
+        "certificate verify failed|self-signed" \
+        "$BIN" tls-send --host 127.0.0.1 --port "$port" --in c1.bin
+    if ! "$BIN" tls-send --host 127.0.0.1 --port "$port" --insecure-skip-verify \
+            --in c1.bin >tls_send.out 2>&1; then
+        kill "$rx_pid" 2>/dev/null || true
+        cat tls_send.out >&2
+        fail "tls-send --insecure-skip-verify"
+    fi
+    wait "$rx_pid" || { cat rx2.bin.err >&2; fail "tls-recv exit code (second run)"; }
+    cmp -s c1.bin rx2.bin || fail "tls-recv wrote a different packet (second run)"
+    grep -q "NOT verified" tls_send.out || fail "tls-send --insecure-skip-verify did not warn"
+    pass "tls-send --insecure-skip-verify is the only way past verification"
+
+    # A client that completes the handshake and then holds the connection
+    # (silent, or sending valid frames that are not DATA) used to keep
+    # tls-recv for as long as it liked, so a sender queued behind it timed
+    # out after its 10 s handshake limit. Each connection now has 8 s in
+    # all and 4 frames (Review TLS-1 / XC-1).
+    cat >tls_hold.py <<'PY'
+import socket, ssl, struct, sys
+port, mode = int(sys.argv[1]), sys.argv[2]
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+ctx.check_hostname = False
+ctx.verify_mode = ssl.CERT_NONE
+with ctx.wrap_socket(socket.create_connection(("127.0.0.1", port))) as s:
+    print("connected", flush=True)
+    if mode == "chatty":  # six in-sequence ACK frames, each behind its length
+        for seq in range(1, 7):
+            s.sendall(struct.pack(">I", 22) + struct.pack("<BBIQQ", 3, 0, 7, seq, 0))
+    s.settimeout(40)
+    try:
+        while s.recv(4096):  # until tls-recv hangs up
+            pass
+    except OSError:
+        pass
+PY
+    for mode in silent chatty; do
+        start_tls_recv "rx_$mode.bin"
+        python3 tls_hold.py "$port" "$mode" >"hold_$mode.out" 2>&1 &
+        hold_pid=$!
+        for _ in $(seq 100); do
+            grep -q connected "hold_$mode.out" 2>/dev/null && break
+            sleep 0.1
+        done
+        grep -q connected "hold_$mode.out" || { cat "hold_$mode.out" >&2; fail "tls_hold.py $mode did not connect"; }
+        if ! "$BIN" tls-send --host 127.0.0.1 --port "$port" --ca tls_cert.pem --sni localhost \
+                --in c1.bin >"send_$mode.out" 2>&1; then
+            kill "$rx_pid" "$hold_pid" 2>/dev/null || true
+            cat "send_$mode.out" "rx_$mode.bin.err" >&2
+            fail "tls-send behind a $mode client"
+        fi
+        wait "$rx_pid" || { cat "rx_$mode.bin.err" >&2; fail "tls-recv exit code ($mode client)"; }
+        wait "$hold_pid" 2>/dev/null || true
+        cmp -s c1.bin "rx_$mode.bin" || fail "tls-recv wrote a different packet ($mode client)"
+    done
+    grep -q "connection time limit" rx_silent.bin.err || fail "tls-recv did not report the silent client"
+    grep -q "frames without a packet" rx_chatty.bin.err || fail "tls-recv did not report the chatty client"
+    pass "tls-recv limits each connection, so a sender behind a stalling client gets through"
+fi
 
 # ---------------------------------------------------------------- header authentication
 # Header layout: 0 version | 1 flags | 2..5 rotation_id | 6..37 eph_pk |
@@ -94,6 +340,24 @@ expect_fail "tampered ciphertext tag is rejected" "auth|decrypt|fail" \
     --in t.bin --out t.txt
 [ ! -s t.txt ] || fail "plaintext written for a rejected packet"
 pass "no plaintext output on rejection"
+
+# ---------------------------------------------------------------- rotation ids
+# Rotation ids are whole unsigned 32-bit numbers; anything else is a usage
+# error. std::stoul took "-1" and "7x", and wrapped 4294967301 to 5 on LP64,
+# which silently lowered the --min-rotation floor (Review CLI-8).
+"$BIN" encrypt --rx-pk keys/receiver_x25519_pk.bin --rotation-id 7 --in msg.txt --out rot7.bin >/dev/null
+"$BIN" decrypt --rx-pk keys/receiver_x25519_pk.bin --rx-sk keys/receiver_x25519_sk.bin \
+    --min-rotation 7 --in rot7.bin --out rot7.txt >/dev/null || fail "--min-rotation 7 on a rotation-7 packet"
+expect_fail "a packet below --min-rotation is rejected" "RotationStale" \
+    "$BIN" decrypt --rx-pk keys/receiver_x25519_pk.bin --rx-sk keys/receiver_x25519_sk.bin \
+    --min-rotation 8 --in rot7.bin --out t.txt
+for bad in 4294967301 4294967296 -1 7x abc; do
+    expect_usage_error "--min-rotation $bad is refused" "invalid --min-rotation" \
+        "$BIN" decrypt --rx-pk keys/receiver_x25519_pk.bin --rx-sk keys/receiver_x25519_sk.bin \
+        --min-rotation "$bad" --in rot7.bin --out t.txt
+    expect_usage_error "--rotation-id $bad is refused" "invalid --rotation-id" \
+        "$BIN" encrypt --rx-pk keys/receiver_x25519_pk.bin --rotation-id "$bad" --in msg.txt --out t.bin
+done
 
 # Wrong receiver key
 "$BIN" gen-receiver other >/dev/null
@@ -115,6 +379,56 @@ expect_fail "unsigned packet rejected when a signer is pinned" "signature" \
 expect_fail "packet from a different signer is rejected" "signature" \
     "$BIN" decrypt --rx-pk keys/receiver_x25519_pk.bin --rx-sk keys/receiver_x25519_sk.bin \
     --expect-signer mallory/sender_ed25519_pk.bin --in s1.bin --out t.txt
+
+# ---------------------------------------------------------------- FileHSM passphrase
+# The passphrase reaches FileHSM in-process, never through the environment
+# (NKX-AUD-017). --hsm-pass-file reads the first line of a file, or of
+# standard input for '-'; --hsm-pass still works but warns.
+printf 'correct horse battery staple\n' >hsm.pass
+sign_with_pass() {   # sign_with_pass <out> <passphrase options...>
+    local out="$1"; shift
+    "$BIN" encrypt --rx-pk keys/receiver_x25519_pk.bin \
+        --sign-hsm-uri "file://$WORK/keys/sender_ed25519_sk.bin" --in msg.txt --out "$out" "$@"
+}
+sign_with_pass hp1.bin --hsm-pass-file hsm.pass >/dev/null || fail "--hsm-pass-file <file>"
+sign_with_pass hp2.bin --hsm-pass-file - <hsm.pass >/dev/null || fail "--hsm-pass-file - (standard input)"
+out="$(sign_with_pass hp3.bin --hsm-pass hunter2 2>&1)" || fail "--hsm-pass must keep working"
+grep -qi "deprecated" <<<"$out" || fail "--hsm-pass printed no deprecation warning"
+for f in hp1.bin hp2.bin hp3.bin; do
+    "$BIN" decrypt --rx-pk keys/receiver_x25519_pk.bin --rx-sk keys/receiver_x25519_sk.bin \
+        --expect-signer keys/sender_ed25519_pk.bin --in "$f" --out "$f.txt" >/dev/null \
+        || fail "$f does not verify"
+done
+pass "--hsm-pass-file works; --hsm-pass still works and warns"
+head -c 5000 /dev/zero | tr '\0' x >big.pass
+expect_fail "an oversized passphrase file is refused" "4096-byte limit" \
+    sign_with_pass t.bin --hsm-pass-file big.pass
+expect_fail "two passphrase sources are refused" "passphrase once" \
+    sign_with_pass t.bin --hsm-pass-file hsm.pass --hsm-pass x
+
+# '-' takes only the passphrase line: a plaintext piped after it is encrypted
+# whole (Review CLI-2 / XC-8). A file redirected to standard input cannot be
+# read again by name without its first line, so that is refused.
+case "$(uname -s)" in
+    MINGW*|MSYS*|CYGWIN*) echo "  skip - a native Windows binary has no /dev/stdin" ;;
+    *)
+        sign_from_stdin() {   # sign_from_stdin <out>: passphrase, then plaintext, on stdin
+            "$BIN" encrypt --rx-pk keys/receiver_x25519_pk.bin \
+                --sign-hsm-uri "file://$WORK/keys/sender_ed25519_sk.bin" \
+                --hsm-pass-file - --in /dev/stdin --out "$1"
+        }
+        { cat hsm.pass; cat msg.txt; } | sign_from_stdin hp4.bin >/dev/null \
+            || fail "--hsm-pass-file - with --in /dev/stdin"
+        "$BIN" decrypt --rx-pk keys/receiver_x25519_pk.bin --rx-sk keys/receiver_x25519_sk.bin \
+            --expect-signer keys/sender_ed25519_pk.bin --in hp4.bin --out hp4.txt >/dev/null \
+            || fail "hp4.bin does not verify"
+        cmp -s msg.txt hp4.txt || fail "the plaintext piped after the passphrase was not encrypted whole"
+        pass "--hsm-pass-file - leaves the rest of standard input to --in /dev/stdin"
+        cat hsm.pass msg.txt >pass_and_msg
+        expect_fail "--in /dev/stdin is refused on a redirected file that gave the passphrase" \
+            "standard input is redirected" sign_from_stdin t.bin <pass_and_msg
+        ;;
+esac
 
 # ---------------------------------------------------------------- replay protection
 # A replay DB must be created explicitly (NKX-AUD-004): a missing one is refused.
@@ -192,9 +506,32 @@ expect_fail "packet of one signer rejected under the other's pin" "signature" de
 rm -f rx.db
 expect_fail "replay after deleting the receiver DB is refused" "not found" dec_replay r1.bin t.txt
 
+# ---------------------------------------------------------------- input size limits
+# A file larger than its use allows is refused before it is read into memory
+# (NKX-AUD-031). The largest plaintext a packet carries is 1 MiB minus the
+# 16-byte tag; it still round trips.
+head -c 1048560 /dev/zero >max.txt
+"$BIN" encrypt --rx-pk keys/receiver_x25519_pk.bin --in max.txt --out max.bin >/dev/null \
+    || fail "the largest plaintext must encrypt"
+"$BIN" decrypt --rx-pk keys/receiver_x25519_pk.bin --rx-sk keys/receiver_x25519_sk.bin \
+    --in max.bin --out max.out >/dev/null || fail "the largest plaintext must decrypt"
+cmp -s max.txt max.out || fail "largest plaintext round trip mismatch"
+pass "the largest plaintext (1 MiB - 16 B) round trips"
+head -c 1048561 /dev/zero >over.txt
+expect_fail "plaintext one byte over the limit is refused" "exceeds the 1048560-byte limit" \
+    "$BIN" encrypt --rx-pk keys/receiver_x25519_pk.bin --in over.txt --out t.bin
+head -c $((2 * 1024 * 1024 + 1)) /dev/zero >big.pkt
+expect_fail "packet file over 2 MiB is refused" "exceeds the 2097152-byte limit" \
+    "$BIN" decrypt --rx-pk keys/receiver_x25519_pk.bin --rx-sk keys/receiver_x25519_sk.bin \
+    --in big.pkt --out t.txt
+head -c 8193 /dev/zero >big.key
+expect_fail "key file over 8 KiB is refused" "exceeds the 8192-byte limit" \
+    "$BIN" decrypt --rx-pk keys/receiver_x25519_pk.bin --rx-sk big.key --in c1.bin --out t.txt
+
 # ---------------------------------------------------------------- post-quantum path
 if [ "$PQC" = "--pqc" ]; then
     "$BIN" gen-receiver pq --kem hybrid >/dev/null
+    owner_only pq/receiver_hybrid_sk.bin || fail "hybrid secret key is readable by other users"
     "$BIN" encrypt --rx-pk pq/receiver_hybrid_pk.bin --kem hybrid --in msg.txt --out k1.bin >/dev/null
     "$BIN" decrypt --rx-pk pq/receiver_hybrid_pk.bin --rx-sk pq/receiver_hybrid_sk.bin \
         --in k1.bin --out pk1.txt >/dev/null
@@ -212,6 +549,7 @@ if [ "$PQC" = "--pqc" ]; then
     # PQC signer: the public key is required and is bound into the packet.
     "$BIN" gen-signer pqs --sig-type mldsa >/dev/null
     "$BIN" gen-signer pqm --sig-type mldsa >/dev/null
+    owner_only pqs/sender_mldsa87_sk.bin || fail "ML-DSA secret key is readable by other users"
     chmod 600 pqs/*_sk.bin pqm/*_sk.bin
     "$BIN" encrypt --rx-pk pq/receiver_hybrid_pk.bin --kem hybrid \
         --pqc-sign-key pqs/sender_mldsa87_sk.bin --pqc-sign-pk pqs/sender_mldsa87_pk.bin \

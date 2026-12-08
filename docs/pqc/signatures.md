@@ -10,15 +10,18 @@ A Nocturne packet can carry:
 - A **classical** Ed25519 detached signature (`FLAG_HAS_SIG`, fixed 64 B).
 - A **post-quantum** variable-length signature (`FLAG_HAS_PQC_SIG`).
 
-The two are *orthogonal*, both can be set together for a
-hybrid-signed packet that an Ed25519-only verifier still trusts.
+The two are *orthogonal*. Set both (`--sign-hsm-uri` and
+`--pqc-sig-type`) for a packet that a receiver pinning only
+`--expect-signer` still accepts: that receiver checks the classical
+block, and a PQC block alone (even an Ed25519 or hybrid one) gives it
+`SignatureMissing`.
 
 ## Choosing
 
 | `--pqc-sig-type` | When to use                                                              |
 |------------------|--------------------------------------------------------------------------|
-| `ed25519`        | Compatibility with legacy verifiers; 64 B signature.                    |
-| `hybrid`         | Production. Defends both classical and quantum signer-impersonation.    |
+| `ed25519`        | Ed25519 in the PQC block, verified with `--expect-pqc-signer`, not `--expect-signer`; 64 B signature. |
+| `hybrid`         | Recommended. Defends both classical and quantum signer-impersonation.   |
 | `mldsa`          | Pure-PQ deployments. 4627 B signature.                                  |
 
 For an HSM-backed signer (`--sign-hsm-uri`), the classical Ed25519
@@ -42,8 +45,8 @@ auto sig = scheme->sign(message, kp.secret_key);
 const bool ok = scheme->verify(message, sig, kp.public_key);
 ```
 
-`sign` and `verify` are `[[nodiscard]]`; the build refuses to compile
-a discarded result.
+`sign` and `verify` are `[[nodiscard]]`; a discarded result draws a
+compiler warning (the build does not use `-Werror`).
 
 ## Sizes
 
@@ -90,15 +93,17 @@ what stops a second trusted signer from re-signing a packet as their own.
 | `SignatureVerifyFailed`     | Signature failed to verify against the pinned PK. |
 | `SignatureTypeMismatch`     | Pinned signer expects one SigType; packet carries another. |
 | `SignerBindingMismatch`     | The signature is valid, but the packet is bound (inside the AEAD) to a different signer, e.g. another trusted party re-signed someone else's packet; or, at encrypt, the signer's public key does not match its signing key. |
-| `SignatureBackendFailure`   | liboqs internal failure (extremely rare). |
+| `SignatureKeygenFailed`     | The PQ signer backend threw while signing (bad secret key, scheme not compiled in); the sign path reuses this code. |
 
 ## HSM-backed Ed25519
 
 When `--sign-hsm-uri` is set, the CLI delegates the Ed25519 sign step
-to the HSM. The HSM never returns the secret key, every signature is
-computed on-device via `CKM_EDDSA`. See the [HSM guide](../guide/hsm).
+to the HSM. The CLI never asks the token for the secret key: every
+signature is computed on the token via `CKM_EDDSA`. Whether the key
+could be exported at all depends on its `CKA_SENSITIVE` /
+`CKA_EXTRACTABLE` attributes. See the [HSM guide](../guide/hsm).
 
-The PQ signer path (`--pqc-sign-key`) is a separate code path.
-no HSM support yet, since ML-DSA-aware HSMs are still rare. When
+The PQ signer path (`--pqc-sign-key`) is a separate code path with
+no HSM support: PQC signing keys are always files. When
 ML-DSA hardware lands, the `SignatureScheme` interface absorbs it
 without protocol changes; just add a new factory backend.

@@ -65,6 +65,7 @@
 #include "src/security/inline/memory_protection.hpp"
 #include "src/security/inline/replay_db.hpp"
 #include "src/core/file_io.hpp"
+#include "src/cli/global_options.hpp"
 #include "src/hsm/inline/secure_storage.hpp"
 #include "src/hsm/inline/hsm_interface.hpp"
 #include "src/hsm/inline/file_hsm.hpp"
@@ -86,7 +87,7 @@
 #include <sodium.h>
 
 // Platform-specific headers used to live here, but the symbols that needed
-// them (VirtualLock / mlock / _mm_clflush etc.) all moved out with P5.4's
+// them (VirtualLock / mlock etc.) all moved out with P5.4's
 // memory_protection extraction and P5.5's HSM extraction. The remaining
 // translation unit talks only to standard C++ headers and libsodium.
 
@@ -96,28 +97,42 @@ constexpr size_t MAX_AAD_SIZE = 64 * 1024;           // 64KB maximum AAD size
 constexpr size_t MAX_CIPHERTEXT_SIZE = 1024 * 1024;  // 1MB maximum ciphertext size
 constexpr size_t MAX_ALLOCATION_SIZE = 100 * 1024 * 1024; // 100MB maximum allocation
 
-/*
- Nocturne-KX - hardened / near-military prototype v3
- ----------------------------------------------------
- This file extends the earlier prototype with the following practical hardening additions:
+// CLI input caps (NKX-AUD-031): a file larger than its use allows is refused
+// before it is read into memory.
+// Packets: the ciphertext (at most MAX_CIPHERTEXT_SIZE) plus AAD, header and
+// signatures stays well under twice MAX_PACKET_SIZE.
+constexpr size_t MAX_PACKET_FILE_SIZE = 2 * MAX_PACKET_SIZE;
+// Plaintexts: the largest whose ciphertext, with its 16-byte tag, still fits.
+constexpr size_t MAX_PLAINTEXT_FILE_SIZE =
+    MAX_CIPHERTEXT_SIZE - crypto_aead_xchacha20poly1305_ietf_ABYTES;
+// Key files: the largest is the 4960-byte hybrid Ed25519+ML-DSA-87 secret
+// key. Exact sizes are checked once the file is read.
+constexpr size_t MAX_KEY_FILE_SIZE = 8 * 1024;
 
- 1) Robust Replay DB: atomic writes, HMAC-protected JSON, anti-rollback version counter.
- 2) Key rotation enforcement + rotation metadata. Rotation metadata can be audited.
- 3) Ratchet scaffolding updated and an example "simple DH ratchet" implemented as an optional
-    feature (NOT a full Double-Ratchet; see notes below).
- 4) HSM/PKCS#11 loader example (stub + PKCS#11 helper wrapper) and integration note.
- 5) CI/test hooks (Catch2 unit test skeleton added in tests/). New GitHub Actions workflow runs
-    sanitizers (ASAN/UBSAN), unit tests, and a fuzzing job skeleton.
- 6) ReplayDB encrypted/MACed and persisted atomically to prevent easy tampering/rollback.
- 7) More defensive coding: strict length checks, fewer implicit casts, and explicit zeroing.
+/*
+ Nocturne-KX CLI - research prototype
+ ------------------------------------
+ This file is the command-line front end; the protocol code lives in src/.
+ What the CLI provides, and where it stops:
+
+ 1) Replay DB: XChaCha20-Poly1305-encrypted with a key derived from the MAC
+    key, written to <db>.tmp and renamed over the old file (no fsync). Restoring
+    an older copy is caught only with --tpm-counter, which names a plain
+    counter file in the same trust domain, not a TPM.
+ 2) Key rotation: packets carry a sender-chosen rotation_id that decrypt can
+    floor with --min-rotation. The CLI has no rotation management.
+ 3) --ratchet mixes a second ephemeral DH against the receiver's long-term key;
+    it gives no forward secrecy (NKX-AUD-007). The Double Ratchet in
+    src/double_ratchet.hpp is used only by dr-demo.
+ 4) HSM: hsm:// signs through PKCS#11; file:// is a development FileHSM. Only
+    the Ed25519 signing key can live in an HSM.
+ 5) --audit-log records only replay-DB rollback / counter failures and an
+    optional anchor record, not encrypt or decrypt (NKX-AUD-020).
 
  IMPORTANT SECURITY NOTES:
- - This remains *prototype* code. It is NOT production-ready without formal security audit.
- - For production you MUST: obtain formal specification, peer review, formal verification, and an independent security audit.
- - Replace the simple ratchet with a formal Double Ratchet or Noise-based handshake if you want forward secrecy + post-compromise recovery.
- - Integrate HSMs using validated PKCS#11 modules and ensure private keys never leave secure hardware.
-
- The code compiles with C++23 and libsodium. See README and CI for build/test instructions.
+ - This remains *prototype* code. It is NOT production-ready without an
+   independent security audit.
+ - Packets have no forward secrecy or post-compromise recovery.
 */
 
 // Structured audit logging subsystem moved to src/security/inline/audit_logger.{hpp,cpp}
@@ -143,6 +158,7 @@ constexpr size_t MAX_ALLOCATION_SIZE = 100 * 1024 * 1024; // 100MB maximum alloc
 using nocturne::read_all;
 using nocturne::write_all;
 using nocturne::write_all_raw;
+using nocturne::write_secret_file;
 
 // ReplayDB moved to src/security/inline/replay_db.{hpp,cpp} in P5.4.
 // The nocturne::ReplayDB class is available via the new header — call
@@ -171,22 +187,13 @@ static T cli_unwrap(nocturne::Result<T> r) {
     return std::move(*r);
 }
 
-// Consume the next argv token; throws if none remains.
-static std::string cli_next_arg(int& i, int argc, char** argv, std::string_view flag) {
-    if (i + 1 >= argc)
+// Consume the value of the option at args[i]. Subcommand parsers read each
+// token once, so the value is moved out rather than copied.
+static std::string cli_next_arg(std::size_t& i, std::vector<std::string>& args,
+                                std::string_view flag) {
+    if (i + 1 >= args.size())
         throw std::runtime_error("missing value for " + std::string(flag));
-    return std::string(argv[++i]);
-}
-
-// Returns true for options consumed during the global prescan so subcommand
-// parsers can skip them without listing them again.
-static bool is_global_opt(std::string_view a) {
-    static constexpr std::string_view kGlobalOpts[] = {
-        "--audit-log", "--audit-sign-key",
-        "--audit-anchor", "--audit-worm-dir", "--tpm-counter", "--hsm-pass",
-    };
-    for (const auto& opt : kGlobalOpts) if (a == opt) return true;
-    return false;
+    return std::move(args[++i]);
 }
 
 // Open the replay DB named by --replay-db for encrypt/decrypt. The DB must
@@ -228,7 +235,9 @@ static nocturne::pqc::SigType sig_str_to_type(std::string_view s) {
 // Usage message
 static void usage() {
     std::cout <<
-R"(nocturne-kx (C++23, libsodium) - hardened prototype v3
+R"(nocturne-kx (C++23, libsodium, liboqs) - research prototype, not independently audited
+
+Usage: nocturne-kx <subcommand> [args] [global options]
 
 Subcommands:
 
@@ -243,54 +252,78 @@ Subcommands:
       hybrid:            writes sender_hybrid_sig_{pk,sk}.bin (2624B/4960B, Ed25519+ML-DSA-87)
 
   encrypt --rx-pk <file> [--kem x25519|hybrid|mlkem]
-          [--sign-hsm-uri file://<skfile> or hsm://<id>] [--aad <str>] [--rotation-id <n>] [--ratchet]
+          [--sign-hsm-uri file://<skfile> | hsm://<token_label>:<key_label>]
+          [--aad <str>] [--rotation-id <n>] [--ratchet]
           [--pqc-sign-key <file> --pqc-sign-pk <file> --pqc-sig-type ed25519|hybrid|mldsa]
-          --in <pt> --out <pkt> [--replay-db <path>] [--mac-key <file>]
+          --in <pt> --out <pkt> [--replay-db <path> --mac-key <file>]
+      The default KEM is x25519, which is not post-quantum.
       --pqc-sign-key uses the FLAG_HAS_PQC_SIG path (variable-length signature),
       --pqc-sign-pk is its matching public key (bound into the packet),
       orthogonal to --sign-hsm-uri's classical Ed25519 path. Combine
-      --kem hybrid + --pqc-sig-type hybrid for full PQ-resistant E2E.
+      --kem hybrid + --pqc-sig-type hybrid for post-quantum confidentiality
+      and signatures. A receiver that pins only --expect-signer needs the
+      classical --sign-hsm-uri signature.
 
   decrypt --rx-pk <file> --rx-sk <file> [--expect-signer <file>] [--min-rotation <n>]
           [--expect-pqc-signer <pk-file> --pqc-sig-type ed25519|hybrid|mldsa]
-          --in <pkt> --out <pt> [--replay-db <path>] [--mac-key <file>]
+          --in <pkt> --out <pt> [--replay-db <path> --mac-key <file>]
       KEM mode is auto-detected from the packet header. The rx-pk/rx-sk file
       sizes must match the mode: 32B for X25519, 1600B/3200B for hybrid,
-      1568B/3168B for mlkem.
+      1568B/3168B for mlkem. Without --expect-signer / --expect-pqc-signer
+      the sender is not authenticated, and --replay-db is refused.
 
   tls-send --host <h> --port <n> --in <pkt>
            [--ca <pem>] [--sni <name>] [--cert <pem> --key <pem>]
+           [--insecure-skip-verify]
       Sends one encrypted Nocturne packet (produced by `encrypt`) to a
-      tls-recv peer over TLS 1.3. --ca enables server certificate
-      verification (add --sni for hostname checking); --cert/--key present
-      a client certificate (mTLS). Requires a build with OpenSSL.
+      tls-recv peer over TLS 1.3. The server certificate must chain to
+      --ca (default: the system trust store) and match --sni (default:
+      --host). --insecure-skip-verify turns that check off (testing only);
+      --cert/--key present a client certificate (mTLS). Requires a build
+      with OpenSSL.
 
   tls-recv --port <n> --cert <pem> --key <pem> --out <pkt>
            [--bind <host>] [--ca <pem> --require-client-cert]
-      Accepts one TLS 1.3 connection, receives one Nocturne packet, and
-      writes it to --out (then use `decrypt`). --require-client-cert
-      enforces mTLS against the --ca bundle.
+      Accepts TLS 1.3 connections until one delivers a Nocturne packet,
+      and writes it to --out (then use `decrypt`). Clients are served one
+      at a time; each gets 8 s from connect to its last frame (handshake
+      included) and at most 4 frames. A client that fails the handshake,
+      runs past those limits or sends no packet is reported on stderr and
+      skipped. --require-client-cert enforces mTLS against the --ca bundle.
 
   self-test
-      -> Runs a suite of self-tests to verify basic functionality.
+      -> Quick check of the classical path: X25519/Ed25519 key generation,
+         key derivation, one X25519 packet round trip, an Ed25519 signature
+         and a replay-DB store/read. ML-KEM, ML-DSA, HSMs and TLS are not
+         exercised. Creates and deletes test_replaydb.bin and
+         test_mac_key.bin in the current directory.
 
   security-check
-      -> Performs a basic security check of the application.
+      -> Prints the libsodium version, checks that the RNG returns non-zero
+         bytes, checks the permissions of ./receiver_x25519_sk.bin and
+         ./sender_ed25519_sk.bin if they exist, and lists which of the
+         environment variables nocturne-kx reads are set.
 
   audit-log
-      -> Displays a summary of security features and recommendations.
+      -> Prints a fixed summary of features, warnings and recommendations.
+         It does not read any audit log (see audit-verify).
 
   audit-verify <log-path> [--expect-signer <pk-file>]
       -> Walks the JSONL audit log written by --audit-log, recomputes the
          BLAKE2b hash chain, and (if records are signed) verifies the
-         per-record Ed25519 signatures. Exits 0 on full integrity,
-         non-zero with line numbers + reasons on the first failure.
+         per-record Ed25519 signatures. Exits 0 if every record verifies,
+         3 otherwise, with line numbers and reasons. It does not detect
+         records cut from the end or an emptied log, and without
+         --expect-signer a rewritten log may carry its own signing key.
 
   replay-db-init --replay-db <path> --mac-key <file>
       -> Creates an empty replay DB. Required once before --replay-db is used:
          encrypt/decrypt refuse a missing DB rather than restart every replay
-         counter at zero. Refuses to overwrite an existing DB, and with
-         --tpm-counter refuses while the counter shows earlier history.
+         counter at zero. The MAC key is an existing 32-byte file that you
+         create, e.g. from /dev/urandom. Refuses to overwrite an existing DB,
+         and with --tpm-counter refuses while the counter shows earlier history.
+         A DB written with --tpm-counter is bound to it: every later
+         encrypt/decrypt must pass the same --tpm-counter.
 
   memory-stats
       -> Shows secure memory allocation statistics.
@@ -301,77 +334,118 @@ Subcommands:
   hs-demo
       -> Demonstrates authenticated handshake (initiator/responder) and derives session keys.
 
+Global options (before or after the subcommand):
+  --audit-log <path>        Append to a hash-chained JSONL log. Only replay-DB
+                            rollback / counter failures and the --audit-anchor
+                            record are logged; encrypt and decrypt are not.
+  --audit-sign-key <file>   Raw 64-byte Ed25519 secret key; each record is signed.
+                            A file of any other size is ignored (log unsigned).
+  --audit-anchor <file>     Log the file's bytes once per run as an ANCHOR record.
+  --audit-worm-dir <dir>    Also write each record to <dir> and clear its owner
+                            write bit. Not write-once storage: the owner can undo it.
+  --tpm-counter <file>      Plain file holding a monotonic counter for replay-DB
+                            rollback detection. Not a TPM: whoever can replace
+                            the DB can usually replace this file too.
+  --hsm-pass-file <file|->  Passphrase for an NCHSM2-encrypted FileHSM key: the
+                            first line of the file ('-' reads one line of
+                            standard input, with a prompt and echo off on a
+                            terminal). Without it, NOCTURNE_HSM_PASSPHRASE is used.
+  --hsm-pass <str>          Deprecated: other local users can read it in the
+                            process list. Prefer --hsm-pass-file.
+
+Limits: plaintext input up to 1048560 bytes (1 MiB minus the 16-byte tag),
+packet files up to 2 MiB, key files up to 8 KiB. Larger files are refused
+before they are read.
+
 Notes:
- - Replay DB: if provided, the DB path will be used and protected with a MAC key (preferably stored in HSM).
- - Ratchet: this implements a simple DH-based mixing step. Real Double Ratchet needed for full security guarantees.
- - HSM: use hsm:// in a real deployment and implement a PKCS#11 wrapper; a FileHSM is provided only for demos.
- - CI: see .github/workflows/cmake.yml for sanitizer, unit-tests and fuzzing job skeletons.
+ - Replay DB: --replay-db needs --mac-key and a DB created once with
+   replay-db-init. decrypt also needs a pinned signer. The sender needs its
+   own replay DB for counters that survive restarts; without one it uses a
+   strictly increasing clock counter (microseconds since the Unix epoch).
+ - Ratchet: --ratchet mixes in a second ephemeral DH against the receiver's
+   long-term key. It gives no forward secrecy (NKX-AUD-007), and packets have
+   none either way.
+ - HSM: hsm:// signs through PKCS#11 (PKCS11_LIB, NOCTURNE_HSM_PIN); file:// is
+   a development FileHSM. Only the Ed25519 signing key can live in an HSM.
+   NOCTURNE_HSM_FIPS=1 is a reported label; no FIPS mode is enforced.
+ - Keys: gen-receiver and gen-signer create secret keys readable by the
+   current user only (mode 0600; on Windows an owner-only ACL).
+ - Exit status: 0 on success, non-zero on failure (audit-verify: 3 when the
+   chain does not verify).
 )";
 }
 
 #if !defined(NOCTURNE_FUZZER_BUILD) && !defined(NOCTURNE_UNIT_TEST)
+// Runs a callable when it goes out of scope, on every path out. main() uses
+// it to wipe each buffer that holds secret key material (Review CLI-1 /
+// XC-2, NKX-AUD-017(d)); a stopgap until the project-wide secret type
+// replaces those buffers.
+template <class F>
+class ScopeExit {
+  public:
+    explicit ScopeExit(F f) noexcept : f_{std::move(f)} {}
+    ~ScopeExit() { f_(); }
+    ScopeExit(const ScopeExit&)            = delete;
+    ScopeExit& operator=(const ScopeExit&) = delete;
+
+  private:
+    F f_;
+};
+
+static void wipe_secret(std::span<std::uint8_t> s) noexcept { sodium_memzero(s.data(), s.size()); }
+
 int main(int argc, char** argv) {
     try {
         nocturne::check_sodium();
         if (argc < 2) { usage(); return 1; }
 
-        // Global options
-        std::optional<std::filesystem::path> opt_audit_log = std::nullopt;
-        std::optional<std::filesystem::path> opt_audit_sign_key = std::nullopt; // Ed25519 sk for audit signing
-        std::optional<std::filesystem::path> opt_audit_anchor = std::nullopt;   // External anchor blob (e.g., TSA token)
-        std::optional<std::filesystem::path> opt_tpm_counter = std::nullopt;    // External monotonic counter path
-        std::string opt_hsm_pass;
+        // Global options may come before or after the subcommand. The
+        // subcommand parsers below read only `args`, which holds the
+        // subcommand and its own arguments. A FileHSM passphrase stays in
+        // guarded memory and goes to FileHSM in-process, never through the
+        // environment.
+        auto globals = nocturne::cli::parse_global_options(argc, argv, std::cerr);
+        const auto& opt_tpm_counter = globals.tpm_counter;  // External monotonic counter path
+        auto& args = globals.args;
 
-        // Pre-scan args for global options and filter remaining into a vector.
-        std::optional<std::filesystem::path> opt_audit_worm_dir = std::nullopt;
-        std::vector<std::string> args; args.reserve(argc-1);
-        for (int i=1; i<argc; ++i) {
-            const std::string a = argv[i];
-            if      (a == "--audit-log")        opt_audit_log      = cli_next_arg(i, argc, argv, a);
-            else if (a == "--audit-sign-key")   opt_audit_sign_key = cli_next_arg(i, argc, argv, a);
-            else if (a == "--audit-anchor")     opt_audit_anchor   = cli_next_arg(i, argc, argv, a);
-            else if (a == "--audit-worm-dir")   opt_audit_worm_dir = cli_next_arg(i, argc, argv, a);
-            else if (a == "--tpm-counter")      opt_tpm_counter    = cli_next_arg(i, argc, argv, a);
-            else if (a == "--hsm-pass")         opt_hsm_pass       = cli_next_arg(i, argc, argv, a);
-            else                                args.push_back(a);
-        }
-
-        if (opt_audit_log) audit_log::initialize(opt_audit_log, opt_audit_sign_key, opt_audit_anchor, opt_audit_worm_dir);
-        if (!opt_hsm_pass.empty()) {
-            // Set env for current process (portable)
-            std::string kv = std::string("NOCTURNE_HSM_PASSPHRASE=") + opt_hsm_pass;
-            ::putenv(strdup(kv.c_str()));
+        if (globals.audit_log) {
+            audit_log::initialize(globals.audit_log, globals.audit_sign_key,
+                                  globals.audit_anchor, globals.audit_worm_dir);
         }
 
         if (args.empty()) { usage(); return 1; }
-        std::string cmd = args[0];
+        const std::string& cmd = args[0];
 
         if (cmd == "gen-receiver") {
             if (args.size() < 2) { usage(); return 1; }
-            std::filesystem::path outdir = args[1];
+            const std::filesystem::path outdir{std::move(args[1])};
             std::string kem_str = "x25519";
             for (size_t i = 2; i < args.size(); ++i) {
                 if (args[i] == "--kem") {
                     if (i + 1 >= args.size()) throw std::runtime_error("missing value for --kem");
-                    kem_str = args[++i];
+                    kem_str = std::move(args[++i]);
                 } else {
                     throw std::runtime_error("unknown argument: " + args[i]);
                 }
             }
             std::filesystem::create_directories(outdir);
 
+            // Secret keys are created owner-only (NKX-AUD-017). Both files
+            // are written before either replaces an old one, so a failure
+            // never leaves a new pk next to an old sk (Review CLI-7).
             const auto kem_type = kem_str_to_type(kem_str);
             if (kem_type == nocturne::pqc::KEMType::CLASSIC_X25519) {
                 auto kp = nocturne::gen_x25519();
-                write_all_raw(outdir / "receiver_x25519_pk.bin", kp.pk.data(), kp.pk.size());
-                write_all_raw(outdir / "receiver_x25519_sk.bin", kp.sk.data(), kp.sk.size());
+                const ScopeExit wipe_sk{[&]() noexcept { wipe_secret(kp.sk); }};
+                nocturne::write_key_pair(outdir / "receiver_x25519_pk.bin", kp.pk,
+                                         outdir / "receiver_x25519_sk.bin", kp.sk);
                 std::cout << "Wrote X25519 receiver keys to " << outdir << "\n";
             } else {
                 auto kem = nocturne::pqc::KEMFactory{}.create(kem_type);
-                auto kp = kem->generate_keypair();
+                auto kp = kem->generate_keypair();  // KEMKeyPair wipes its secret key.
                 const std::string base = "receiver_" + std::string(kem_str);
-                write_all_raw(outdir / (base + "_pk.bin"), kp.public_key.data(), kp.public_key.size());
-                write_all_raw(outdir / (base + "_sk.bin"), kp.secret_key.data(), kp.secret_key.size());
+                nocturne::write_key_pair(outdir / (base + "_pk.bin"), kp.public_key,
+                                         outdir / (base + "_sk.bin"), kp.secret_key);
                 std::cout << "Wrote " << kem->algorithm_name() << " receiver keys to " << outdir
                           << " (pk=" << kp.public_key.size() << "B, sk=" << kp.secret_key.size() << "B)\n";
             }
@@ -379,13 +453,13 @@ int main(int argc, char** argv) {
         }
 
         if (cmd == "gen-signer") {
-            if (argc < 3) { usage(); return 1; }
-            std::filesystem::path outdir = argv[2];
+            if (args.size() < 2) { usage(); return 1; }
+            const std::filesystem::path outdir{std::move(args[1])};
             std::string sig_str = "ed25519";
-            for (int i = 3; i < argc; ++i) {
-                std::string a = argv[i];
-                if (a == "--sig-type" && i + 1 < argc) {
-                    sig_str = argv[++i];
+            for (std::size_t i = 2; i < args.size(); ++i) {
+                const std::string& a = args[i];
+                if (a == "--sig-type" && i + 1 < args.size()) {
+                    sig_str = std::move(args[++i]);
                 } else {
                     std::cerr << "ERR: unknown gen-signer arg: " << a << "\n";
                     return 1;
@@ -393,21 +467,22 @@ int main(int argc, char** argv) {
             }
             std::filesystem::create_directories(outdir);
 
+            // Secret keys are created owner-only (NKX-AUD-017), and the pair
+            // is written as a whole (Review CLI-7), as in gen-receiver.
             const auto sig_type = sig_str_to_type(sig_str);
             if (sig_type == nocturne::pqc::SigType::CLASSIC_ED25519) {
                 auto kp = nocturne::gen_ed25519();
-                write_all_raw(outdir / "sender_ed25519_pk.bin", kp.pk.data(), kp.pk.size());
-                write_all_raw(outdir / "sender_ed25519_sk.bin", kp.sk.data(), kp.sk.size());
+                const ScopeExit wipe_sk{[&]() noexcept { wipe_secret(kp.sk); }};
+                nocturne::write_key_pair(outdir / "sender_ed25519_pk.bin", kp.pk,
+                                         outdir / "sender_ed25519_sk.bin", kp.sk);
                 std::cout << "Wrote Ed25519 signer keys to " << outdir << "\n";
             } else {
                 auto scheme = nocturne::pqc::SignatureFactory{}.create(sig_type);
-                auto kp = scheme->generate_keypair();
+                auto kp = scheme->generate_keypair();  // SigKeyPair wipes its secret key.
                 const std::string base = (sig_type == nocturne::pqc::SigType::HYBRID_ED25519_MLDSA87)
                     ? "sender_hybrid_sig" : "sender_mldsa87";
-                write_all_raw(outdir / (base + "_pk.bin"),
-                              kp.public_key.data(), kp.public_key.size());
-                write_all_raw(outdir / (base + "_sk.bin"),
-                              kp.secret_key.data(), kp.secret_key.size());
+                nocturne::write_key_pair(outdir / (base + "_pk.bin"), kp.public_key,
+                                         outdir / (base + "_sk.bin"), kp.secret_key);
                 std::cout << "Wrote " << scheme->algorithm_name() << " signer keys to "
                           << outdir << " (pk=" << kp.public_key.size()
                           << "B, sk=" << kp.secret_key.size() << "B)\n";
@@ -426,30 +501,29 @@ int main(int argc, char** argv) {
 
             // ERROR HANDLING: Comprehensive input validation and error management
             try {
-                for (int i=2; i<argc; ++i) {
-                    const std::string a = argv[i];
+                for (std::size_t i = 1; i < args.size(); ++i) {
+                    const std::string& a = args[i];
 
-                    if (is_global_opt(a)) { cli_next_arg(i, argc, argv, a); continue; }
-
-                    if      (a=="--rx-pk") rxpk = cli_next_arg(i, argc, argv, a);
-                    else if (a=="--sign-hsm-uri") signer_uri = cli_next_arg(i, argc, argv, a);
-                    else if (a=="--aad") aad_str = cli_next_arg(i, argc, argv, a);
+                    if      (a=="--rx-pk") rxpk = cli_next_arg(i, args, a);
+                    else if (a=="--sign-hsm-uri") signer_uri = cli_next_arg(i, args, a);
+                    else if (a=="--aad") aad_str = cli_next_arg(i, args, a);
                     else if (a=="--rotation-id") {
-                        try {
-                            rotation_id = static_cast<uint32_t>(std::stoul(cli_next_arg(i, argc, argv, a)));
-                        } catch (const std::exception&) {
-                            throw std::runtime_error("invalid rotation-id: must be a positive integer");
+                        const auto v = nocturne::cli::parse_u32(cli_next_arg(i, args, a));
+                        if (!v) {
+                            throw std::runtime_error(
+                                "invalid --rotation-id: must be an integer from 0 to 4294967295");
                         }
+                        rotation_id = *v;
                     }
                     else if (a=="--ratchet") use_ratchet = true;
-                    else if (a=="--kem") kem_str = cli_next_arg(i, argc, argv, a);
-                    else if (a=="--in") in = cli_next_arg(i, argc, argv, a);
-                    else if (a=="--out") out = cli_next_arg(i, argc, argv, a);
-                    else if (a=="--replay-db") replaydb_path = cli_next_arg(i, argc, argv, a);
-                    else if (a=="--mac-key") mac_key_path = cli_next_arg(i, argc, argv, a);
-                    else if (a=="--pqc-sign-key") pqc_sign_key_path = cli_next_arg(i, argc, argv, a);
-                    else if (a=="--pqc-sign-pk") pqc_sign_pk_path = cli_next_arg(i, argc, argv, a);
-                    else if (a=="--pqc-sig-type") pqc_sig_str = cli_next_arg(i, argc, argv, a);
+                    else if (a=="--kem") kem_str = cli_next_arg(i, args, a);
+                    else if (a=="--in") in = cli_next_arg(i, args, a);
+                    else if (a=="--out") out = cli_next_arg(i, args, a);
+                    else if (a=="--replay-db") replaydb_path = cli_next_arg(i, args, a);
+                    else if (a=="--mac-key") mac_key_path = cli_next_arg(i, args, a);
+                    else if (a=="--pqc-sign-key") pqc_sign_key_path = cli_next_arg(i, args, a);
+                    else if (a=="--pqc-sign-pk") pqc_sign_pk_path = cli_next_arg(i, args, a);
+                    else if (a=="--pqc-sig-type") pqc_sig_str = cli_next_arg(i, args, a);
                     else throw std::runtime_error("unknown argument: " + a);
                 }
                 
@@ -471,13 +545,23 @@ int main(int argc, char** argv) {
                 if (!std::filesystem::exists(in)) {
                     throw std::runtime_error("input file does not exist: " + in.string());
                 }
-                
+                // A file redirected to standard input has already given the
+                // passphrase line; opened again by name it starts over, and
+                // the passphrase would be sealed into the packet (Review XC-8).
+                if (globals.hsm_pass_from_stdin && nocturne::cli::names_redirected_stdin_file(in)) {
+                    throw std::runtime_error(
+                        "--in reads the file that standard input is redirected from, which gave "
+                        "the passphrase (--hsm-pass-file -): its first line would be encrypted "
+                        "too. Pipe the passphrase and then the plaintext instead, or use "
+                        "--hsm-pass-file <file>");
+                }
+
             } catch (const std::runtime_error& e) {
                 std::cerr << "ERROR: " << e.what() << "\n";
                 std::cerr << "Use 'nocturne-kx help' for usage information.\n";
                 return 1;
             }
-            auto rxpk_bytes = read_all(rxpk);
+            auto rxpk_bytes = read_all(rxpk, MAX_KEY_FILE_SIZE);
 
             // Resolve --kem mode and validate the rx-pk file size against the chosen KEM.
             const auto kem_type = kem_str_to_type(kem_str);
@@ -507,13 +591,17 @@ int main(int argc, char** argv) {
                             throw std::runtime_error("HSM key file does not exist: " + file_path);
                         }
                         
-                        // Check file permissions (basic security check)
+                        // Check file permissions (basic security check). Not on
+                        // Windows: std::filesystem cannot see ACLs there and
+                        // reports every readable file as world-readable.
+#ifndef _WIN32
                         auto perms = std::filesystem::status(hsm_path).permissions();
                         if ((perms & std::filesystem::perms::others_read) != std::filesystem::perms::none) {
                             std::cerr << "WARNING: HSM key file has world-readable permissions\n";
                         }
+#endif
                         
-                        signer = std::make_unique<FileHSM>(hsm_path);
+                        signer = std::make_unique<FileHSM>(hsm_path, globals.hsm_passphrase());
                     } else if (signer_uri.rfind("hsm://",0)==0) {
                         // HSM INTEGRATION: PKCS#11 implementation
                         std::string hsm_spec = signer_uri.substr(strlen("hsm://"));
@@ -549,22 +637,28 @@ int main(int argc, char** argv) {
                     return 1;
                 }
             }
+            globals.hsm_pass.reset();  // Only FileHSM needed it: wipe it now.
 
-            auto pt = read_all(in);
+            auto pt = read_all(in, MAX_PLAINTEXT_FILE_SIZE);
             nocturne::Bytes aad(aad_str.begin(), aad_str.end());
 
             // Optional PQC signer: --pqc-sign-key + --pqc-sig-type. Reads the
             // raw secret-key file and prepares a PqcSignerConfig that
             // encrypt_packet / encrypt_packet_kem will use to populate the
-            // FLAG_HAS_PQC_SIG block.
+            // FLAG_HAS_PQC_SIG block. The key is wiped on every way out.
             std::optional<nocturne::PqcSignerConfig> pqc_signer_cfg;
+            const ScopeExit wipe_pqc_sk{[&]() noexcept {
+                if (pqc_signer_cfg) wipe_secret(pqc_signer_cfg->secret_key);
+            }};
             if (!pqc_sign_key_path.empty() || !pqc_sign_pk_path.empty() || !pqc_sig_str.empty()) {
                 if (pqc_sign_key_path.empty() || pqc_sign_pk_path.empty() || pqc_sig_str.empty()) {
                     std::cerr << "ERR: --pqc-sign-key, --pqc-sign-pk and --pqc-sig-type must all be set\n";
                     return 1;
                 }
                 const auto st = sig_str_to_type(pqc_sig_str);
-                auto sk_bytes = read_all(pqc_sign_key_path);
+                auto sk_bytes = read_all(pqc_sign_key_path, MAX_KEY_FILE_SIZE);
+                // Until it is moved into the config, which wipe_pqc_sk covers.
+                const ScopeExit wipe_sk_bytes{[&]() noexcept { wipe_secret(sk_bytes); }};
                 auto scheme = nocturne::pqc::SignatureFactory{}.create(st);
                 if (sk_bytes.size() != scheme->secret_key_size()) {
                     std::cerr << "ERR: --pqc-sign-key size mismatch (expected "
@@ -573,7 +667,7 @@ int main(int argc, char** argv) {
                               << sk_bytes.size() << ")\n";
                     return 1;
                 }
-                auto pk_bytes = read_all(pqc_sign_pk_path);
+                auto pk_bytes = read_all(pqc_sign_pk_path, MAX_KEY_FILE_SIZE);
                 if (pk_bytes.size() != scheme->public_key_size()) {
                     std::cerr << "ERR: --pqc-sign-pk size mismatch (expected "
                               << scheme->public_key_size() << " for "
@@ -630,30 +724,35 @@ int main(int argc, char** argv) {
             std::filesystem::path expect_pqc_pk_path;
             std::string expect_pqc_sig_str;
             std::optional<uint32_t> min_rotation = std::nullopt;
-            for (int i=2; i<argc; ++i) {
-                const std::string a = argv[i];
+            for (std::size_t i = 1; i < args.size(); ++i) {
+                const std::string& a = args[i];
 
-                if (is_global_opt(a)) { cli_next_arg(i, argc, argv, a); continue; }
-
-                if      (a=="--rx-pk") rxpk = cli_next_arg(i, argc, argv, a);
-                else if (a=="--rx-sk") rxsk = cli_next_arg(i, argc, argv, a);
-                else if (a=="--expect-signer") expectpk_path = cli_next_arg(i, argc, argv, a);
-                else if (a=="--min-rotation") min_rotation = static_cast<uint32_t>(
-                                                  std::stoul(cli_next_arg(i, argc, argv, a)));
-                else if (a=="--in") in = cli_next_arg(i, argc, argv, a);
-                else if (a=="--out") out = cli_next_arg(i, argc, argv, a);
-                else if (a=="--replay-db") replaydb_path = cli_next_arg(i, argc, argv, a);
-                else if (a=="--mac-key") mac_key_path = cli_next_arg(i, argc, argv, a);
-                else if (a=="--expect-pqc-signer") expect_pqc_pk_path = cli_next_arg(i, argc, argv, a);
-                else if (a=="--pqc-sig-type") expect_pqc_sig_str = cli_next_arg(i, argc, argv, a);
+                if      (a=="--rx-pk") rxpk = cli_next_arg(i, args, a);
+                else if (a=="--rx-sk") rxsk = cli_next_arg(i, args, a);
+                else if (a=="--expect-signer") expectpk_path = cli_next_arg(i, args, a);
+                else if (a=="--min-rotation") {
+                    min_rotation = nocturne::cli::parse_u32(cli_next_arg(i, args, a));
+                    if (!min_rotation) {  // A usage error, as for --rotation-id.
+                        std::cerr << "ERROR: invalid --min-rotation: must be an integer from 0 to 4294967295\n";
+                        return 1;
+                    }
+                }
+                else if (a=="--in") in = cli_next_arg(i, args, a);
+                else if (a=="--out") out = cli_next_arg(i, args, a);
+                else if (a=="--replay-db") replaydb_path = cli_next_arg(i, args, a);
+                else if (a=="--mac-key") mac_key_path = cli_next_arg(i, args, a);
+                else if (a=="--expect-pqc-signer") expect_pqc_pk_path = cli_next_arg(i, args, a);
+                else if (a=="--pqc-sig-type") expect_pqc_sig_str = cli_next_arg(i, args, a);
                 else throw std::runtime_error("unknown arg: " + a);
             }
             if (rxpk.empty() || rxsk.empty() || in.empty() || out.empty()) throw std::runtime_error("missing required args");
-            auto rxpk_b = read_all(rxpk); auto rxsk_b = read_all(rxsk);
+            auto rxpk_b = read_all(rxpk, MAX_KEY_FILE_SIZE);
+            auto rxsk_b = read_all(rxsk, MAX_KEY_FILE_SIZE);
+            const ScopeExit wipe_rxsk_b{[&]() noexcept { wipe_secret(rxsk_b); }};
 
             std::optional<std::array<uint8_t, crypto_sign_PUBLICKEYBYTES>> expectpk_arr = std::nullopt;
             if (!expectpk_path.empty()) {
-                auto e = read_all(expectpk_path);
+                auto e = read_all(expectpk_path, MAX_KEY_FILE_SIZE);
                 if (e.size()!=crypto_sign_PUBLICKEYBYTES) throw std::runtime_error("expected signer pk size mismatch");
                 std::array<uint8_t, crypto_sign_PUBLICKEYBYTES> tmp{}; std::memcpy(tmp.data(), e.data(), tmp.size()); expectpk_arr = tmp;
             }
@@ -668,7 +767,7 @@ int main(int argc, char** argv) {
                 }
                 const auto st = sig_str_to_type(expect_pqc_sig_str);
 
-                auto pk_bytes = read_all(expect_pqc_pk_path);
+                auto pk_bytes = read_all(expect_pqc_pk_path, MAX_KEY_FILE_SIZE);
                 auto scheme = nocturne::pqc::SignatureFactory{}.create(st);
                 if (pk_bytes.size() != scheme->public_key_size()) {
                     throw std::runtime_error(
@@ -687,7 +786,7 @@ int main(int argc, char** argv) {
             open_replay_db(rdb, replaydb_path, mac_key, opt_tpm_counter);
             ReplayDB* rdbp = rdb ? &*rdb : nullptr;
 
-            auto pkt = read_all(in);
+            auto pkt = read_all(in, MAX_PACKET_FILE_SIZE);
 
             // Auto-detect KEM mode from the packet header. Peek at the flags byte
             // (offset 1, immediately after the version byte) without doing a full
@@ -708,6 +807,7 @@ int main(int argc, char** argv) {
                 if (rxsk_b.size()!=crypto_kx_SECRETKEYBYTES) throw std::runtime_error("X25519 receiver sk size mismatch");
                 std::array<uint8_t, crypto_kx_PUBLICKEYBYTES> rxpk_arr{};
                 std::array<uint8_t, crypto_kx_SECRETKEYBYTES> rxsk_arr{};
+                const ScopeExit wipe_rxsk_arr{[&]() noexcept { wipe_secret(rxsk_arr); }};
                 std::memcpy(rxpk_arr.data(), rxpk_b.data(), rxpk_arr.size());
                 std::memcpy(rxsk_arr.data(), rxsk_b.data(), rxsk_arr.size());
                 pt = cli_unwrap(nocturne::decrypt_packet(rxpk_arr, rxsk_arr, pkt, dec_opts));
@@ -743,26 +843,26 @@ int main(int argc, char** argv) {
             std::filesystem::path cert, key, ca, in, out;
             uint16_t port = 0;
             bool require_client_cert = false;
+            bool insecure_skip_verify = false;
 
-            for (int i = 2; i < argc; ++i) {
-                const std::string a = argv[i];
+            for (std::size_t i = 1; i < args.size(); ++i) {
+                const std::string& a = args[i];
 
-                if (is_global_opt(a)) { cli_next_arg(i, argc, argv, a); continue; }
-
-                if      (a=="--host") host = cli_next_arg(i, argc, argv, a);
-                else if (a=="--bind") bind_host = cli_next_arg(i, argc, argv, a);
+                if      (a=="--host") host = cli_next_arg(i, args, a);
+                else if (a=="--bind") bind_host = cli_next_arg(i, args, a);
                 else if (a=="--port") {
-                    const unsigned long v = std::stoul(cli_next_arg(i, argc, argv, a));
+                    const unsigned long v = std::stoul(cli_next_arg(i, args, a));
                     if (v == 0 || v > 65535) throw std::runtime_error("--port out of range (1-65535)");
                     port = static_cast<uint16_t>(v);
                 }
-                else if (a=="--cert") cert = cli_next_arg(i, argc, argv, a);
-                else if (a=="--key") key = cli_next_arg(i, argc, argv, a);
-                else if (a=="--ca") ca = cli_next_arg(i, argc, argv, a);
-                else if (a=="--sni") sni = cli_next_arg(i, argc, argv, a);
+                else if (a=="--cert") cert = cli_next_arg(i, args, a);
+                else if (a=="--key") key = cli_next_arg(i, args, a);
+                else if (a=="--ca") ca = cli_next_arg(i, args, a);
+                else if (a=="--sni") sni = cli_next_arg(i, args, a);
                 else if (a=="--require-client-cert") require_client_cert = true;
-                else if (a=="--in") in = cli_next_arg(i, argc, argv, a);
-                else if (a=="--out") out = cli_next_arg(i, argc, argv, a);
+                else if (a=="--insecure-skip-verify") insecure_skip_verify = true;
+                else if (a=="--in") in = cli_next_arg(i, args, a);
+                else if (a=="--out") out = cli_next_arg(i, args, a);
                 else throw std::runtime_error("unknown arg: " + a);
             }
             if (port == 0) throw std::runtime_error("missing required argument: --port");
@@ -773,10 +873,22 @@ int main(int argc, char** argv) {
             if (!ca.empty()) cfg.ca_pem_path = ca.string();
             cfg.require_client_cert = require_client_cert;
             cfg.sni_hostname = sni;
+            cfg.insecure_skip_verify = insecure_skip_verify;
 
             if (cmd == "tls-send") {
                 if (host.empty() || in.empty()) throw std::runtime_error("tls-send requires --host and --in");
-                auto pkt = read_all(in);
+                if (insecure_skip_verify) {
+                    std::cerr << "WARN: --insecure-skip-verify: the server certificate is NOT verified\n";
+                }
+                auto pkt = read_all(in, MAX_PACKET_FILE_SIZE);
+                static_assert(MAX_PACKET_FILE_SIZE <= TcpTlsTransport::kMaxPayload,
+                              "every packet the CLI accepts must fit in one TLS frame");
+                // Checked before make_data(), which uses up a sequence
+                // number (Review TLS-4), and before connecting.
+                if (!TcpTlsTransport::fits(0, pkt.size())) {
+                    throw std::runtime_error("packet of " + std::to_string(pkt.size()) +
+                                             " bytes does not fit in one TLS frame");
+                }
 
                 Session sess(1, FeatureSet{});
                 TcpTlsTransport t(sess, host, port, cfg);
@@ -799,7 +911,9 @@ int main(int argc, char** argv) {
                 t.send(sess.make_close());
                 t.close();
                 std::cout << "Sent " << pkt_size << " byte packet to " << host
-                          << ":" << port << " (TLS 1.3, ACK seq " << df.header.seq << ")\n";
+                          << ":" << port << " (TLS 1.3"
+                          << (insecure_skip_verify ? ", server NOT verified" : "")
+                          << ", ACK seq " << df.header.seq << ")\n";
                 return 0;
             }
 
@@ -807,27 +921,60 @@ int main(int argc, char** argv) {
             if (cert.empty() || key.empty() || out.empty()) {
                 throw std::runtime_error("tls-recv requires --cert, --key and --out");
             }
+            // Clients are served one at a time, and each is expected to carry
+            // one packet: DATA, then CLOSE. A connection that stalls,
+            // trickles or keeps sending other frames used to hold the
+            // receiver for as long as it liked (Review TLS-1 / XC-1). Each
+            // now gets kConnectionLimit from accept() to its last frame,
+            // handshake included, and kFrameBudget frames. The limit is
+            // below tls-send's 10 s handshake limit, so a sender queued
+            // behind one such client still gets through.
+            constexpr auto kConnectionLimit = std::chrono::seconds(8);
+            constexpr int kFrameBudget = 4;  // DATA and CLOSE, with room to spare
+            cfg.connection_timeout = kConnectionLimit;
             TlsAcceptor acc(bind_host, port, cfg);
-            std::cout << "Listening on " << (bind_host.empty() ? "*" : bind_host)
-                      << ":" << acc.local_port() << " (TLS 1.3"
+            std::cout << "Listening on " << acc.local_address() << " (TLS 1.3"
                       << (require_client_cert ? ", mTLS required" : "") << ")...\n";
 
-            Session sess(1, FeatureSet{});
-            TcpTlsTransport t = acc.accept(sess);
+            // Serve clients until one delivers a packet. A client that fails
+            // the handshake, runs out of time or frames, drops the connection
+            // or sends no DATA frame is reported and skipped: one bad client
+            // must not end the receiver (NKX-AUD-011). Other errors (the
+            // listening socket itself) still end it.
             std::optional<nocturne::Bytes> received;
-            for (;;) {
-                auto fr = t.receive_blocking();
-                if (!fr) break; // peer closed
-                if (auto fb = sess.on_receive(*fr)) t.send(*fb);
-                if (static_cast<FrameType>(fr->header.type) == FrameType::DATA) {
-                    received = fr->data->ciphertext;
-                } else if (static_cast<FrameType>(fr->header.type) == FrameType::CLOSE) {
-                    break;
+            while (!received) {
+                try {
+                    Session sess(1, FeatureSet{});
+                    TcpTlsTransport t = acc.accept(sess);
+                    int frames = 0;
+                    for (; frames < kFrameBudget; ++frames) {
+                        auto fr = t.receive_blocking();
+                        if (!fr) break; // peer closed
+                        if (auto fb = sess.on_receive(*fr)) t.send(*fb);
+                        if (static_cast<FrameType>(fr->header.type) == FrameType::DATA) {
+                            received = std::move(fr->data->ciphertext);  // fr is not used again
+                        } else if (static_cast<FrameType>(fr->header.type) == FrameType::CLOSE) {
+                            break;
+                        }
+                    }
+                    t.close();
+                    if (!received && frames == kFrameBudget) {
+                        std::cerr << "WARN: connection sent " << kFrameBudget
+                                  << " frames without a packet; still listening\n";
+                    } else if (!received) {
+                        std::cerr << "WARN: connection ended without a DATA frame; still listening\n";
+                    }
+                } catch (const nocturne::transport::tls::TlsAcceptorBusy& e) {
+                    // Out of descriptors: accept() has paused, and the client
+                    // is still queued for the next try (Review TLS-9).
+                    std::cerr << "WARN: " << e.what() << "; still listening\n";
+                } catch (const nocturne::transport::tls::TlsConnectionError& e) {
+                    // A packet that arrived before the connection broke is kept.
+                    std::cerr << "WARN: dropped a connection: " << e.what()
+                              << (received ? "\n" : "; still listening\n");
                 }
             }
-            t.close();
             acc.close();
-            if (!received) throw std::runtime_error("connection ended without a DATA frame");
             write_all(out, *received);
             std::cout << "Received " << received->size() << " byte packet -> " << out
                       << " (decrypt it with `nocturne-kx decrypt`)\n";
@@ -854,7 +1001,7 @@ int main(int argc, char** argv) {
             auto client_tx = nocturne::derive_tx_key_client(alice.pk, alice.sk, bob.pk);
             auto server_rx = nocturne::derive_rx_key_server(alice.pk, bob.pk, bob.sk);
             if (client_tx.has_value() && server_rx.has_value() && *client_tx == *server_rx) {
-                std::cout << "    ✓ Key derivation\n";
+                std::cout << "    ✓ X25519 key derivation (client TX == server RX)\n";
             } else {
                 throw std::runtime_error("key derivation failed");
             }
@@ -867,7 +1014,7 @@ int main(int argc, char** argv) {
                 nocturne::EncryptOptions{.aad = test_aad}));
             auto decrypted = cli_unwrap(nocturne::decrypt_packet(bob.pk, bob.sk, encrypted));
             if (decrypted == test_pt) {
-                std::cout << "    ✓ Encryption/decryption\n";
+                std::cout << "    ✓ X25519 packet encrypt/decrypt\n";
             } else {
                 throw std::runtime_error("encryption/decryption failed");
             }
@@ -877,38 +1024,38 @@ int main(int argc, char** argv) {
             nocturne::Bytes test_msg = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
             auto sig = nocturne::ed25519_sign(test_msg, ed25519_kp.sk);
             if (nocturne::ed25519_verify(test_msg, ed25519_kp.pk, sig)) {
-                std::cout << "    ✓ Digital signatures\n";
+                std::cout << "    ✓ Ed25519 sign/verify\n";
             } else {
                 throw std::runtime_error("digital signature verification failed");
             }
             
             // Test replay protection
-            std::cout << "  Testing replay protection...\n";
+            std::cout << "  Testing replay DB storage...\n";
             std::filesystem::path test_db = "test_replaydb.bin";
             std::filesystem::path test_key = "test_mac_key.bin";
             
-            // Create test MAC key
+            // Create test MAC key (owner-only, like every key file the CLI writes)
             std::array<uint8_t, crypto_generichash_KEYBYTES> mac_key{};
             randombytes_buf(mac_key.data(), mac_key.size());
-            {
-                std::ofstream f(test_key, std::ios::binary);
-                f.write(reinterpret_cast<const char*>(mac_key.data()), mac_key.size());
-            }
-            
+            write_secret_file(test_key, mac_key);
+
             std::filesystem::remove(test_db);
-            ReplayDB test_rdb(test_db, test_key, std::nullopt, nocturne::ReplayDbOpen::CreateNew);
-            test_rdb.set("test_key", 42);
-            if (test_rdb.get("test_key") == 42) {
-                std::cout << "    ✓ Replay protection\n";
-            } else {
-                throw std::runtime_error("replay protection failed");
-            }
-            
+            {
+                ReplayDB test_rdb(test_db, test_key, std::nullopt, nocturne::ReplayDbOpen::CreateNew);
+                test_rdb.set("test_key", 42);
+                if (test_rdb.get("test_key") == 42) {
+                    std::cout << "    ✓ Replay DB create/store/read (replay rejection is not tested here)\n";
+                } else {
+                    throw std::runtime_error("replay protection failed");
+                }
+            }  // Closing the store releases its lock file, so the cleanup can delete it.
+
             // Cleanup test files
             std::filesystem::remove(test_db);
+            std::filesystem::remove(ReplayDB::lock_file_path(test_db));
             std::filesystem::remove(test_key);
             
-            std::cout << "All tests passed! ✓\n";
+            std::cout << "All tests passed! ✓ (classical path only: ML-KEM, ML-DSA, HSMs and TLS are not exercised)\n";
             return 0;
         }
 
@@ -1037,39 +1184,52 @@ int main(int argc, char** argv) {
             bool has_entropy = false;
             for (const auto b : random_bytes) if (b != 0) { has_entropy = true; break; }
             if (has_entropy) {
-                std::cout << "    ✓ Secure random number generation\n";
+                std::cout << "    ✓ randombytes_buf returned non-zero bytes (not a quality test)\n";
             } else {
                 std::cout << "    ⚠ Warning: Random number generation may not be secure\n";
             }
             
             // Check file permissions (if keys exist)
-            std::cout << "  Checking file permissions...\n";
+            std::cout << "  Checking file permissions (two default key names, current directory only)...\n";
             std::vector<std::string> key_files = {
                 "receiver_x25519_sk.bin",
                 "sender_ed25519_sk.bin"
             };
             
+            // std::filesystem cannot see ACLs on Windows and reports every
+            // readable file as world-readable, so this asks the OS for the
+            // owner-only form gen-receiver/gen-signer create (Review CLI-9).
             for (const auto& key_file : key_files) {
-                if (std::filesystem::exists(key_file)) {
-                    const auto perms = std::filesystem::status(key_file).permissions();
-                    if ((perms & std::filesystem::perms::others_read) == std::filesystem::perms::none &&
-                        (perms & std::filesystem::perms::group_read) == std::filesystem::perms::none) {
-                        std::cout << "    ✓ " << key_file << " has secure permissions\n";
+                if (!std::filesystem::exists(key_file)) {
+                    std::cout << "    ℹ " << key_file << " not found here (not checked)\n";
+                    continue;
+                }
+                try {
+                    if (nocturne::is_owner_only(key_file)) {
+                        std::cout << "    ✓ " << key_file << " can be read by its owner only\n";
                     } else {
-                        std::cout << "    ⚠ Warning: " << key_file << " has insecure permissions\n";
+                        std::cout << "    ⚠ Warning: " << key_file
+                                  << " is not owner-only: other accounts can access it\n";
                     }
+                } catch (const std::exception& e) {
+                    std::cout << "    ⚠ Warning: cannot check " << key_file << ": " << e.what() << "\n";
                 }
             }
-            
-            // Check environment variables
+
+            // Check the secrets the CLI reads from the environment. Every
+            // child process inherits them (Review CLI-9).
             std::cout << "  Checking environment variables...\n";
-            const char* sensitive_vars[] = {"HSM_PIN", "HSM_SO_PIN", "NOCTURNE_SECRET_KEY"};
-            for (const auto& var : sensitive_vars) {
-                if (std::getenv(var)) {
-                    std::cout << "    ✓ " << var << " is set\n";
-                } else {
-                    std::cout << "    ℹ " << var << " is not set (may be optional)\n";
-                }
+            if (std::getenv("NOCTURNE_HSM_PASSPHRASE")) {
+                std::cout << "    ⚠ Warning: NOCTURNE_HSM_PASSPHRASE is set: child processes inherit "
+                             "it; prefer --hsm-pass-file\n";
+            } else {
+                std::cout << "    ✓ NOCTURNE_HSM_PASSPHRASE is not set\n";
+            }
+            if (std::getenv("NOCTURNE_HSM_PIN")) {
+                std::cout << "    ℹ NOCTURNE_HSM_PIN is set (the PKCS#11 PIN for hsm:// signers; "
+                             "child processes inherit it)\n";
+            } else {
+                std::cout << "    ℹ NOCTURNE_HSM_PIN is not set (needed only for hsm:// signers)\n";
             }
             
             std::cout << "Security check completed!\n";
@@ -1119,16 +1279,14 @@ int main(int argc, char** argv) {
         }
 
         if (cmd == "audit-verify") {
-            if (argc < 3) { usage(); return 1; }
-            std::filesystem::path log_path = argv[2];
+            if (args.size() < 2) { usage(); return 1; }
+            const std::filesystem::path log_path{std::move(args[1])};
             std::optional<std::array<uint8_t, crypto_sign_PUBLICKEYBYTES>> expect_pk;
-            for (int i = 3; i < argc; ++i) {
-                std::string a = argv[i];
-                if (a == "--expect-signer" && i + 1 < argc) {
-                    std::filesystem::path pkp = argv[++i];
-                    std::ifstream kf(pkp, std::ios::binary);
-                    if (!kf) { std::cerr << "ERR: cannot open " << pkp << "\n"; return 2; }
-                    std::vector<uint8_t> kb((std::istreambuf_iterator<char>(kf)), std::istreambuf_iterator<char>());
+            for (std::size_t i = 2; i < args.size(); ++i) {
+                const std::string& a = args[i];
+                if (a == "--expect-signer" && i + 1 < args.size()) {
+                    const std::filesystem::path pkp{std::move(args[++i])};
+                    const auto kb = read_all(pkp, MAX_KEY_FILE_SIZE);
                     if (kb.size() != crypto_sign_PUBLICKEYBYTES) {
                         std::cerr << "ERR: --expect-signer pk has wrong size (" << kb.size()
                                   << ", expected " << crypto_sign_PUBLICKEYBYTES << ")\n";
@@ -1159,11 +1317,10 @@ int main(int argc, char** argv) {
 
         if (cmd == "replay-db-init") {
             std::string db_path, key_path;
-            for (int i = 2; i < argc; ++i) {
-                const std::string a = argv[i];
-                if (is_global_opt(a)) { cli_next_arg(i, argc, argv, a); continue; }
-                if      (a == "--replay-db") db_path  = cli_next_arg(i, argc, argv, a);
-                else if (a == "--mac-key")   key_path = cli_next_arg(i, argc, argv, a);
+            for (std::size_t i = 1; i < args.size(); ++i) {
+                const std::string& a = args[i];
+                if      (a == "--replay-db") db_path  = cli_next_arg(i, args, a);
+                else if (a == "--mac-key")   key_path = cli_next_arg(i, args, a);
                 else throw std::runtime_error("unknown argument: " + a);
             }
             if (db_path.empty() || key_path.empty()) {
@@ -1176,7 +1333,7 @@ int main(int argc, char** argv) {
         }
 
         if (cmd == "memory-stats") {
-            if (argc != 2) { usage(); return 1; }
+            if (args.size() != 1) { usage(); return 1; }
             std::cout << "Secure Memory Statistics:\n";
             std::cout << memory_protection::get_stats() << "\n";
             return 0;

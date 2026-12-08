@@ -1,8 +1,17 @@
 # =============================================================================
-# Nocturne-KX Docker Compose
+# Nocturne-KX Docker Compose: a TEMPLATE, NOT A WORKING SETUP
 # =============================================================================
 # For local development and testing
 # Includes: nocturne-kx, SoftHSM2, Splunk (optional), ELK (optional)
+#
+# Known issues (NKX-AUD-025):
+# - nocturne-kx is a one-shot CLI with no daemon mode: the service runs one
+#   command and exits (the image's default `--help` exits 1), and the image
+#   is not expected to start at all (see the Dockerfile).
+# - The softhsm service cannot serve PKCS#11 to the nocturne-kx container. A
+#   PKCS#11 module is a library loaded into the calling process, and the
+#   nocturne-kx image contains none, so hsm:// signing does not work here.
+# - The CLI sends nothing to Splunk or ELK.
 # =============================================================================
 
 version: '3.9'
@@ -34,12 +43,12 @@ services:
     # User (non-root)
     user: "65532:65532"
 
-    # Environment variables
+    # Environment variables. nocturne-kx reads only PKCS11_LIB,
+    # NOCTURNE_HSM_PIN, NOCTURNE_HSM_PASSPHRASE and NOCTURNE_HSM_FIPS; pass
+    # everything else (e.g. --audit-log /state/audit.jsonl) on the command line.
     environment:
-      - NOCTURNE_AUDIT_LOG=/state/audit.jsonl
-      - NOCTURNE_LOG_LEVEL=DEBUG
       - NOCTURNE_HSM_PASSPHRASE=${NOCTURNE_HSM_PASSPHRASE:-}
-      - PKCS11_LIB=/usr/lib/softhsm/libsofthsm2.so
+      - PKCS11_LIB=/usr/lib/softhsm/libsofthsm2.so  # not present in this image
 
     # Volumes
     volumes:
@@ -48,8 +57,8 @@ services:
       - ./logs:/logs:rw  # Logs
       - /tmp  # Temp directory (ephemeral)
 
-    # Command (customize)
-    # command: ["--help"]
+    # One subcommand per run (the default `--help` exits 1), e.g.
+    # command: ["self-test"]
 
     # Resource limits
     deploy:
@@ -61,13 +70,8 @@ services:
           cpus: '0.5'
           memory: 256M
 
-    # Health check
-    # healthcheck:
-    #   test: ["CMD", "/usr/local/bin/nocturne-kx", "--health-check"]
-    #   interval: 30s
-    #   timeout: 3s
-    #   retries: 3
-    #   start_period: 10s
+    # No healthcheck: there is no long-running process and no health-check
+    # command.
 
     # Networks
     networks:
@@ -187,17 +191,15 @@ volumes:
 # =============================================================================
 # Usage:
 # =============================================================================
-# Start all services:
+# Start all services (nocturne-kx runs its command and exits):
 #   docker-compose up -d
 #
-# Start specific service:
-#   docker-compose up -d nocturne-kx
+# Run one nocturne-kx command (-w /tmp: the root filesystem is read-only and
+# self-test writes two scratch files to its working directory):
+#   docker-compose run --rm -w /tmp nocturne-kx self-test
 #
 # View logs:
-#   docker-compose logs -f nocturne-kx
-#
-# Execute command:
-#   docker-compose exec nocturne-kx nocturne-kx --help
+#   docker-compose logs nocturne-kx
 #
 # Stop all:
 #   docker-compose down

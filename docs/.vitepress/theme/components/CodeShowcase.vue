@@ -17,8 +17,8 @@ const active = ref<Tab>('sender')
         Encrypt to a post-quantum receiver in 30 seconds.
       </h2>
       <p class="nx-showcase__sub">
-        Three calls, one binary. Hybrid X25519 + ML-KEM-1024, hash-chained audit log,
-        replay DB on disk, defaults are production-grade.
+        One binary. Hybrid X25519 + ML-KEM-1024, hybrid signatures and an on-disk
+        replay DB. None of them is on by default: pass the flags shown.
       </p>
     </header>
 
@@ -43,7 +43,7 @@ $ nocturne-kx gen-receiver ./keys --kem <span class="hl-str">hybrid</span>
 Wrote Hybrid-X25519-ML-KEM-1024 receiver keys to ./keys
   (pk=1600B, sk=3200B)
 
-<span class="hl-comment"># 2. Generate an ML-DSA-87 signer (post-quantum signatures)</span>
+<span class="hl-comment"># 2. Generate a hybrid Ed25519 + ML-DSA-87 signer</span>
 $ nocturne-kx gen-signer ./keys --sig-type <span class="hl-str">hybrid</span>
 Wrote Hybrid-Ed25519-ML-DSA-87 signer keys to ./keys
   (pk=2624B, sk=4960B)
@@ -53,10 +53,12 @@ $ echo <span class="hl-str">"meet at midnight"</span> | nocturne-kx encrypt \
     --rx-pk    ./keys/receiver_hybrid_pk.bin \
     --kem      <span class="hl-str">hybrid</span> \
     --pqc-sign-key ./keys/sender_hybrid_sig_sk.bin \
+    --pqc-sign-pk  ./keys/sender_hybrid_sig_pk.bin \
     --pqc-sig-type <span class="hl-str">hybrid</span> \
     --aad      <span class="hl-str">"session-7f3a"</span> \
     --in /dev/stdin --out msg.pkt
-ok: 4859 bytes written
+Encrypted (Hybrid X25519+ML-KEM-1024 + Hybrid-Ed25519-ML-DSA-87)
+  -> msg.pkt (6457 bytes)
 </code></pre>
       </article>
 
@@ -64,23 +66,24 @@ ok: 4859 bytes written
         <header class="nx-pane__head">
           <span class="nx-pane__dot nx-pane__dot--ok" /> receiver@bob
         </header>
-<pre class="nx-pane__code"><code><span class="hl-comment"># 1. Auto-detect KEM mode from the packet header</span>
+<pre class="nx-pane__code"><code><span class="hl-comment"># 1. Once: a replay DB keyed by a 32-byte MAC key</span>
+$ head -c 32 /dev/urandom &gt; ./keys/replay.macsk
+$ nocturne-kx replay-db-init --replay-db ./replay.db \
+    --mac-key ./keys/replay.macsk
+
+<span class="hl-comment"># 2. Decrypt; the KEM mode comes from the packet header</span>
 $ nocturne-kx decrypt \
     --rx-pk ./keys/receiver_hybrid_pk.bin \
     --rx-sk ./keys/receiver_hybrid_sk.bin \
     --expect-pqc-signer ./keys/sender_hybrid_sig_pk.bin \
     --pqc-sig-type <span class="hl-str">hybrid</span> \
-    --replay-db ./replay.db \
+    --replay-db ./replay.db --mac-key ./keys/replay.macsk \
     --in msg.pkt --out msg.txt
+Decrypted (PQC/KEM + Hybrid-Ed25519-ML-DSA-87 verified)
+  -> msg.txt (17 bytes)
 
 $ cat msg.txt
 meet at midnight
-
-<span class="hl-comment"># 2. Audit log records every step, hash-chained + Ed25519-signed</span>
-$ nocturne-kx audit-verify ./audit.log \
-    --expect-signer ./keys/auditor_pk.bin
-ok: 247 records verified
-chain head: 7f3a...c4d2
 </code></pre>
       </article>
 
@@ -88,24 +91,21 @@ chain head: 7f3a...c4d2
         <header class="nx-pane__head">
           <span class="nx-pane__dot nx-pane__dot--err" /> attacker@mallory
         </header>
-<pre class="nx-pane__code"><code><span class="hl-comment"># Replay an already-delivered packet (bidirectional replay defence)</span>
-$ nocturne-kx decrypt \
-    --rx-pk ./keys/receiver_hybrid_pk.bin \
-    --rx-sk ./keys/receiver_hybrid_sk.bin \
-    --replay-db ./replay.db \
-    --in msg.pkt --out stolen.txt
-<span class="hl-err">ReplayDetected: counter 42 ≤ last seen 42</span>
+<pre class="nx-pane__code"><code><span class="hl-comment"># Replay an already-delivered packet (bob's decrypt, run again)</span>
+$ nocturne-kx decrypt ... --replay-db ./replay.db \
+    --mac-key ./keys/replay.macsk --in msg.pkt --out stolen.txt
+<span class="hl-err">ERR: ReplayDetected: replay detected: counter too small</span>
 exit 2
 
-<span class="hl-comment"># Substitute a different signer's PK</span>
+<span class="hl-comment"># Pin a different signer's PK</span>
 $ nocturne-kx decrypt ... --expect-pqc-signer ./mallory_pk.bin ...
-<span class="hl-err">SignatureVerifyFailed: pinned signer does not match packet</span>
+<span class="hl-err">ERR: SignatureVerifyFailed: pqc signature verification failed</span>
 exit 2
 
-<span class="hl-comment"># Flip a single ciphertext bit</span>
-$ printf '\\x01' | dd of=msg.pkt bs=1 seek=512 conv=notrunc 2&gt;/dev/null
+<span class="hl-comment"># Flip a single ciphertext bit (the signature is checked first)</span>
+$ printf '\x01' | dd of=msg.pkt bs=1 seek=1740 conv=notrunc 2&gt;/dev/null
 $ nocturne-kx decrypt ...
-<span class="hl-err">AeadAuthFailed: Poly1305 tag mismatch</span>
+<span class="hl-err">ERR: SignatureVerifyFailed: pqc signature verification failed</span>
 exit 2
 </code></pre>
       </article>

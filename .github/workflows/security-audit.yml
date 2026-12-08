@@ -19,8 +19,10 @@ jobs:
 
     steps:
     - name: Checkout code
-      uses: actions/checkout@v4
+      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
+    # catch2: without it CMake skips every Catch2 test target, and the run
+    # step below "passed" on "./nocturne-tests: No such file or directory".
     - name: Install dependencies
       run: |
         sudo apt-get update
@@ -31,6 +33,7 @@ jobs:
           build-essential \
           gcc-13 \
           g++-13 \
+          catch2 \
           ninja-build
 
     - name: Configure with sanitizers
@@ -55,6 +58,14 @@ jobs:
         cd build-asan
         ninja -j2
 
+    # Ubuntu 24.04 kernels use 32 bits of mmap ASLR entropy, which older
+    # sanitizer runtimes cannot handle (same workaround as cmake.yml's TSan job).
+    - name: Reduce ASLR entropy for the sanitizers
+      run: sudo sysctl vm.mmap_rnd_bits=28
+
+    # Every binary must exist and pass. Each call used to end in
+    # `|| echo "<name> exit: $?"`, which turned a sanitizer report, a test
+    # failure or a missing binary into a green step.
     - name: Run tests with ASan/UBSan
       run: |
         cd build-asan
@@ -62,22 +73,20 @@ jobs:
         export UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1
 
         echo "Running nocturne-tests..."
-        ./nocturne-tests || echo "nocturne-tests exit: $?"
+        ./nocturne-tests
 
         echo "Running side-channel-test..."
-        ./side-channel-test || echo "side-channel-test exit: $?"
+        ./side-channel-test
 
         echo "Running protocol-integration-test..."
-        ./protocol-integration-test || echo "protocol-integration-test exit: $?"
+        ./protocol-integration-test
 
-        if [ -f ./pqc-comprehensive-test ]; then
-          echo "Running pqc-comprehensive-test..."
-          ./pqc-comprehensive-test || echo "pqc-comprehensive-test exit: $?"
-        fi
+        echo "Running pqc-comprehensive-test..."
+        ./pqc-comprehensive-test
 
     - name: Upload sanitizer logs
       if: always()
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
       with:
         name: sanitizer-logs
         path: build-asan/*.log
@@ -92,7 +101,7 @@ jobs:
 
     steps:
     - name: Checkout code
-      uses: actions/checkout@v4
+      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
     - name: Install analysis tools
       run: |
@@ -105,8 +114,14 @@ jobs:
           cmake \
           ninja-build
 
+    # Report only, by design: --enable=all adds style/performance/information
+    # checks that are not defects, so findings do not fail the step
+    # (--error-exitcode=0). The gating cppcheck run (warning + portability,
+    # --error-exitcode=1) is the security-scan job in cmake.yml. pipefail
+    # still fails the step if cppcheck itself errors out.
     - name: Run cppcheck
       run: |
+        set -o pipefail
         cppcheck \
           --enable=all \
           --suppress=missingIncludeSystem \
@@ -118,7 +133,7 @@ jobs:
           src/ nocturne-kx.cpp 2>&1 | tee cppcheck.log
 
         echo "=== CPPCHECK SUMMARY ==="
-        grep -E "(error|warning)" cppcheck.log | wc -l || echo "0 issues"
+        awk '/<error /{n++} END {print n+0, "findings (report only)"}' cppcheck-report.xml
 
     - name: Configure for clang-tidy
       run: |
@@ -131,24 +146,34 @@ jobs:
           -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
           -G Ninja
 
+    # Report only, not a gate: clang-tidy-15 predates the C++23 mode this
+    # project builds in (-std=gnu++23, libstdc++'s <expected>), so a non-zero
+    # exit says more about the toolchain than about the code. A failure is
+    # surfaced as a warning annotation rather than discarded. Moving to the
+    # clang-19 + libstdc++-14 toolchain of cmake.yml would make it gateable.
     - name: Run clang-tidy
       run: |
         cd build-analysis
 
         # Run clang-tidy on main sources
+        rc=0
         clang-tidy-15 \
           ../nocturne-kx.cpp \
           ../src/core/side_channel.cpp \
           -p . \
           --config='' \
-          2>&1 | tee ../clang-tidy.log || true
+          > ../clang-tidy.log 2>&1 || rc=$?
+        cat ../clang-tidy.log
 
         echo "=== CLANG-TIDY SUMMARY ==="
-        grep -E "warning:|error:" ../clang-tidy.log | wc -l || echo "0 issues"
+        awk '/warning:|error:/{n++} END {print n+0, "diagnostics"}' ../clang-tidy.log
+        if [ "$rc" -ne 0 ]; then
+          echo "::warning title=clang-tidy (report only)::clang-tidy-15 exited with $rc, see clang-tidy.log"
+        fi
 
     - name: Upload analysis reports
       if: always()
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
       with:
         name: static-analysis-reports
         path: |
@@ -166,7 +191,7 @@ jobs:
 
     steps:
     - name: Checkout code
-      uses: actions/checkout@v4
+      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
     - name: Check for hardcoded secrets
       run: |
@@ -242,7 +267,7 @@ jobs:
 
     steps:
     - name: Checkout code
-      uses: actions/checkout@v4
+      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
     - name: Install dependencies
       # clang-19 + libstdc++-14-dev: the latest Clang in Ubuntu 24.04
@@ -306,7 +331,7 @@ jobs:
 
     - name: Upload crash artifacts
       if: failure()
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
       with:
         name: fuzzer-crashes
         path: build-fuzz/crash-*
@@ -321,7 +346,7 @@ jobs:
 
     steps:
     - name: Checkout code
-      uses: actions/checkout@v4
+      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
     - name: Scan libsodium version
       run: |
@@ -331,11 +356,14 @@ jobs:
         # Check for known vulnerabilities (manual for now)
         echo "Current libsodium from Ubuntu repos should be patched"
 
+    # The FetchContent fallback is pinned by URL + SHA-256 (NKX-AUD-028).
+    # Each grep must match, so the step fails if the release URL or its
+    # 64-hex-digit hash disappears from CMakeLists.txt.
     - name: Check liboqs version
       run: |
         echo "=== LIBOQS VERSION CHECK ==="
-        echo "Using liboqs 0.12.0 from GitHub (latest stable)"
-        echo "Source: https://github.com/open-quantum-safe/liboqs/releases/tag/0.12.0"
+        grep -nE 'URL +https://github\.com/open-quantum-safe/liboqs/archive/refs/tags/[0-9.]+\.tar\.gz' CMakeLists.txt
+        grep -nE 'URL_HASH +SHA256=[0-9a-f]{64}' CMakeLists.txt
 
     - name: Scan for vulnerable patterns
       run: |
@@ -366,7 +394,7 @@ jobs:
 
     steps:
     - name: Checkout code
-      uses: actions/checkout@v4
+      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
     - name: Generate summary report
       run: |
@@ -411,7 +439,7 @@ jobs:
         cat AUDIT_REPORT.md
 
     - name: Upload audit report
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
       with:
         name: security-audit-report
         path: AUDIT_REPORT.md

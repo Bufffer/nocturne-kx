@@ -210,13 +210,15 @@ TEST_CASE("ReplayDB functionality", "[replay]") {
             f.write(reinterpret_cast<const char*>(mac_key.data()), mac_key.size());
         }
         
-        ReplayDB db(test_db, test_key, std::nullopt, nocturne::ReplayDbOpen::CreateNew);
+        {
+            ReplayDB db(test_db, test_key, std::nullopt, nocturne::ReplayDbOpen::CreateNew);
 
-        // Test get/set
-        REQUIRE(db.get("test_key") == 0);
-        db.set("test_key", 42);
-        REQUIRE(db.get("test_key") == 42);
-        
+            // Test get/set
+            REQUIRE(db.get("test_key") == 0);
+            db.set("test_key", 42);
+            REQUIRE(db.get("test_key") == 42);
+        }  // An open store is locked against every other holder: close it first.
+
         // Test persistence
         ReplayDB db2(test_db, test_key);
         REQUIRE(db2.get("test_key") == 42);
@@ -224,6 +226,7 @@ TEST_CASE("ReplayDB functionality", "[replay]") {
     
     // Cleanup
     std::filesystem::remove(test_db);
+    std::filesystem::remove(ReplayDB::lock_file_path(test_db));
     std::filesystem::remove(test_key);
 }
 
@@ -628,9 +631,9 @@ TEST_CASE("PKCS11HSM round-trips against SoftHSM2", "[softhsm]") {
     const char* pin_env = std::getenv("NOCTURNE_HSM_PIN");
     const std::string pin_value = pin_env && pin_env[0] ? pin_env : "1234";
 
-    // require_fips=false: SoftHSM2 isn't FIPS-certified. The check would
-    // otherwise reject the slot up front. Production PKCS#11 deployments
-    // keep the default require_fips=true.
+    // require_fips=false: SoftHSM2 isn't FIPS-certified. The flag is only a
+    // label reported by get_status(); PKCS11HSM never checks it, so true
+    // would not reject the slot either (NKX-AUD-023).
     nocturne::hsm::PKCS11HSM hsm(lib, token_label, "nocturne-it-key", false);
     REQUIRE(hsm.is_healthy());
 

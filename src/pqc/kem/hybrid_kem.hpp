@@ -2,13 +2,22 @@
  * @file hybrid_kem.hpp
  * @brief Hybrid KEM combining X25519 (classical) and ML-KEM-1024 (post-quantum)
  *
- * Security model: Both underlying KEMs must be broken for the hybrid to be insecure.
- * This provides "defense-in-depth" against cryptanalysis advances.
+ * Security model: the combined secret depends on both shared secrets, so
+ * recovering it needs both X25519 and ML-KEM-1024 broken (if keyed BLAKE2b
+ * behaves as a PRF).
  *
- * Construction follows NIST SP 800-56Cr2 recommendations:
+ * Construction (project-specific; NOT the NIST SP 800-56C Rev. 2 KDF):
  * 1. Perform X25519 ECDH
  * 2. Perform ML-KEM-1024 encapsulation/decapsulation
- * 3. Combine secrets: shared_secret = KDF(x25519_secret || mlkem_secret || context)
+ * 3. Combine secrets: BLAKE2b-256(key = "nocturne-hybrid-kem-v1",
+ *    x25519_secret || mlkem_secret || u32be(version) || context)
+ *
+ * The combiner does not bind the ciphertexts or the public keys
+ * (NKX-AUD-008): flipping the ignored top bit of the X25519 ephemeral key
+ * (RFC 7748) gives a second ciphertext that decapsulates to the same
+ * secret. The packet layer authenticates the whole KEM ciphertext in the
+ * AEAD associated data, so packets are not affected; a caller that uses
+ * this class as a stand-alone KEM must bind the ciphertext itself.
  *
  * Wire format (encapsulation):
  *   [1 byte version][32 bytes X25519 ephemeral pk][1568 bytes ML-KEM ciphertext]

@@ -6,12 +6,14 @@
 ///   - **Raw 64 bytes** — libsodium-canonical Ed25519 SK. Suitable for
 ///     dev/test only; the file is plaintext on disk.
 ///   - **Passphrase-encrypted** — `NCHSM2` envelope decoded by
-///     @ref secure_storage.hpp. The passphrase comes from
-///     `NOCTURNE_HSM_PASSPHRASE`.
+///     @ref secure_storage.hpp. The caller passes the passphrase in-process;
+///     without one, `NOCTURNE_HSM_PASSPHRASE` is used.
 ///
 /// In both cases the SK lives in process memory inside a
 /// @ref memory_protection::SecureMemory<uint8_t> for the lifetime of
-/// the @c FileHSM — pinned, scrubbed on destruction.
+/// the @c FileHSM — pinned, scrubbed on destruction. Loading it makes no
+/// other copy: the key file is read straight into guarded memory, and an
+/// `NCHSM2` key is decrypted straight into the SK store (NKX-AUD-017(d)).
 ///
 /// **Sign discipline.** Every call to @ref sign copies the SK into a
 /// stack-allocated buffer, invokes Ed25519, then zeroes the copy via
@@ -41,33 +43,44 @@
 #include <cstring>
 #include <filesystem>
 #include <optional>
+#include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <sodium.h>
 
 class FileHSM : public HSMInterface {
   public:
-    explicit FileHSM(const std::filesystem::path& path)
+    /// @param path       Raw 64-byte SK file or `NCHSM2` envelope.
+    /// @param passphrase Passphrase for an `NCHSM2` envelope, read only
+    ///                   during construction. When it is absent,
+    ///                   `NOCTURNE_HSM_PASSPHRASE` is used.
+    explicit FileHSM(const std::filesystem::path&    path,
+                     std::optional<std::string_view> passphrase = std::nullopt)
         : secure_sk_{crypto_sign_SECRETKEYBYTES},
           secure_pk_{crypto_sign_PUBLICKEYBYTES}
     {
-        std::vector<std::uint8_t> blob;
+        // The file goes straight from the OS into guarded memory, which is
+        // wiped when this constructor returns or throws.
+        memory_protection::SecureMemory<std::uint8_t> file{kMaxKeyFileBytes};
+        std::size_t                                   file_len = 0;
         try {
-            blob = nocturne::read_all(path);
+            file_len = nocturne::read_all_into(path, {file.get(), file.size()});
         } catch (const std::exception& e) {
             throw nocturne::IOError{
                 std::string{"FileHSM: failed to read key file: "} + e.what()};
         }
 
         try {
-            if (auto dec = filehsm_secure_storage::decrypt_sk_with_passphrase(blob)) {
-                std::memcpy(secure_sk_.get(), dec->data(), crypto_sign_SECRETKEYBYTES);
-            } else {
-                if (blob.size() != crypto_sign_SECRETKEYBYTES) {
+            const nocturne::BytesView key_file{file.get(), file_len};
+            const std::span<std::uint8_t, crypto_sign_SECRETKEYBYTES> sk{secure_sk_.get(),
+                                                                         crypto_sign_SECRETKEYBYTES};
+            if (!filehsm_secure_storage::decrypt_sk_with_passphrase(key_file, sk, passphrase)) {
+                if (file_len != crypto_sign_SECRETKEYBYTES) {
                     throw nocturne::HSMError{"filehsm sk size mismatch"};
                 }
-                std::memcpy(secure_sk_.get(), blob.data(), crypto_sign_SECRETKEYBYTES);
+                std::memcpy(secure_sk_.get(), file.get(), crypto_sign_SECRETKEYBYTES);
             }
         } catch (const std::exception& e) {
             throw nocturne::HSMError{
@@ -121,6 +134,10 @@ class FileHSM : public HSMInterface {
     ~FileHSM() override = default;
 
   private:
+    // A raw SK is 64 bytes and an NCHSM2 envelope 126; anything far larger
+    // is refused before it is read (NKX-AUD-031).
+    static constexpr std::size_t kMaxKeyFileBytes = 4096;
+
     memory_protection::SecureMemory<std::uint8_t> secure_sk_;
     memory_protection::SecureMemory<std::uint8_t> secure_pk_;
     bool                                          initialized_ = false;
