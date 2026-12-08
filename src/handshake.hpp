@@ -26,10 +26,18 @@
 /// another party's session (NKX-AUD-009).
 ///
 /// Session keys are readable only once the handshake is complete. The
-/// handshake objects are neither copyable nor movable. They refer to the
-/// caller's identity key pair instead of copying its secret key, so the
-/// identity must outlive them (an rvalue identity is rejected at compile
-/// time). Every secret they own is a nocturne::Secret, wiped on destruction.
+/// handshake objects are neither copyable nor movable. Each keeps its own
+/// copy of the identity's secret key: the one deliberate copy, wiped as soon
+/// as it has signed and in any case on destruction. The caller's identity is
+/// therefore free to be moved, reassigned or destroyed while a handshake is
+/// pending. A borrowed identity would sign with an all-zero key after a move
+/// and read freed memory after a container reallocation (NKX-AUD-030-R2); a
+/// shared or pinned handle would avoid the copy but force one ownership model
+/// on every caller. An identity passed as an rvalue is moved in rather than
+/// copied. An identity whose secret key is all zero (for example one already
+/// moved from) or embeds a different public key is refused at construction.
+/// Every secret the handshakes own is a nocturne::Secret, wiped on
+/// destruction.
 
 #include <array>
 #include <cstdint>
@@ -337,6 +345,19 @@ inline std::array<uint8_t, crypto_auth_BYTES> mac(Role role, const Transcript& t
     return crypto_auth_verify(tag.data(), m.data(), m.size(), key.data()) == 0;
 }
 
+/// Refuses an identity that cannot sign for its public key: an all-zero
+/// secret key (a moved-from or default-constructed key pair) or one whose
+/// embedded public half (libsodium's sk is seed || pk) differs from @p id.pk.
+/// The seed is not re-derived, so no further copy of the secret is made.
+inline void require_usable_identity(const Ed25519KeyPair& id) {
+    IdentityPk embedded{};
+    crypto_sign_ed25519_sk_to_pk(embedded.data(), id.sk.data());
+    if (sodium_is_zero(id.sk.data(), id.sk.size()) != 0 ||
+        sodium_memcmp(embedded.data(), id.pk.data(), embedded.size()) != 0) {
+        throw std::invalid_argument("handshake: identity secret key is empty or does not match its public key");
+    }
+}
+
 }  // namespace detail
 
 // ---------------------------------------------------------------------------
@@ -345,14 +366,21 @@ inline std::array<uint8_t, crypto_auth_BYTES> mac(Role role, const Transcript& t
 
 class InitiatorHandshake {
 public:
-    /// @p id is referenced, not copied: it must outlive this object.
+    /// Copies @p id (see the file comment): @p id may be moved, reassigned
+    /// or destroyed at any time afterwards.
+    /// @throws std::invalid_argument if @p id cannot sign for its public key.
     InitiatorHandshake(const Ed25519KeyPair& id, const IdentityPk& expected_responder_id_pk,
                        std::string prologue = "")
-        : id_(id), responder_id_pk_(expected_responder_id_pk), prologue_(std::move(prologue)) {
-        crypto_kx_keypair(eph_pk_i_.data(), eph_sk_i_.data());
+        : id_{id.pk, id.sk.clone()}, responder_id_pk_(expected_responder_id_pk), prologue_(std::move(prologue)) {
+        start();
     }
-    /// A temporary identity would be gone before it signs.
-    InitiatorHandshake(const Ed25519KeyPair&&, const IdentityPk&, std::string = "") = delete;
+    /// Takes @p id over without a copy; its secret key is left wiped.
+    /// @throws std::invalid_argument if @p id cannot sign for its public key.
+    InitiatorHandshake(Ed25519KeyPair&& id, const IdentityPk& expected_responder_id_pk,
+                       std::string prologue = "")
+        : id_(std::move(id)), responder_id_pk_(expected_responder_id_pk), prologue_(std::move(prologue)) {
+        start();
+    }
 
     InitiatorHandshake(const InitiatorHandshake&)            = delete;
     InitiatorHandshake& operator=(const InitiatorHandshake&) = delete;
@@ -379,6 +407,7 @@ public:
 
         Hello3 h3{};
         h3.sig_i = detail::sign(detail::Role::Initiator, th, id_.sk);
+        id_.sk.wipe();  // Signed: the identity's secret is not needed again.
         h3.mac_i = detail::mac(detail::Role::Initiator, th, ks.mac_i);
         tx_key_ = std::move(ks.i2r);
         rx_key_ = std::move(ks.r2i);
@@ -397,11 +426,16 @@ public:
 private:
     enum class State { AwaitingHello2, Complete, Failed };
 
+    void start() {
+        detail::require_usable_identity(id_);
+        crypto_kx_keypair(eph_pk_i_.data(), eph_sk_i_.data());
+    }
+
     void require_complete() const {
         if (state_ != State::Complete) throw std::logic_error("handshake: keys requested before completion");
     }
 
-    const Ed25519KeyPair&                                id_;
+    Ed25519KeyPair                                       id_;  // Own copy; sk wiped once signed.
     IdentityPk                                           responder_id_pk_{};
     std::string                                          prologue_{};
     EphemeralPk                                          eph_pk_i_{};
@@ -417,12 +451,21 @@ private:
 
 class ResponderHandshake {
 public:
-    /// @p id is referenced, not copied: it must outlive this object.
+    /// Copies @p id (see the file comment): @p id may be moved, reassigned
+    /// or destroyed at any time afterwards.
+    /// @throws std::invalid_argument if @p id cannot sign for its public key.
     ResponderHandshake(const Ed25519KeyPair& id, const IdentityPk& expected_initiator_id_pk,
                        std::string prologue = "")
-        : id_(id), initiator_id_pk_(expected_initiator_id_pk), prologue_(std::move(prologue)) {}
-    /// A temporary identity would be gone before it signs.
-    ResponderHandshake(const Ed25519KeyPair&&, const IdentityPk&, std::string = "") = delete;
+        : id_{id.pk, id.sk.clone()}, initiator_id_pk_(expected_initiator_id_pk), prologue_(std::move(prologue)) {
+        detail::require_usable_identity(id_);
+    }
+    /// Takes @p id over without a copy; its secret key is left wiped.
+    /// @throws std::invalid_argument if @p id cannot sign for its public key.
+    ResponderHandshake(Ed25519KeyPair&& id, const IdentityPk& expected_initiator_id_pk,
+                       std::string prologue = "")
+        : id_(std::move(id)), initiator_id_pk_(expected_initiator_id_pk), prologue_(std::move(prologue)) {
+        detail::require_usable_identity(id_);
+    }
 
     ResponderHandshake(const ResponderHandshake&)            = delete;
     ResponderHandshake& operator=(const ResponderHandshake&) = delete;
@@ -442,6 +485,7 @@ public:
         Hello2 h2{};
         h2.eph_pk_r = eph_pk_r;
         h2.sig_r    = detail::sign(detail::Role::Responder, th_, id_.sk);
+        id_.sk.wipe();  // Signed: the identity's secret is not needed again.
         h2.mac_r    = detail::mac(detail::Role::Responder, th_, ks.mac_r);
         // Held until finalize(); readable only after the initiator is verified.
         tx_key_        = std::move(ks.r2i);
@@ -480,7 +524,7 @@ private:
         if (state_ != State::Complete) throw std::logic_error("handshake: keys requested before completion");
     }
 
-    const Ed25519KeyPair&                                id_;
+    Ed25519KeyPair                                       id_;  // Own copy; sk wiped once signed.
     IdentityPk                                           initiator_id_pk_{};
     std::string                                          prologue_{};
     Transcript                                           th_{};

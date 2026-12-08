@@ -195,16 +195,17 @@ TEST_CASE("Classical key pairs: a move wipes the source's secret key", "[secret]
 // ---------------------------------------------------------------------------
 
 static_assert(kMoveOnlyNoThrow<nocturne::handshake::Ed25519KeyPair>);
-// The handshake refers to the caller's identity; a temporary one is refused.
+// A handshake keeps its own copy of the identity (NKX-AUD-030-R2): an lvalue
+// identity is copied, an rvalue one is moved in.
 static_assert(std::is_constructible_v<nocturne::handshake::InitiatorHandshake,
                                       const nocturne::handshake::Ed25519KeyPair&,
                                       const nocturne::handshake::IdentityPk&>);
-static_assert(!std::is_constructible_v<nocturne::handshake::InitiatorHandshake,
-                                       nocturne::handshake::Ed25519KeyPair&&,
-                                       const nocturne::handshake::IdentityPk&>);
-static_assert(!std::is_constructible_v<nocturne::handshake::ResponderHandshake,
-                                       nocturne::handshake::Ed25519KeyPair&&,
-                                       const nocturne::handshake::IdentityPk&>);
+static_assert(std::is_constructible_v<nocturne::handshake::InitiatorHandshake,
+                                      nocturne::handshake::Ed25519KeyPair&&,
+                                      const nocturne::handshake::IdentityPk&>);
+static_assert(std::is_constructible_v<nocturne::handshake::ResponderHandshake,
+                                      nocturne::handshake::Ed25519KeyPair&&,
+                                      const nocturne::handshake::IdentityPk&>);
 
 TEST_CASE("Handshake identity: a move wipes the source's secret key", "[secret][handshake]") {
     init_sodium();
@@ -215,7 +216,7 @@ TEST_CASE("Handshake identity: a move wipes the source's secret key", "[secret][
     CHECK(bytes_of(moved.sk) == sk);
 }
 
-TEST_CASE("Handshake: uses the caller's identity in place and leaves it intact",
+TEST_CASE("Handshake: copies an lvalue identity and leaves it intact; moves an rvalue one in",
           "[secret][handshake]") {
     init_sodium();
     using namespace nocturne::handshake;
@@ -231,9 +232,13 @@ TEST_CASE("Handshake: uses the caller's identity in place and leaves it intact",
         REQUIRE(responder.is_complete());
         CHECK(initiator.tx_key() == responder.rx_key());
     }
-    // Destroying the handshakes must not touch the identities they used.
+    // Neither signing nor destroying the handshakes touches the identities.
     CHECK(bytes_of(i.sk) == i_sk);
     CHECK(bytes_of(r.sk) == r_sk);
+
+    auto spare = generate_identity_ed25519();
+    const InitiatorHandshake taken(std::move(spare), r.pk);
+    CHECK(all_zero(spare.sk));  // handed over, not copied
 }
 
 // ---------------------------------------------------------------------------
