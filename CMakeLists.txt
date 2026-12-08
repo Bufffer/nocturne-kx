@@ -34,6 +34,12 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     endif()
 endif()
 
+# Windows: <windows.h> pulls in <wingdi.h>, whose ERROR macro (0) breaks the
+# Severity::ERROR / AuditSeverity::ERROR enumerators. Nothing here uses GDI.
+if(WIN32)
+    add_compile_definitions(NOGDI)
+endif()
+
 # Hardening flags (used by the production/Dockerfile build path).
 # MIL-STD-style hardening: full RELRO, NX stack, stack canaries, fortified
 # libc, deterministic integer overflow, plus Intel CET on x86_64.
@@ -202,7 +208,6 @@ set(NOCTURNE_CORE_SOURCES
     src/core/file_io.cpp
     src/protocol/packet.cpp
     src/protocol/messaging.cpp
-    src/security/inline/rate_limiter.cpp
     src/security/inline/audit_logger.cpp
     src/security/inline/memory_protection.cpp
     src/security/inline/replay_db.cpp
@@ -244,6 +249,12 @@ if(NOT BUILD_FUZZER)
     # (where kernel32 is auto-linked by MSVC).
     target_link_libraries(nocturne-kx ${CMAKE_DL_LIBS})
 
+    # Winsock: only MSVC honours the headers' #pragma comment(lib, "Ws2_32.lib"),
+    # so MinGW and Clang need the import library named explicitly.
+    if(WIN32)
+        target_link_libraries(nocturne-kx ws2_32)
+    endif()
+
     # tls-send / tls-recv subcommands use src/tcp_tls_transport.hpp.
     if(ENABLE_TLS_TRANSPORT)
         target_link_libraries(nocturne-kx OpenSSL::SSL OpenSSL::Crypto)
@@ -279,7 +290,6 @@ if(BUILD_TESTS)
             src/core/side_channel.cpp
             src/protocol/packet.cpp
             src/protocol/messaging.cpp
-            src/security/inline/rate_limiter.cpp
             src/security/inline/audit_logger.cpp
             src/security/inline/memory_protection.cpp
             src/security/inline/replay_db.cpp
@@ -349,6 +359,21 @@ if(BUILD_TESTS)
         )
         add_test(NAME side-channel-test COMMAND side-channel-test)
 
+        # Secure allocator regression tests (NKX-AUD-002).
+        add_executable(memory-protection-test
+            tests/security/test_memory_protection.cpp
+            src/security/inline/memory_protection.cpp
+        )
+        target_link_libraries(memory-protection-test PRIVATE
+            Catch2::Catch2WithMain
+            ${SODIUM_LIBRARIES}
+        )
+        target_include_directories(memory-protection-test PRIVATE
+            ${SODIUM_INCLUDE_DIRS}
+            ${CMAKE_CURRENT_SOURCE_DIR}/src
+        )
+        add_test(NAME memory-protection-test COMMAND memory-protection-test)
+
         # Foundation tests (P5.0/P5.1) — error/result/byte_span/flags/types.
         # types.hpp pulls in <sodium.h> for the libsodium-derived KeyPair
         # sizes (crypto_kx_*BYTES, crypto_sign_*BYTES), so the test
@@ -397,6 +422,21 @@ if(BUILD_TESTS)
         )
         add_test(NAME double-ratchet-test COMMAND double-ratchet-test)
 
+        # Handshake v2 (SIGMA-I style): key agreement, identity binding
+        # (NKX-AUD-009), key confirmation and tamper resistance.
+        add_executable(handshake-test
+            tests/protocol/test_handshake.cpp
+        )
+        target_link_libraries(handshake-test PRIVATE
+            Catch2::Catch2WithMain
+            ${SODIUM_LIBRARIES}
+        )
+        target_include_directories(handshake-test PRIVATE
+            ${SODIUM_INCLUDE_DIRS}
+            ${CMAKE_CURRENT_SOURCE_DIR}/src
+        )
+        add_test(NAME handshake-test COMMAND handshake-test)
+
         # Packet v4 header authentication + replay-DB semantics, exercised
         # through the production encrypt/decrypt entry points.
         add_executable(packet-security-test
@@ -405,7 +445,6 @@ if(BUILD_TESTS)
             src/core/file_io.cpp
             src/protocol/packet.cpp
             src/protocol/messaging.cpp
-            src/security/inline/rate_limiter.cpp
             src/security/inline/audit_logger.cpp
             src/security/inline/memory_protection.cpp
             src/security/inline/replay_db.cpp
@@ -487,10 +526,10 @@ if(BUILD_TESTS)
     if(ENABLE_PQC)
         add_executable(pqc-basic-test tests/pqc/test_liboqs_basic.cpp)
         target_include_directories(pqc-basic-test PRIVATE ${LIBOQS_INCLUDE_DIR})
-        target_link_libraries(pqc-basic-test ${LIBOQS_LIBRARY})
+        target_link_libraries(pqc-basic-test PRIVATE ${LIBOQS_LIBRARY})
 
         if(WIN32)
-            target_link_libraries(pqc-basic-test bcrypt)
+            target_link_libraries(pqc-basic-test PRIVATE bcrypt)
         endif()
 
         add_test(NAME pqc-basic-test COMMAND pqc-basic-test)
@@ -515,7 +554,7 @@ if(BUILD_TESTS)
             )
 
             if(WIN32)
-                target_link_libraries(pqc-comprehensive-test bcrypt)
+                target_link_libraries(pqc-comprehensive-test PRIVATE bcrypt)
             endif()
 
             add_test(NAME pqc-comprehensive-test COMMAND pqc-comprehensive-test)
@@ -542,7 +581,6 @@ if(BUILD_FUZZER)
         src/core/file_io.cpp
         src/protocol/packet.cpp
         src/protocol/messaging.cpp
-        src/security/inline/rate_limiter.cpp
         src/security/inline/audit_logger.cpp
         src/security/inline/memory_protection.cpp
         src/security/inline/replay_db.cpp
@@ -565,8 +603,10 @@ if(BUILD_FUZZER)
     # If a future need for libc++ arises, both libFuzzer AND our code must be
     # rebuilt against it together.
     if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
-        target_compile_options(nocturne-fuzzer PRIVATE -fsanitize=fuzzer)
-        target_link_options(nocturne-fuzzer PRIVATE -fsanitize=fuzzer)
+        # ASan + UBSan alongside libFuzzer: without them the fuzzer only
+        # notices outright crashes, not silent out-of-bounds reads or UB.
+        target_compile_options(nocturne-fuzzer PRIVATE -fsanitize=fuzzer,address,undefined)
+        target_link_options(nocturne-fuzzer PRIVATE -fsanitize=fuzzer,address,undefined)
     else()
         # GCC doesn't ship libFuzzer; fall back to AddressSanitizer.
         target_compile_options(nocturne-fuzzer PRIVATE -fsanitize=address,undefined)

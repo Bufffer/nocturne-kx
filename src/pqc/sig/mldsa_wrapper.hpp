@@ -79,8 +79,6 @@ public:
         kp.public_key.resize(PUBLIC_KEY_BYTES);
         kp.secret_key.resize(SECRET_KEY_BYTES);
 
-        if (Config::instance().side_channel_protection) side_channel::random_delay();
-
         OQS_STATUS rv = OQS_SIG_keypair(sig_.get(),
                                         kp.public_key.data(),
                                         kp.secret_key.data());
@@ -107,8 +105,6 @@ public:
         out.bytes.resize(SIGNATURE_BYTES);
         size_t sig_len = 0;
 
-        if (Config::instance().side_channel_protection) side_channel::random_delay();
-
         OQS_STATUS rv = OQS_SIG_sign(sig_.get(),
                                      out.bytes.data(), &sig_len,
                                      message.data(), message.size(),
@@ -128,8 +124,6 @@ public:
         if (signature.type != SigType::PURE_MLDSA87) return false;
         if (public_key.size() != PUBLIC_KEY_BYTES)   return false;
         if (signature.bytes.size() > SIGNATURE_BYTES) return false;
-
-        if (Config::instance().side_channel_protection) side_channel::random_delay();
 
         OQS_STATUS rv = OQS_SIG_verify(sig_.get(),
                                        message.data(), message.size(),

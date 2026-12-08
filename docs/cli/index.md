@@ -31,8 +31,7 @@ in a prescan before subcommand dispatch.
 | `self-test`         | Run libsodium + KEM + signer sanity checks.                          |
 | `security-check`    | Inspect file permissions, env vars, entropy.                          |
 | `audit-log`         | Print the audit log header + last N records.                         |
-| `rate-limit-status` | Inspect a rate-limit bucket.                                          |
-| `rate-limit-reset`  | Reset a rate-limit bucket (auditable).                               |
+| `replay-db-init`    | Create an empty replay DB (required once before `--replay-db`).     |
 | `memory-stats`      | Print secure-memory allocator statistics.                            |
 | `hs-demo`           | SIGMA handshake demo over `MemoryTransport`.                          |
 | `dr-demo`           | Double-ratchet encrypt/decrypt over `MemoryTransport`.               |
@@ -41,7 +40,6 @@ in a prescan before subcommand dispatch.
 
 | Flag                       | Effect                                                  |
 |----------------------------|---------------------------------------------------------|
-| `--rate-limit-store &lt;path&gt;`| Override the rate-limit DB path (default: `~/.nocturne/rl.db`). |
 | `--audit-log &lt;path&gt;`       | Append every CLI action to this JSONL audit log.        |
 | `--audit-sign-key &lt;path&gt;`  | Ed25519 SK file used to sign each audit record.         |
 | `--audit-anchor &lt;path&gt;`    | External anchor blob (e.g. TSA token) per record.       |
@@ -72,7 +70,6 @@ The "replay" string in `stderr` is grep-stable for CI assertions. The
 | `NOCTURNE_HSM_PIN`      | PIN for the PKCS#11 token.                              |
 | `NOCTURNE_HSM_FIPS`     | `1` → refuse non-FIPS slots.                            |
 | `NOCTURNE_HSM_PASSPHRASE` | Passphrase for `NCHSM2` FileHSM secret keys.          |
-| `NOCTURNE_DISABLE_RANDOM_DELAY` | `1` → skip the 100-500 µs constant-time delay (testing only). |
 
 ## Error code reference
 

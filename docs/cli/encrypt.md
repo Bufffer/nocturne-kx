@@ -45,8 +45,8 @@ nocturne-kx encrypt \
 | `--pqc-sign-key`      | unset   | Path to a PQ signer SK file (matches `--pqc-sig-type`'s SK size). |
 | `--pqc-sign-pk`       | unset   | Matching PQ signer PK file. Required with `--pqc-sign-key`; its key id is bound into the packet, and a PK that does not match the SK is refused (`SignerBindingMismatch`). |
 | `--pqc-sig-type`      | unset   | PQ signature algorithm. Required if `--pqc-sign-key` is set. |
-| `--replay-db`         | unset   | On-disk replay database. Counter increments per packet. |
-| `--mac-key`           | unset   | MAC key file for `--replay-db`. Recommended in production. |
+| `--replay-db`         | unset   | On-disk replay database; the counter increments per packet. It must exist: create it once with `replay-db-init`. A missing DB is refused, never silently recreated. |
+| `--mac-key`           | unset   | MAC key file for `--replay-db`. Required whenever `--replay-db` is used. |
 
 ## Examples
 
@@ -62,6 +62,9 @@ nocturne-kx encrypt \
 ### Hybrid PQC + hybrid signature + replay DB
 
 ```bash
+# Once, before the first replay-protected message:
+nocturne-kx replay-db-init --replay-db ./replay.db --mac-key ./keys/replay.macsk
+
 nocturne-kx encrypt \
   --rx-pk ./keys/receiver_hybrid_pk.bin \
   --kem hybrid \

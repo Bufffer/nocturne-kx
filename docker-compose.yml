@@ -38,7 +38,6 @@ services:
     environment:
       - NOCTURNE_AUDIT_LOG=/state/audit.jsonl
       - NOCTURNE_LOG_LEVEL=DEBUG
-      - NOCTURNE_DISABLE_RANDOM_DELAY=0
       - NOCTURNE_HSM_PASSPHRASE=${NOCTURNE_HSM_PASSPHRASE:-}
       - PKCS11_LIB=/usr/lib/softhsm/libsofthsm2.so
 

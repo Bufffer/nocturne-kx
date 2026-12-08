@@ -14,26 +14,6 @@ void secure_zero_memory(void* ptr, size_t len) {
     sodium_memzero(ptr, len);
 }
 
-void random_delay() {
-    // SECURITY FIX: Removed environment variable bypass
-    // Random delays are critical for timing attack mitigation and cannot be disabled
-
-#if defined(__has_include) && __has_include(<thread>)
-    // SECURITY: Increased delay range from 1-50μs to 100-500μs for better protection
-    static thread_local std::mt19937 rng(std::random_device{}());
-    static thread_local std::uniform_int_distribution<int> dist(100, 500);
-    std::this_thread::sleep_for(std::chrono::microseconds(dist(rng)));
-#else
-    static std::mt19937 rng(std::random_device{}());
-    static std::uniform_int_distribution<int> dist(100, 500);
-    volatile int dummy = 0;
-    for (int i = 0; i < dist(rng); ++i) {
-        dummy += i;
-    }
-    (void)dummy;
-#endif
-}
-
 void flush_cache_line(const void* ptr) {
 #if defined(__x86_64__) || defined(__i386__)
     _mm_clflush(ptr);
@@ -65,8 +45,6 @@ void constant_time_conditional_copy(uint8_t* dst, const uint8_t* src, size_t len
 
 void secure_random_fill(uint8_t* buffer, size_t len) {
     randombytes_buf(buffer, len);
-    // Add random delay to prevent power analysis
-    random_delay();
     // Flush cache to prevent cache attacks
     flush_cache_line(buffer);
 }

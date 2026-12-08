@@ -78,8 +78,9 @@ cache timings or branch behaviour during a `sign` or `decrypt`.
 
 **Mitigation:** All comparisons go through `sodium_memcmp` /
 `constant_time_compare`. Secret memory is `sodium_memzero`'d on
-destructor + `clflush`'d + `memory_barrier`'d. A 100–500 µs uniform
-random delay is added after each sign to flatten timing distributions.
+destructor + `clflush`'d + `memory_barrier`'d. Timing safety rests on
+the constant-time primitives in libsodium and liboqs; random delays were
+removed because averaging over many samples cancels them out.
 
 ### Audit-log tampering
 
@@ -135,8 +136,10 @@ on this, Nocturne does not.
 
 A flooded `ReplayDB` write path, a malformed packet sized to exhaust
 memory, or a continuous stream of valid packets all degrade
-availability. `RateLimiter` and `MAX_PACKET_SIZE` cap the worst cases
-but the protocol assumes a fundamentally cooperative network.
+availability. `MAX_PACKET_SIZE` bounds the work done for one packet. The
+library does not rate-limit; callers must enforce limits at the transport
+or service layer (per connection or per authenticated peer). The protocol
+assumes a fundamentally cooperative network.
 
 ### Insider with the right CLA-signed commit
 

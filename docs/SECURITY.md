@@ -44,7 +44,6 @@ Every operation goes through libsodium or liboqs. No hand-rolled primitive exist
 
 **Process isolation**
 - [ ] `NoNewPrivileges=true`, `PrivateTmp=true`, `ProtectSystem=strict` in the systemd unit.
-- [ ] `NOCTURNE_DISABLE_RANDOM_DELAY` must be unset in production.
 
 **Network**
 - [ ] TLS 1.3 enforced for all `tls-send` / `tls-recv` sessions; `ENABLE_TLS_TRANSPORT=ON` at build time.
@@ -54,7 +53,7 @@ Every operation goes through libsodium or liboqs. No hand-rolled primitive exist
 
 - **Endpoint compromise.** If the process's memory is readable by an attacker, session keys are exposed. Secure enclaves (SGX, TrustZone) are out of scope.
 - **Network metadata.** Packet sizes and timing are observable. Traffic analysis is not addressed.
-- **Denial of service.** A rate-limit token bucket is wired in, but a determined attacker can exhaust it or flood below the threshold.
+- **Denial of service.** The library does not rate-limit. Callers must enforce limits at the transport or service layer, per connection or per authenticated peer. `MAX_PACKET_SIZE` bounds the work done for a single packet.
 - **Compromised HSM PIN.** If an attacker obtains the HSM PIN and physical/network access to the token, they can sign arbitrary messages. Dual-control rotation requires two operators, which raises the bar but does not eliminate the risk.
 - **Quantum breaks on classical components.** In hybrid mode, breaking ML-KEM-1024 alone does not recover the combined secret, but the classical X25519 component is not quantum-safe. Pure `--kem mlkem1024` mode removes the classical dependency at the cost of interoperability with non-PQC peers.
 

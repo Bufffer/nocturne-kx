@@ -4,8 +4,8 @@
 /// Bridges the wire format in @c packet.hpp with the crypto primitives in
 /// @c kdf.hpp / @c aead.hpp / @c signing.hpp into a single one-call API
 /// that handles AEAD key derivation, optional ratchet mixing, optional
-/// classical and/or PQC signatures, optional replay-DB counter tracking,
-/// and rate limiting.
+/// classical and/or PQC signatures, and optional replay-DB counter
+/// tracking.
 ///
 /// Two pairs:
 ///   - @ref encrypt_packet / @ref decrypt_packet for the classical
@@ -25,8 +25,8 @@
 /// @par Error contract (P6.1b)
 ///   All four entry points return `Result<Bytes>`. Every adversarial or
 ///   recoverable failure is a typed @ref Error — AEAD auth failure,
-///   signature mismatch, replay regression, stale rotation, rate-limit
-///   overrun, malformed wire bytes, KEM type/size mismatch. Exceptions
+///   signature mismatch, replay regression, stale rotation, malformed
+///   wire bytes, KEM type/size mismatch. Exceptions
 ///   are reserved for system faults: `sodium_init` failure
 ///   (@c check_sodium throws), HSM key-file I/O, `std::bad_alloc`.
 
@@ -80,8 +80,8 @@ struct EncryptOptions {
     /// into the packet.
     ReplayDB* replay_db{nullptr};
 
-    /// Discriminator used for rate-limit bucketing and signature
-    /// transcripts; opaque to the protocol.
+    /// Discriminator bound into signature transcripts and replay-counter
+    /// scoping; opaque to the protocol.
     std::string session_id;
 
     /// Optional PQ signature config. When set, the packet additionally
@@ -119,8 +119,8 @@ struct DecryptOptions {
     /// Reject packets whose @c rotation_id is below this floor.
     std::optional<std::uint32_t> min_rotation_id;
 
-    /// Discriminator used for rate-limit bucketing and signature
-    /// transcripts; opaque to the protocol.
+    /// Discriminator bound into signature transcripts and replay-counter
+    /// scoping; opaque to the protocol.
     std::string session_id;
 
     /// Optional PQ signature verifier. When set, require the packet to be
@@ -140,7 +140,6 @@ struct DecryptOptions {
 ///      and must have an active key loaded.
 /// @pre If `opts.replay_db` is non-null the counter file is readable/writable.
 /// @return Serialized wire-format packet ready to transmit, or:
-///         - @c ErrorCode::RateLimited — per-receiver bucket exhausted,
 ///         - @c ErrorCode::KeyAgreementFailed — X25519 stage rejected,
 ///         - @c ErrorCode::HsmUnhealthy — @c opts.signer unhealthy,
 ///         - KDF / AEAD / serialize errors propagated from the
@@ -157,7 +156,6 @@ struct DecryptOptions {
 /// @pre `packet_bytes` must NOT have @c FLAG_HAS_PQC_KEM set; use
 ///      @ref decrypt_packet_kem for KEM packets.
 /// @return Plaintext, or:
-///         - @c ErrorCode::RateLimited,
 ///         - wire-format errors (2xx) from @ref deserialize,
 ///         - @c ErrorCode::SignerBindingMismatch — packet not bound to
 ///           the pinned signer identity,
@@ -189,7 +187,7 @@ struct DecryptOptions {
 ///                 @c CLASSIC_X25519 yields @c ErrorCode::KemTypeUnknown
 ///                 — use @ref encrypt_packet instead.
 /// @return Serialized packet, or @c KemTypeUnknown / @c KemSizeMismatch /
-///         @c KemEncapsulateFailed / @c RateLimited plus the same
+///         @c KemEncapsulateFailed plus the same
 ///         primitive errors as @ref encrypt_packet.
 [[nodiscard]] Result<Bytes> encrypt_packet_kem(
     pqc::KEMType kem_type,

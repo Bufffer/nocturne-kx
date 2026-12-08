@@ -66,9 +66,6 @@ public:
 
         std::array<uint8_t, crypto_sign_BYTES> signature;
 
-        // Side-channel protected signing
-        random_delay();
-
         unsigned long long sig_len;
         crypto_sign_detached(signature.data(), &sig_len,
                            data.data(), data.size(), secret_key_.data());
@@ -86,8 +83,6 @@ public:
         if (signature.size() != crypto_sign_BYTES) {
             return false;
         }
-
-        random_delay();
 
         int result = crypto_sign_verify_detached(
             signature.data(), data.data(), data.size(), public_key_.data());

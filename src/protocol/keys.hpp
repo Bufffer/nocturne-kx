@@ -33,7 +33,6 @@ namespace nocturne {
     crypto_kx_keypair(secure_pk.get(), secure_sk.get());
 
     side_channel::flush_cache_line(secure_sk.get());
-    side_channel::random_delay();
     side_channel::memory_barrier();
 
     X25519KeyPair kp;
@@ -51,7 +50,6 @@ namespace nocturne {
     }
 
     side_channel::flush_cache_line(secure_sk.get());
-    side_channel::random_delay();
     side_channel::memory_barrier();
 
     Ed25519KeyPair kp;

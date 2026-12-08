@@ -3,15 +3,15 @@
 C++23 cryptographic communication toolkit. libsodium + optional liboqs (ML-KEM-1024). Author: Halil İbrahim Serdaroğlu. Patent-pending hybrid PQC KEM. Trademark Nocturne-KX™.
 
 ## Module map
-- `nocturne-kx.cpp` — CLI + inline `rate_limiting`, `audit_log`, `memory_protection::SecureAllocator`, `ReplayDB`, `FileHSM`, `PKCS11HSM`, `encrypt_packet`/`decrypt_packet`
-- `src/handshake.hpp` — SIGMA 3-msg, Ed25519 ID + X25519 ephemeral, BLAKE2b transcript, `TrustStore`
+- `nocturne-kx.cpp` — CLI + inline `audit_log`, `memory_protection::SecureAllocator`, `ReplayDB`, `FileHSM`, `PKCS11HSM`, `encrypt_packet`/`decrypt_packet`
+- `src/handshake.hpp` — handshake v2 (SIGMA-I style, 3 msgs): Ed25519 IDs + roles bound into the BLAKE2b transcript, X25519 ephemerals, HMAC key confirmation, keys readable only after completion; `TrustStore`
 - `src/double_ratchet.hpp` — header-only Signal DR "NocturneDR-v2" (`initiator()`/`responder()`, per-direction chains, random XChaCha nonce, skipped keys by (dh,n) MAX_SKIP=1000 / store 1000, transactional decrypt, `NDR2` state, `DRS2` session files)
 - `src/transport.hpp` — Frame protocol (NEGOTIATE/DATA/ACK/NAK/CLOSE) + `MemoryTransport` loopback
 - `src/tcp_tls_transport.hpp` — `TlsAcceptor` + `TcpTlsTransport` (OpenSSL, TLS 1.3 only, optional mTLS, 4B BE length-prefixed framing)
 - `src/hsm/{hsm_interface,pkcs11_hsm,hsm_errors}.hpp` — production HSM hierarchy
 - `src/security/{audit_logger,key_rotation,siem_connector}.hpp` — hash-chained signed audit, dual-control rotation, SIEM formatters
 - `src/pqc/pqc_config.hpp`, `src/pqc/kem/{kem_interface,kem_factory,mlkem_wrapper,hybrid_kem}` — ML-KEM-1024 + X25519 hybrid KEM (NIST SP 800-56Cr2 combiner)
-- `src/core/side_channel.{hpp,cpp}` — sodium_memcmp/memzero, 100-500µs random delay, clflush, branchless ct_select
+- `src/core/side_channel.{hpp,cpp}` — sodium_memcmp/memzero, clflush, branchless ct_select
 
 ## Build
 - Single canonical `CMakeLists.txt` (v4.0.0). Defaults: ENABLE_PQC=ON, ENABLE_TLS_TRANSPORT=ON, BUILD_TESTS=OFF. liboqs falls back to FetchContent 0.12.0 when not system-installed.

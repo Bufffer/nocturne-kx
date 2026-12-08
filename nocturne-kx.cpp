@@ -61,7 +61,6 @@
 #include "src/protocol/kdf.hpp"
 #include "src/protocol/aead.hpp"
 #include "src/protocol/signing.hpp"
-#include "src/security/inline/rate_limiter.hpp"
 #include "src/security/inline/audit_logger.hpp"
 #include "src/security/inline/memory_protection.hpp"
 #include "src/security/inline/replay_db.hpp"
@@ -120,10 +119,6 @@ constexpr size_t MAX_ALLOCATION_SIZE = 100 * 1024 * 1024; // 100MB maximum alloc
 
  The code compiles with C++23 and libsodium. See README and CI for build/test instructions.
 */
-
-// Rate limiting subsystem moved to src/security/inline/rate_limiter.{hpp,cpp}
-// in P5.4. The namespace name (rate_limiting) is preserved so existing
-// call sites that say `rate_limiting::allow_request(...)` keep working.
 
 // Structured audit logging subsystem moved to src/security/inline/audit_logger.{hpp,cpp}
 // in P5.4. The audit_log namespace name is preserved; existing call sites
@@ -187,11 +182,29 @@ static std::string cli_next_arg(int& i, int argc, char** argv, std::string_view 
 // parsers can skip them without listing them again.
 static bool is_global_opt(std::string_view a) {
     static constexpr std::string_view kGlobalOpts[] = {
-        "--rate-limit-store", "--audit-log", "--audit-sign-key",
+        "--audit-log", "--audit-sign-key",
         "--audit-anchor", "--audit-worm-dir", "--tpm-counter", "--hsm-pass",
     };
     for (const auto& opt : kGlobalOpts) if (a == opt) return true;
     return false;
+}
+
+// Open the replay DB named by --replay-db for encrypt/decrypt. The DB must
+// already exist (NKX-AUD-004): a missing file is refused with a hint instead
+// of silently starting from empty counters.
+static void open_replay_db(std::optional<ReplayDB>& rdb, const std::filesystem::path& path,
+                           const std::optional<std::filesystem::path>& mac_key,
+                           const std::optional<std::filesystem::path>& tpm_counter) {
+    if (path.empty()) return;
+    if (!mac_key) {
+        throw std::runtime_error("--replay-db requires --mac-key (a transient key cannot reopen the DB)");
+    }
+    if (!std::filesystem::exists(path)) {
+        const std::string p = path.string();
+        throw std::runtime_error("replay DB '" + p + "' not found; create it once with: "
+                                 "nocturne-kx replay-db-init --replay-db " + p + " --mac-key <file>");
+    }
+    rdb.emplace(path, mac_key, tpm_counter);
 }
 
 // Map CLI KEM string to KEMType; throws on unrecognised value.
@@ -273,11 +286,11 @@ Subcommands:
          per-record Ed25519 signatures. Exits 0 on full integrity,
          non-zero with line numbers + reasons on the first failure.
 
-  rate-limit-status <identifier>
-      -> Shows rate limiting status for a specific identifier.
-
-  rate-limit-reset <identifier>
-      -> Resets rate limiting for a specific identifier.
+  replay-db-init --replay-db <path> --mac-key <file>
+      -> Creates an empty replay DB. Required once before --replay-db is used:
+         encrypt/decrypt refuse a missing DB rather than restart every replay
+         counter at zero. Refuses to overwrite an existing DB, and with
+         --tpm-counter refuses while the counter shows earlier history.
 
   memory-stats
       -> Shows secure memory allocation statistics.
@@ -287,9 +300,6 @@ Subcommands:
 
   hs-demo
       -> Demonstrates authenticated handshake (initiator/responder) and derives session keys.
-
-  rate-limit-status <identifier>
-      -> Shows rate limiting status for a specific identifier.
 
 Notes:
  - Replay DB: if provided, the DB path will be used and protected with a MAC key (preferably stored in HSM).
@@ -306,7 +316,6 @@ int main(int argc, char** argv) {
         if (argc < 2) { usage(); return 1; }
 
         // Global options
-        std::optional<std::filesystem::path> opt_rate_store = std::nullopt;
         std::optional<std::filesystem::path> opt_audit_log = std::nullopt;
         std::optional<std::filesystem::path> opt_audit_sign_key = std::nullopt; // Ed25519 sk for audit signing
         std::optional<std::filesystem::path> opt_audit_anchor = std::nullopt;   // External anchor blob (e.g., TSA token)
@@ -318,8 +327,7 @@ int main(int argc, char** argv) {
         std::vector<std::string> args; args.reserve(argc-1);
         for (int i=1; i<argc; ++i) {
             const std::string a = argv[i];
-            if      (a == "--rate-limit-store") opt_rate_store     = cli_next_arg(i, argc, argv, a);
-            else if (a == "--audit-log")        opt_audit_log      = cli_next_arg(i, argc, argv, a);
+            if      (a == "--audit-log")        opt_audit_log      = cli_next_arg(i, argc, argv, a);
             else if (a == "--audit-sign-key")   opt_audit_sign_key = cli_next_arg(i, argc, argv, a);
             else if (a == "--audit-anchor")     opt_audit_anchor   = cli_next_arg(i, argc, argv, a);
             else if (a == "--audit-worm-dir")   opt_audit_worm_dir = cli_next_arg(i, argc, argv, a);
@@ -329,7 +337,6 @@ int main(int argc, char** argv) {
         }
 
         if (opt_audit_log) audit_log::initialize(opt_audit_log, opt_audit_sign_key, opt_audit_anchor, opt_audit_worm_dir);
-        rate_limiting::initialize(rate_limiting::RateLimitConfig{}, opt_rate_store);
         if (!opt_hsm_pass.empty()) {
             // Set env for current process (portable)
             std::string kv = std::string("NOCTURNE_HSM_PASSPHRASE=") + opt_hsm_pass;
@@ -580,8 +587,9 @@ int main(int argc, char** argv) {
             }
 
             std::optional<std::filesystem::path> mac_key = mac_key_path.empty()?std::nullopt:std::optional<std::filesystem::path>(mac_key_path);
-            ReplayDB rdb(replaydb_path.empty()?std::filesystem::path(std::string(std::getenv("HOME")?std::getenv("HOME"):".")) / ".nocturne" / "replaydb.bin": replaydb_path, mac_key, opt_tpm_counter);
-            ReplayDB* rdbp = replaydb_path.empty()?nullptr:&rdb;
+            std::optional<ReplayDB> rdb;
+            open_replay_db(rdb, replaydb_path, mac_key, opt_tpm_counter);
+            ReplayDB* rdbp = rdb ? &*rdb : nullptr;
 
             const nocturne::PqcSignerConfig* pqc_ptr =
                 pqc_signer_cfg.has_value() ? &*pqc_signer_cfg : nullptr;
@@ -675,8 +683,9 @@ int main(int argc, char** argv) {
                 pqc_verifier_cfg.has_value() ? &*pqc_verifier_cfg : nullptr;
 
             std::optional<std::filesystem::path> mac_key = mac_key_path.empty()?std::nullopt:std::optional<std::filesystem::path>(mac_key_path);
-            ReplayDB rdb(replaydb_path.empty()?std::filesystem::path(std::string(std::getenv("HOME")?std::getenv("HOME"):".")) / ".nocturne" / "replaydb.bin": replaydb_path, mac_key, opt_tpm_counter);
-            ReplayDB* rdbp = replaydb_path.empty()?nullptr:&rdb;
+            std::optional<ReplayDB> rdb;
+            open_replay_db(rdb, replaydb_path, mac_key, opt_tpm_counter);
+            ReplayDB* rdbp = rdb ? &*rdb : nullptr;
 
             auto pkt = read_all(in);
 
@@ -771,7 +780,8 @@ int main(int argc, char** argv) {
 
                 Session sess(1, FeatureSet{});
                 TcpTlsTransport t(sess, host, port, cfg);
-                Frame df = sess.make_data(/*aad=*/{}, pkt);
+                const std::size_t pkt_size = pkt.size();
+                Frame df = sess.make_data(/*aad=*/{}, std::move(pkt));
                 t.send(df);
 
                 // Wait for the receiver's ACK before declaring success.
@@ -788,7 +798,7 @@ int main(int argc, char** argv) {
                 }
                 t.send(sess.make_close());
                 t.close();
-                std::cout << "Sent " << pkt.size() << " byte packet to " << host
+                std::cout << "Sent " << pkt_size << " byte packet to " << host
                           << ":" << port << " (TLS 1.3, ACK seq " << df.header.seq << ")\n";
                 return 0;
             }
@@ -885,7 +895,8 @@ int main(int argc, char** argv) {
                 f.write(reinterpret_cast<const char*>(mac_key.data()), mac_key.size());
             }
             
-            ReplayDB test_rdb(test_db, test_key);
+            std::filesystem::remove(test_db);
+            ReplayDB test_rdb(test_db, test_key, std::nullopt, nocturne::ReplayDbOpen::CreateNew);
             test_rdb.set("test_key", 42);
             if (test_rdb.get("test_key") == 42) {
                 std::cout << "    ✓ Replay protection\n";
@@ -987,12 +998,14 @@ int main(int argc, char** argv) {
                 std::vector<uint8_t> pa2 = {'A', round, 2};
                 for (const auto& p : {pa, pa2}) {
                     auto m = alice.encrypt_message(p, session_ad);
-                    ta.send(sa.make_data(pack_header(m), m.ciphertext));
+                    auto header = pack_header(m);
+                    ta.send(sa.make_data(std::move(header), std::move(m.ciphertext)));
                     sent_by_alice.push_back(p);
                 }
                 std::vector<uint8_t> pb = {'B', round};
                 auto m = bob.encrypt_message(pb, session_ad);
-                tb.send(sb.make_data(pack_header(m), m.ciphertext));
+                auto header = pack_header(m);
+                tb.send(sb.make_data(std::move(header), std::move(m.ciphertext)));
                 sent_by_bob.push_back(pb);
             }
 
@@ -1082,7 +1095,6 @@ int main(int argc, char** argv) {
             std::cout << "  ✓ Key rotation enforcement\n";
             std::cout << "  ✓ HSM integration support\n";
             std::cout << "  ✓ Double Ratchet scaffolding\n";
-            std::cout << "  ✓ Rate limiting protection\n";
             std::cout << "  ✓ Memory protection with secure allocator\n\n";
             
             // Log warnings
@@ -1145,19 +1157,21 @@ int main(int argc, char** argv) {
             return 0;
         }
 
-        if (cmd == "rate-limit-status") {
-            if (argc != 3) { usage(); return 1; }
-            std::string identifier = argv[2];
-            std::cout << "Rate limiting status for '" << identifier << "':\n";
-            std::cout << "  " << rate_limiting::get_status(identifier) << "\n";
-            return 0;
-        }
-
-        if (cmd == "rate-limit-reset") {
-            if (argc != 3) { usage(); return 1; }
-            std::string identifier = argv[2];
-            rate_limiting::reset(identifier);
-            std::cout << "Rate limiting reset for '" << identifier << "'\n";
+        if (cmd == "replay-db-init") {
+            std::string db_path, key_path;
+            for (int i = 2; i < argc; ++i) {
+                const std::string a = argv[i];
+                if (is_global_opt(a)) { cli_next_arg(i, argc, argv, a); continue; }
+                if      (a == "--replay-db") db_path  = cli_next_arg(i, argc, argv, a);
+                else if (a == "--mac-key")   key_path = cli_next_arg(i, argc, argv, a);
+                else throw std::runtime_error("unknown argument: " + a);
+            }
+            if (db_path.empty() || key_path.empty()) {
+                throw std::runtime_error("replay-db-init requires --replay-db <path> and --mac-key <file>");
+            }
+            const ReplayDB created(db_path, std::filesystem::path(key_path), opt_tpm_counter,
+                                   nocturne::ReplayDbOpen::CreateNew);
+            std::cout << "Initialised empty replay DB at " << db_path << "\n";
             return 0;
         }
 

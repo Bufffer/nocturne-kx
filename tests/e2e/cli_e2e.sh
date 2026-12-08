@@ -117,6 +117,17 @@ expect_fail "packet from a different signer is rejected" "signature" \
     --expect-signer mallory/sender_ed25519_pk.bin --in s1.bin --out t.txt
 
 # ---------------------------------------------------------------- replay protection
+# A replay DB must be created explicitly (NKX-AUD-004): a missing one is refused.
+expect_fail "decrypt refuses a replay DB that was never initialised" "not found.*replay-db-init" \
+    "$BIN" decrypt --rx-pk keys/receiver_x25519_pk.bin --rx-sk keys/receiver_x25519_sk.bin \
+    --expect-signer keys/sender_ed25519_pk.bin --replay-db rx.db --mac-key mac.key --in c1.bin --out t.txt
+for db in rx tx otx mtx; do
+    "$BIN" replay-db-init --replay-db "$db.db" --mac-key mac.key >/dev/null || fail "replay-db-init $db.db"
+done
+pass "replay DBs initialised explicitly"
+expect_fail "replay-db-init refuses to overwrite an existing DB" "already exists" \
+    "$BIN" replay-db-init --replay-db rx.db --mac-key mac.key
+
 expect_fail "replay DB without a pinned signer fails closed" "ReplaySenderUnauthenticated|authenticated sender" \
     "$BIN" decrypt --rx-pk keys/receiver_x25519_pk.bin --rx-sk keys/receiver_x25519_sk.bin \
     --replay-db rx.db --mac-key mac.key --in c1.bin --out t.txt
@@ -175,6 +186,11 @@ pass "independent signers keep independent replay counters"
 expect_fail "second signer's replay rejected" "replay" dec_as_mallory m1.bin t.txt
 expect_fail "first signer's replay still rejected" "replay" dec_replay r3.bin t.txt
 expect_fail "packet of one signer rejected under the other's pin" "signature" dec_as_mallory r1.bin t.txt
+
+# Deleting the receiver's DB no longer resets the counters: the replay is
+# refused because the DB is gone, not accepted against a fresh, empty one.
+rm -f rx.db
+expect_fail "replay after deleting the receiver DB is refused" "not found" dec_replay r1.bin t.txt
 
 # ---------------------------------------------------------------- post-quantum path
 if [ "$PQC" = "--pqc" ]; then

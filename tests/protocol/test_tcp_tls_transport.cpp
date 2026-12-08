@@ -65,12 +65,17 @@ void generate_self_signed_pem(const std::string& cert_path,
     REQUIRE(X509_gmtime_adj(X509_getm_notAfter(x), 60 * 60 * 24) != nullptr);
     REQUIRE(X509_set_pubkey(x, pkey) == 1);
 
-    X509_NAME* name = X509_get_subject_name(x);
+    // Build the name separately: OpenSSL 4 returns a const X509_NAME* from
+    // X509_get_subject_name, so editing it in place no longer compiles.
+    X509_NAME* name = X509_NAME_new();
+    REQUIRE(name != nullptr);
     REQUIRE(X509_NAME_add_entry_by_txt(
                 name, "CN", MBSTRING_ASC,
                 reinterpret_cast<const unsigned char*>("localhost"),
                 -1, -1, 0) == 1);
+    REQUIRE(X509_set_subject_name(x, name) == 1);  // Both setters copy the name.
     REQUIRE(X509_set_issuer_name(x, name) == 1);
+    X509_NAME_free(name);
 
     // Ed25519 self-sign requires nullptr digest.
     REQUIRE(X509_sign(x, pkey, nullptr) > 0);
@@ -200,6 +205,43 @@ TEST_CASE("TcpTlsTransport rejects missing cert files", "[transport][tls]") {
 
     REQUIRE_THROWS_AS(TlsAcceptor("127.0.0.1", 0, bad_cfg),
                       std::runtime_error);
+}
+
+TEST_CASE("Session::make_data takes moved buffers without copying them",
+          "[transport][moves]") {
+    Session s(7, FeatureSet{});
+    Bytes aad(64, 0xA1);
+    Bytes ct(64 * 1024, 0xC7);
+    const auto* aad_storage = aad.data();
+    const auto* ct_storage  = ct.data();
+
+    Frame f = s.make_data(std::move(aad), std::move(ct));
+
+    REQUIRE(f.data.has_value());
+    CHECK(f.data->aad.data() == aad_storage);        // Same heap buffer: moved, not copied.
+    CHECK(f.data->ciphertext.data() == ct_storage);
+    CHECK(f.data->aad.size() == 64);
+    CHECK(f.data->ciphertext.size() == 64 * 1024);
+}
+
+TEST_CASE("DATA frames round-trip through serialize_frame / parse_frame",
+          "[transport]") {
+    using nocturne::transport::parse_frame;
+    using nocturne::transport::serialize_frame;
+
+    Session s(9, FeatureSet{});
+    const Bytes aad = {0x01, 0x02, 0x03};
+    const Bytes ct(70000, 0x5A);
+    const Frame sent = s.make_data(aad, ct);
+
+    const Bytes wire = serialize_frame(sent);
+    CHECK(wire.size() == wire.capacity());  // Reserved exactly once, no regrowth.
+    const Frame got = parse_frame(wire);
+
+    REQUIRE(got.data.has_value());
+    CHECK(got.header.seq == sent.header.seq);
+    CHECK(got.data->aad == aad);
+    CHECK(got.data->ciphertext == ct);
 }
 
 TEST_CASE("TcpTlsTransport receive_blocking returns nullopt on clean close",

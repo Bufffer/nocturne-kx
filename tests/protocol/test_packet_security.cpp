@@ -16,7 +16,6 @@
 #include "protocol/messaging.hpp"
 #include "protocol/packet.hpp"
 #include "protocol/packet_io.hpp"
-#include "security/inline/rate_limiter.hpp"
 #include "security/inline/replay_db.hpp"
 #ifdef NOCTURNE_ENABLE_PQC
 #include "pqc/kem/kem_factory.hpp"
@@ -41,18 +40,7 @@ using namespace nocturne;
 namespace {
 
 void init_once() {
-    static const bool ok = [] {
-        if (sodium_init() < 0) return false;
-        // The production limiter allows 10 requests/second per key; these
-        // tests deliberately hammer a single receiver key.
-        rate_limiting::RateLimitConfig cfg;
-        cfg.max_requests_per_minute = 1u << 30;
-        cfg.max_requests_per_hour   = 1u << 30;
-        cfg.max_requests_per_day    = 1u << 30;
-        cfg.burst_limit             = 1u << 30;
-        rate_limiting::initialize(cfg);
-        return true;
-    }();
+    static const bool ok = sodium_init() >= 0;
     REQUIRE(ok);
 }
 
@@ -101,7 +89,7 @@ struct TempReplayDB {
             std::ofstream f(key, std::ios::binary);
             f.write(reinterpret_cast<const char*>(k.data()), static_cast<std::streamsize>(k.size()));
         }
-        db.emplace(path, key);
+        db.emplace(path, key, std::nullopt, ReplayDbOpen::CreateNew);
     }
     ~TempReplayDB() {
         db.reset();
@@ -740,6 +728,127 @@ TEST_CASE("ReplayDB: corrupted files are rejected without crashing", "[replay][s
     }
     write(raw);
     REQUIRE_NOTHROW(ReplayDB(t.path, t.key));
+}
+
+TEST_CASE("ReplayDB: a legacy length field that wraps 32-bit arithmetic is rejected",
+          "[replay][security][regression]") {
+    // NKX-AUD-033: the legacy-layout bounds check summed 8 + 4 + json_len + 32
+    // in 32-bit unsigned arithmetic. json_len = 0xFFFFFFD4 wraps the sum to 0,
+    // so the check passed and the MAC computation read ~4 GiB past a 16-byte
+    // buffer (segfault).
+    init_once();
+    TempReplayDB t;
+    t.db.reset();
+    for (const std::uint32_t json_len : {0xFFFFFFD4u, 0xFFFFFFE4u, 0xFFFFFFFFu}) {
+        std::vector<std::uint8_t> bad(16, 0);
+        bad[0] = 1;  // Version 1 with the MSB clear: legacy (unencrypted) layout.
+        for (int i = 0; i < 4; ++i) bad[8 + i] = static_cast<std::uint8_t>(json_len >> (8 * i));
+        {
+            std::ofstream f(t.path, std::ios::binary | std::ios::trunc);
+            f.write(reinterpret_cast<const char*>(bad.data()), static_cast<std::streamsize>(bad.size()));
+        }
+        INFO("json_len " << json_len);
+        REQUIRE_THROWS_WITH(ReplayDB(t.path, t.key), Catch::Matchers::ContainsSubstring("truncated"));
+    }
+}
+
+TEST_CASE("ReplayDB: a missing store is refused, never silently recreated",
+          "[replay][security][regression]") {
+    // NKX-AUD-004: deleting the DB file used to reset every counter to zero,
+    // so all previously processed packets were accepted again.
+    init_once();
+    TempReplayDB t;
+    REQUIRE(t.get()->advance_scoped("rx", std::string("snd"), std::nullopt, 7));
+    t.db.reset();
+    std::filesystem::remove(t.path);
+    REQUIRE_THROWS_WITH(ReplayDB(t.path, t.key), Catch::Matchers::ContainsSubstring("not found"));
+}
+
+TEST_CASE("ReplayDB: CreateNew refuses to overwrite; a missing MAC key file is an error",
+          "[replay][security]") {
+    init_once();
+    TempReplayDB t;  // Created by the fixture.
+    t.db.reset();
+    REQUIRE_THROWS_WITH(ReplayDB(t.path, t.key, std::nullopt, ReplayDbOpen::CreateNew),
+                        Catch::Matchers::ContainsSubstring("already exists"));
+    REQUIRE_NOTHROW(ReplayDB(t.path, t.key));  // ExistingOnly still opens it.
+    REQUIRE_THROWS_WITH(ReplayDB(t.path, std::filesystem::path(t.key.string() + ".missing")),
+                        Catch::Matchers::ContainsSubstring("MAC key file not found"));
+}
+
+TEST_CASE("ReplayDB: with an external counter a deleted store cannot be recreated",
+          "[replay][security][regression]") {
+    init_once();
+    TempReplayDB t;
+    t.db.reset();
+    std::filesystem::remove(t.path);
+    const std::filesystem::path ctr = t.path.string() + ".ctr";
+    {
+        ReplayDB db(t.path, t.key, ctr, ReplayDbOpen::CreateNew);
+        REQUIRE(db.advance_scoped("rx", std::string("snd"), std::nullopt, 3));
+    }
+    std::filesystem::remove(t.path);  // The attacker deletes the store and keeps the counter.
+    CHECK_THROWS_WITH(ReplayDB(t.path, t.key, ctr), Catch::Matchers::ContainsSubstring("not found"));
+    CHECK_THROWS_WITH(ReplayDB(t.path, t.key, ctr, ReplayDbOpen::CreateNew),
+                      Catch::Matchers::ContainsSubstring("rollback"));
+    std::filesystem::remove(ctr);
+}
+
+TEST_CASE("ReplayDB: a failed external-counter write fails the operation",
+          "[replay][security]") {
+    // The counter update used to be wrapped in catch(...) and only logged, so
+    // rollback detection silently stopped working.
+    init_once();
+    TempReplayDB t;
+    t.db.reset();
+    std::filesystem::remove(t.path);
+    const auto unwritable = std::filesystem::path(t.path.string() + ".nodir") / "ctr.bin";
+    REQUIRE_THROWS_WITH(ReplayDB(t.path, t.key, unwritable, ReplayDbOpen::CreateNew),
+                        Catch::Matchers::ContainsSubstring("counter"));
+}
+
+TEST_CASE("encrypt refuses what decrypt would reject: payload and AAD caps",
+          "[packet][regression]") {
+    // A plaintext just over 1 MiB used to encrypt "successfully" into a
+    // packet whose ciphertext exceeded MAX_CIPHERTEXT_SIZE, so every decrypt
+    // of it failed. serialize() now enforces the same caps as deserialize().
+    init_once();
+    auto rx = gen_x25519();
+    constexpr std::size_t kMaxCt  = 1024 * 1024;
+    constexpr std::size_t kMaxAad = 64 * 1024;
+    constexpr std::size_t kTag    = crypto_aead_xchacha20poly1305_ietf_ABYTES;
+
+    const Bytes largest(kMaxCt - kTag, 0x42);  // Ciphertext exactly at the cap.
+    auto wire = encrypt_packet(rx.pk, largest, EncryptOptions{});
+    REQUIRE(wire.has_value());
+    auto back = decrypt_packet(rx.pk, rx.sk, *wire);
+    REQUIRE(back.has_value());
+    REQUIRE(*back == largest);
+
+    const Bytes too_big(kMaxCt - kTag + 1, 0x42);
+    auto refused = encrypt_packet(rx.pk, too_big, EncryptOptions{});
+    REQUIRE_FALSE(refused.has_value());
+    REQUIRE(refused.error().code == ErrorCode::PacketFieldOversized);
+
+    auto big_aad = encrypt_packet(rx.pk, kPlain, EncryptOptions{.aad = Bytes(kMaxAad + 1, 0x01)});
+    REQUIRE_FALSE(big_aad.has_value());
+    REQUIRE(big_aad.error().code == ErrorCode::PacketFieldOversized);
+}
+
+TEST_CASE("encrypt/decrypt: no per-process operation budget", "[packet][regression]") {
+    // NKX-AUD-016: a process-wide limiter inside encrypt/decrypt refused every
+    // operation after the 10th per receiver key for the rest of the process,
+    // and anyone who knew the receiver's public key could use up that budget.
+    init_once();
+    auto rx = gen_x25519();
+    for (int i = 0; i < 200; ++i) {
+        CAPTURE(i);
+        auto wire = encrypt_packet(rx.pk, kPlain, EncryptOptions{});
+        REQUIRE(wire.has_value());
+        auto ok = decrypt_packet(rx.pk, rx.sk, *wire);
+        REQUIRE(ok.has_value());
+        REQUIRE(*ok == kPlain);
+    }
 }
 
 #ifdef NOCTURNE_ENABLE_PQC

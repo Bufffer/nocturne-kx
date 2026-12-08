@@ -49,7 +49,7 @@ jobs:
 
         echo "✅ Configuration successful"
 
-    - name: Build project (rate-limited)
+    - name: Build project (2 parallel jobs)
       run: |
         echo "========================================="
         echo "Building Nocturne-KX..."
@@ -294,6 +294,10 @@ jobs:
         # Generate MAC key
         dd if=/dev/urandom of=replay-test/mac.key bs=32 count=1 2>/dev/null
 
+        # Replay DBs must be created explicitly; a missing DB is refused.
+        "$BINARY" replay-db-init --replay-db replay-test/tx.db --mac-key replay-test/mac.key
+        "$BINARY" replay-db-init --replay-db replay-test/rx.db --mac-key replay-test/mac.key
+
         # Replay tracking requires an authenticated sender (wire v4): the
         # packet is signed and the receiver pins the signer.
         "$BINARY" encrypt           --rx-pk test-keys/receiver_x25519_pk.bin           --sign-hsm-uri "file://$(pwd)/test-keys/sender_ed25519_sk.bin"           --replay-db replay-test/tx.db           --mac-key replay-test/mac.key           --in replay-message.txt           --out replay-encrypted.bin
@@ -327,38 +331,6 @@ jobs:
           echo "❌ Unauthenticated replay tracking was not refused (exit=$UNAUTH_EXIT)"
           exit 1
         fi
-
-    - name: Test 10 - Rate Limiting
-      run: |
-        cd build
-        BINARY=$(find . -name nocturne-kx -type f | head -1)
-        echo "========================================="
-        echo "TEST 10: Rate Limiting"
-        echo "========================================="
-
-        mkdir -p rate-limit-test
-        echo "Rate limit test" > rate-message.txt
-
-        # Multiple encryptions with rate limiting
-        for i in {1..5}; do
-          echo "Encryption attempt $i..."
-          "$BINARY" encrypt \
-            --rx-pk test-keys/receiver_x25519_pk.bin \
-            --rate-limit-store rate-limit-test/rate-limits.jsonl \
-            --in rate-message.txt \
-            --out rate-encrypted-$i.bin 2>&1 || echo "Rate limit may have triggered"
-          sleep 0.1
-        done
-
-        # Check if rate limit store was created
-        if [ -f rate-limit-test/rate-limits.jsonl ]; then
-          echo "Rate limit store created"
-          echo "Rate limit entries:"
-          cat rate-limit-test/rate-limits.jsonl | head -5
-          echo "✅ Rate limiting enabled"
-        fi
-
-        echo "✅ Rate limiting test completed"
 
     - name: Test 11 - Audit Logging
       run: |
@@ -521,7 +493,6 @@ jobs:
         echo "  7. Basic Encryption/Decryption: ✅"
         echo "  8. Signed Encryption: ✅"
         echo "  9. Replay Protection: ✅"
-        echo " 10. Rate Limiting: ✅"
         echo " 11. Audit Logging: ✅"
         echo " 12. Signed Audit Logging: ✅"
         echo " 13. FileHSM: ✅"

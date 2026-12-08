@@ -69,7 +69,13 @@ inline void write_u64(Bytes& out, uint64_t v){ for(int i=0;i<8;i++) out.push_bac
 [[nodiscard]] inline FeatureSet parse_features(const Bytes& b){ if (b.size()!=4) throw std::runtime_error("feat size"); FeatureSet f{}; f.version = (uint16_t)(b[0] | (b[1]<<8)); f.supports_ratchet = b[2]!=0; f.supports_signatures = b[3]!=0; return f; }
 
 [[nodiscard]] inline Bytes serialize_frame(const Frame& f) {
-    Bytes out; out.reserve(32);
+    // Reserve the exact size up front: a DATA frame carries up to a whole
+    // packet, and growing from 32 bytes re-copied it on every reallocation.
+    std::size_t capacity = 1 + 1 + 4 + 8 + 16;
+    if ((FrameType)f.header.type == FrameType::DATA && f.data) {
+        capacity = 1 + 1 + 4 + 8 + 4 + 4 + f.data->aad.size() + f.data->ciphertext.size();
+    }
+    Bytes out; out.reserve(capacity);
     out.push_back(f.header.type); out.push_back(f.header.flags);
     write_u32(out, f.header.session_id); write_u64(out, f.header.seq);
     switch ((FrameType)f.header.type) {
@@ -106,8 +112,12 @@ inline void write_u64(Bytes& out, uint64_t v){ for(int i=0;i<8;i++) out.push_bac
         }
         case FrameType::DATA: {
             need(4+4); uint32_t aad_n=read_u32(&b[off]); off+=4; uint32_t ct_n=read_u32(&b[off]); off+=4; need(static_cast<size_t>(aad_n)+static_cast<size_t>(ct_n));
-            DataPayload dp{}; dp.aad.assign(b.begin()+off, b.begin()+off+aad_n); off+=aad_n; dp.ciphertext.assign(b.begin()+off, b.begin()+off+ct_n); off+=ct_n;
-            f.data = dp; break;
+            // Build the payload in place; a local DataPayload copied into
+            // f.data duplicated both buffers.
+            DataPayload& dp = f.data.emplace();
+            dp.aad.assign(b.begin()+off, b.begin()+off+aad_n); off+=aad_n;
+            dp.ciphertext.assign(b.begin()+off, b.begin()+off+ct_n); off+=ct_n;
+            break;
         }
         case FrameType::ACK: { need(8); f.ack = AckPayload{read_u64(&b[off])}; off+=8; break; }
         case FrameType::NAK: { need(8); f.nak = NakPayload{read_u64(&b[off])}; off+=8; break; }
@@ -130,7 +140,9 @@ public:
 
     // Build frames
     Frame make_negotiate() { Frame f{}; f.header={ (uint8_t)FrameType::NEGOTIATE, 0, id_, next_seq_++}; f.negotiate = NegotiatePayload{local_}; return f; }
-    Frame make_data(const Bytes& aad, const Bytes& ciphertext) { Frame f{}; f.header={ (uint8_t)FrameType::DATA, 0, id_, next_seq_++}; f.data = DataPayload{ciphertext, aad}; return f; }
+    // Sink parameters: pass rvalues (std::move) to hand the buffers over
+    // without copying them.
+    Frame make_data(Bytes aad, Bytes ciphertext) { Frame f{}; f.header={ (uint8_t)FrameType::DATA, 0, id_, next_seq_++}; f.data = DataPayload{std::move(ciphertext), std::move(aad)}; return f; }
     Frame make_ack(uint64_t ack_seq) { Frame f{}; f.header={ (uint8_t)FrameType::ACK, 0, id_, next_seq_++}; f.ack = AckPayload{ack_seq}; return f; }
     Frame make_nak(uint64_t nak_seq) { Frame f{}; f.header={ (uint8_t)FrameType::NAK, 0, id_, next_seq_++}; f.nak = NakPayload{nak_seq}; return f; }
     Frame make_close() { Frame f{}; f.header={ (uint8_t)FrameType::CLOSE, 0, id_, next_seq_++}; return f; }
@@ -160,10 +172,11 @@ public:
         return std::nullopt;
     }
 
-    // Reliability: track sent frames for retry
-    void track_sent(const Frame& f, const Bytes& raw) {
+    // Reliability: track sent frames for retry. @p raw is a sink: callers
+    // that no longer need the bytes should std::move them in.
+    void track_sent(const Frame& f, Bytes raw) {
         if ((FrameType)f.header.type == FrameType::DATA) {
-            retries_.push_back(RetryEntry{f.header.seq, raw, std::chrono::steady_clock::now(), 1});
+            retries_.push_back(RetryEntry{f.header.seq, std::move(raw), std::chrono::steady_clock::now(), 1});
         }
     }
 
@@ -214,6 +227,9 @@ public:
     // Send a frame; internally will track for retry and deliver to peer if set
     void send(const Frame& f){
         auto raw = serialize_frame(f);
+        // One copy is unavoidable here: the retry queue keeps its own bytes,
+        // and the frame must be tracked before delivery, because the peer can
+        // ACK it synchronously from inside receive().
         sess_.track_sent(f, raw);
         if (peer_) peer_->receive(raw);
     }

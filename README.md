@@ -21,13 +21,13 @@ The library ships as a single static binary with no runtime dependencies beyond 
 
 **Hash-chained audit log.** Every encrypt and decrypt writes a JSONL record whose BLAKE2b-256 hash is chained to the previous entry. Records can be Ed25519-signed per-entry. `audit-verify` checks the entire chain in a single pass.
 
-**SIGMA-style handshake and Double Ratchet.** For long-lived sessions, the optional handshake layer runs a 3-message SIGMA exchange (Ed25519 identity, X25519 ephemeral, BLAKE2b transcript) and hands off to a Signal-style double ratchet with DH ratchet, send/receive chains, and skipped-key cache capped at 128 entries.
+**SIGMA-style handshake and Double Ratchet.** For long-lived sessions, the optional handshake layer runs a 3-message SIGMA-I style exchange (Ed25519 identities bound into a BLAKE2b transcript, X25519 ephemerals, MAC key confirmation). It is not yet wired to the packet layer or to the separate Signal-style double ratchet with DH ratchet, send/receive chains, and skipped-key cache capped at 128 entries.
 
 **PKCS#11 HSM integration.** A full OASIS PKCS#11 v2.40 adapter validated in CI against SoftHSM2. The CLI also ships a `FileHSM` for development: Ed25519 keys encrypted at rest with Argon2id-derived XChaCha20-Poly1305, passphrase via `NOCTURNE_HSM_PASSPHRASE` env var.
 
 **TLS 1.3 transport.** Optional OpenSSL transport layer with mTLS support and 4-byte big-endian length-prefixed framing. Mirrors the in-memory `MemoryTransport` used in tests.
 
-**Side-channel mitigations.** `sodium_memcmp` for all secret comparisons, `sodium_memzero` on key material, branchless `ct_select`, random 100–500 µs delay on authentication failure, and explicit cache-line flushes.
+**Side-channel mitigations.** `sodium_memcmp` for all secret comparisons, `sodium_memzero` on key material, branchless `ct_select`, and explicit cache-line flushes. Timing safety rests on the constant-time primitives in libsodium and liboqs; there are no random delays.
 
 
 ## Build

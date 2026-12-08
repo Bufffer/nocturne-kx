@@ -20,7 +20,6 @@
 #include "../core/types.hpp"
 #include "../pqc/kem/kem_factory.hpp"
 #include "../pqc/pqc_config.hpp"
-#include "../security/inline/rate_limiter.hpp"
 
 #include <algorithm>
 #include <array>
@@ -37,9 +36,8 @@
 namespace nocturne {
 namespace {
 
-/// File-local hex encoder used to build rate-limit and replay-DB keys
-/// from receiver public keys. Modern span-based interface; not exposed
-/// outside this TU.
+/// File-local hex encoder used to build replay-DB keys from receiver
+/// public keys. Modern span-based interface; not exposed outside this TU.
 [[nodiscard]] std::string hexify(std::span<const std::uint8_t> bytes) {
     static constexpr std::array<char, 16> nibble = {
         '0','1','2','3','4','5','6','7','8','9','a','b','c','d','e','f'
@@ -51,16 +49,6 @@ namespace {
         out.push_back(nibble[b & 0x0F]);
     }
     return out;
-}
-
-/// Local helper used by both encrypt entry points; appends @p session_id
-/// to a rate-limit key only when it's non-empty.
-[[nodiscard]] std::string with_session(std::string base, const std::string& session_id) {
-    if (!session_id.empty()) {
-        base += ":";
-        base += session_id;
-    }
-    return base;
 }
 
 /// RAII wiper for a fixed-size secret buffer. Construct it right after a
@@ -293,13 +281,6 @@ Result<Bytes> encrypt_packet(
 {
     check_sodium();
 
-    const std::string rate_limit_id = with_session(
-        "encrypt:" + hexify(receiver_x25519_pk), opts.session_id);
-    if (!rate_limiting::allow_request(rate_limit_id)) {
-        return err(ErrorCode::RateLimited,
-                   "rate limit exceeded for encryption operation");
-    }
-
     auto eph = gen_x25519();
     SecretGuard eph_guard{eph.sk.data(), eph.sk.size()};
 
@@ -376,13 +357,6 @@ Result<Bytes> decrypt_packet(
     const DecryptOptions& opts)
 {
     check_sodium();
-
-    const std::string rate_limit_id = with_session(
-        "decrypt:" + hexify(receiver_x25519_pk), opts.session_id);
-    if (!rate_limiting::allow_request(rate_limit_id)) {
-        return err(ErrorCode::RateLimited,
-                   "rate limit exceeded for decryption operation");
-    }
 
     auto parsed = deserialize(packet_bytes);
     if (!parsed) {
@@ -496,13 +470,6 @@ Result<Bytes> encrypt_packet_kem(
 
     const auto pk_prefix = std::span{receiver_pk}.first(
         std::min<std::size_t>(receiver_pk.size(), 32));
-    const std::string rate_limit_id = with_session(
-        "encrypt_kem:" + hexify(pk_prefix), opts.session_id);
-    if (!rate_limiting::allow_request(rate_limit_id)) {
-        return err(ErrorCode::RateLimited,
-                   "rate limit exceeded for kem encryption operation");
-    }
-
     pqc::KEMCiphertext kem_ct;
     pqc::KEMSharedSecret kem_ss;
     try {
@@ -601,13 +568,6 @@ Result<Bytes> decrypt_packet_kem(
 
     const auto pk_prefix = std::span{receiver_pk}.first(
         std::min<std::size_t>(receiver_pk.size(), 32));
-    const std::string rate_limit_id = with_session(
-        "decrypt_kem:" + hexify(pk_prefix), opts.session_id);
-    if (!rate_limiting::allow_request(rate_limit_id)) {
-        return err(ErrorCode::RateLimited,
-                   "rate limit exceeded for kem decryption operation");
-    }
-
     ReplayGuard replay;
     if (auto s = replay.init(opts, "rx-kem:" + hexify(pk_prefix), p); !s) {
         return std::unexpected{s.error()};

@@ -5,9 +5,11 @@
 #include <array>
 #include <vector>
 #include <string>
+#include <atomic>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
+#include <thread>
 
 // Include the main source but instruct it to exclude the CLI `main` when building unit tests
 #define CATCH_CONFIG_MAIN
@@ -208,8 +210,8 @@ TEST_CASE("ReplayDB functionality", "[replay]") {
             f.write(reinterpret_cast<const char*>(mac_key.data()), mac_key.size());
         }
         
-        ReplayDB db(test_db, test_key);
-        
+        ReplayDB db(test_db, test_key, std::nullopt, nocturne::ReplayDbOpen::CreateNew);
+
         // Test get/set
         REQUIRE(db.get("test_key") == 0);
         db.set("test_key", 42);
@@ -677,6 +679,122 @@ TEST_CASE("PKCS11HSM round-trips against SoftHSM2", "[softhsm]") {
             {reinterpret_cast<const uint8_t*>(bad.data()), bad.size()},
             {sig.data(), sig.size()}));
     }
+
+    // Unique per run: the SoftHSM token keeps objects across PKCS11HSM
+    // instances, and find-by-label returns the first match.
+    auto unique_label = [](const char* prefix) {
+        std::array<uint8_t, 6> r{};
+        randombytes_buf(r.data(), r.size());
+        std::string s = prefix;
+        for (auto b : r) { s += "0123456789abcdef"[b >> 4]; s += "0123456789abcdef"[b & 15]; }
+        return s;
+    };
+
+    SECTION("a second instance loads a provisioned key and its CKA_EC_POINT public key") {
+        // NKX-AUD-021: pre-provisioned public keys were read via CKA_VALUE,
+        // which EC keys do not have. A fresh instance exercises the load path
+        // (find by label + CKA_EC_POINT) rather than generate_key's cache fill,
+        // and its C_Initialize sees CKR_CRYPTOKI_ALREADY_INITIALIZED, so it
+        // must not finalise the module the first instance is still using.
+        const std::string label = unique_label("nocturne-it-prov-");
+        hsm.generate_key(label, "Ed25519", nocturne::hsm::KeyPolicy{});
+        const auto pk1 = hsm.get_public_key();
+        REQUIRE(pk1.has_value());
+
+        {
+            nocturne::hsm::PKCS11HSM hsm2(lib, token_label, label, false);
+            std::string pin2 = pin_value;
+            REQUIRE(hsm2.authenticate(pin2));
+            const auto pk2 = hsm2.get_public_key();
+            REQUIRE(pk2.has_value());
+            REQUIRE(*pk2 == *pk1);
+
+            const std::string msg = "provisioned key";
+            const auto sig = hsm2.sign({reinterpret_cast<const uint8_t*>(msg.data()), msg.size()});
+            REQUIRE(crypto_sign_verify_detached(sig.data(),
+                                                reinterpret_cast<const uint8_t*>(msg.data()),
+                                                msg.size(), pk1->data()) == 0);
+        }
+        // The first instance still works after the second one is destroyed.
+        const auto r = hsm.generate_random(16);
+        REQUIRE(r.size() == 16);
+    }
+
+    SECTION("an unknown token label is rejected instead of taking the first slot") {
+        REQUIRE_THROWS(nocturne::hsm::PKCS11HSM(lib, "no-such-token-label", "k", false));
+    }
+
+    SECTION("concurrent signing through the session pool") {
+        const std::string label = unique_label("nocturne-it-mt-");
+        hsm.generate_key(label, "Ed25519", nocturne::hsm::KeyPolicy{});
+        const auto pk = hsm.get_public_key();
+        REQUIRE(pk.has_value());
+
+        std::atomic<int> failures{0};
+        std::vector<std::thread> threads;
+        for (int t = 0; t < 4; ++t) {
+            threads.emplace_back([&, t] {
+                for (int i = 0; i < 25; ++i) {
+                    const std::string m = "msg-" + std::to_string(t) + "-" + std::to_string(i);
+                    try {
+                        const auto s = hsm.sign({reinterpret_cast<const uint8_t*>(m.data()), m.size()});
+                        if (crypto_sign_verify_detached(s.data(),
+                                                        reinterpret_cast<const uint8_t*>(m.data()),
+                                                        m.size(), pk->data()) != 0) {
+                            failures.fetch_add(1);
+                        }
+                    } catch (...) {
+                        failures.fetch_add(1);
+                    }
+                }
+            });
+        }
+        for (auto& th : threads) th.join();
+        REQUIRE(failures.load() == 0);
+    }
+}
+
+TEST_CASE("PKCS11HSM: destroying the instance that initialised Cryptoki keeps others working",
+          "[softhsm]") {
+    // Cryptoki is per process. The first instance used to call C_Finalize in
+    // its destructor even while a second instance was still using the module.
+    nocturne::check_sodium();
+    const char* lib = std::getenv("PKCS11_LIB");
+    if (!lib || lib[0] == '\0') {
+        SKIP("PKCS11_LIB env var not set — skipping SoftHSM integration test");
+    }
+    const char* token_env = std::getenv("NOCTURNE_HSM_TOKEN");
+    const std::string token_label = token_env && token_env[0] ? token_env : "nocturne-test";
+    const char* pin_env = std::getenv("NOCTURNE_HSM_PIN");
+    const std::string pin_value = pin_env && pin_env[0] ? pin_env : "1234";
+
+    std::optional<nocturne::hsm::PKCS11HSM> first;
+    first.emplace(lib, token_label, "nocturne-it-key", false);  // Initialises Cryptoki.
+    std::string pin1 = pin_value;
+    REQUIRE(first->authenticate(pin1));
+
+    nocturne::hsm::PKCS11HSM second(lib, token_label, "nocturne-it-key", false);
+    std::string pin2 = pin_value;
+    REQUIRE(second.authenticate(pin2));
+
+    // Login is shared per token (PKCS#11 §5.6): neither an explicit logout
+    // nor the destructor of `first` may log `second` out.
+    first->logout();
+    first.reset();  // Must not finalise the module or log out under `second`.
+
+    REQUIRE(second.is_healthy());
+    REQUIRE(second.generate_random(16).size() == 16);
+    std::array<uint8_t, 6> r{};
+    randombytes_buf(r.data(), r.size());
+    std::string label = "nocturne-it-refcount-";
+    for (auto b : r) { label += "0123456789abcdef"[b >> 4]; label += "0123456789abcdef"[b & 15]; }
+    second.generate_key(label, "Ed25519", nocturne::hsm::KeyPolicy{});
+    const auto pk = second.get_public_key();
+    REQUIRE(pk.has_value());
+    const std::string msg = "after the first instance is gone";
+    const auto sig = second.sign({reinterpret_cast<const uint8_t*>(msg.data()), msg.size()});
+    REQUIRE(crypto_sign_verify_detached(sig.data(), reinterpret_cast<const uint8_t*>(msg.data()),
+                                        msg.size(), pk->data()) == 0);
 }
 
 TEST_CASE("Audit log verify_chain", "[audit]") {

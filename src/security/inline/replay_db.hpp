@@ -51,10 +51,31 @@
 
 namespace nocturne {
 
+/// @brief How the ReplayDB constructor treats the on-disk file.
+enum class ReplayDbOpen {
+    /// The store must already exist. A missing file is refused instead of
+    /// silently restarting every counter at zero: deleting the file used to
+    /// make every old packet acceptable again (NKX-AUD-004).
+    ExistingOnly,
+    /// Create a new, empty store and write it to disk immediately. Refused
+    /// if the file already exists, or if the external counter shows that a
+    /// store existed before (it was deleted).
+    CreateNew,
+};
+
 /// @brief Encrypted, MAC-protected replay counter store.
+///
+/// @par Rollback protection and its limit
+///   A missing store is an error. Creating one is an explicit act
+///   (ReplayDbOpen::CreateNew). Without the MAC key nobody can forge a valid
+///   store, so an attacker who can only write to the directory cannot reset
+///   the counters. Restoring an *older* copy of a valid store is caught only
+///   when an external monotonic counter is configured. That counter's file
+///   lives in the same trust domain unless it is backed by a TPM, an HSM or
+///   a remote witness.
 class ReplayDB {
   public:
-    /// @brief Open or create a ReplayDB at @p p.
+    /// @brief Open (default) or explicitly create a ReplayDB at @p p.
     /// @param p                Path to the JSONL-like encrypted file.
     /// @param keyfile          Optional file holding the @c crypto_generichash_KEYBYTES
     ///                         MAC key. If absent or nullopt, a
@@ -65,13 +86,17 @@ class ReplayDB {
     ///                         counter (TPM or file-bridge). When set,
     ///                         load() refuses to open a file whose
     ///                         version is less than the counter's
-    ///                         value — that catches file-system rollback.
+    ///                         value, and CreateNew refuses while the
+    ///                         counter shows earlier history.
+    /// @param mode             ExistingOnly (default) or CreateNew.
     /// @par Exception safety: Strong. Throws @ref IOError /
-    ///                        std::runtime_error on corrupt files,
-    ///                        size mismatches, or MAC failures.
+    ///                        std::runtime_error on a missing or already
+    ///                        existing file (per @p mode), corrupt files,
+    ///                        size mismatches, MAC failures or rollback.
     ReplayDB(std::filesystem::path                       p,
              const std::optional<std::filesystem::path>& keyfile          = std::nullopt,
-             const std::optional<std::filesystem::path>& tpm_counter_path = std::nullopt);
+             const std::optional<std::filesystem::path>& tpm_counter_path = std::nullopt,
+             ReplayDbOpen                                mode             = ReplayDbOpen::ExistingOnly);
 
     /// @brief Look up the highest counter for the legacy (rx-only) key.
     [[nodiscard]] std::uint64_t get(const std::string& hexpk);
@@ -115,7 +140,8 @@ class ReplayDB {
 
   private:
     void persist_unlocked();
-    void load();
+    void load(ReplayDbOpen mode);
+    [[nodiscard]] std::optional<std::uint64_t> read_external_counter() const;
 
     static std::string db_temp_path(const std::filesystem::path& p) {
         return p.string() + ".tmp";
