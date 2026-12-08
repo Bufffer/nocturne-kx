@@ -25,7 +25,7 @@ It ships as one command-line binary, dynamically linked against libsodium, OpenS
 
 **PKCS#11 HSM signing.** The classical Ed25519 signing key can stay in a PKCS#11 token and sign there (`CKM_EDDSA`, through the v2.40 function list); KEM keys and PQC signing keys are always files. The `PKCS11HSM` class is tested in CI against SoftHSM2 only. For development the CLI also reads an Ed25519 key from a file (`FileHSM`), raw or in the passphrase-protected `NCHSM2` format (Argon2id-derived XChaCha20-Poly1305, passphrase via `NOCTURNE_HSM_PASSPHRASE`); nothing in the toolkit writes `NCHSM2` files.
 
-**TLS 1.3 transport.** Optional OpenSSL transport layer with mTLS support and 4-byte big-endian length-prefixed framing. Mirrors the in-memory `MemoryTransport` used in tests. The client verifies the server only with `--ca` (and the host name only with `--sni`), and the receiver serves one connection with no timeouts; see [TLS transport](#tls-transport).
+**TLS 1.3 transport.** Optional OpenSSL transport layer with mTLS support and 4-byte big-endian length-prefixed framing. Mirrors the in-memory `MemoryTransport` used in tests. The client verifies the server by default (the chain against `--ca` or the system trust store, the name against `--sni` or `--host`), and the receiver bounds every wait and skips clients that fail; see [TLS transport](#tls-transport).
 
 **Side channels.** Timing safety rests on the constant-time primitives in libsodium and liboqs, with `sodium_memcmp` for secret comparisons; the project adds no random delays, cache flushes or memory fences of its own (NKX-AUD-018). Key material is wiped with `sodium_memzero`, though not every copy (NKX-AUD-017).
 
@@ -191,7 +191,7 @@ CI runs the `nocturne::hsm::PKCS11HSM` tests against a SoftHSM2 token; see the "
 `tls-send` / `tls-recv` carry one packet made by `encrypt` over TLS 1.3; `decrypt` it afterwards.
 
 ```bash
-# Receiver: accepts one connection, writes the packet, exits
+# Receiver: waits for one packet, writes it, exits
 ./build/nocturne-kx tls-recv --port 9443 --bind 127.0.0.1 \
   --cert server.pem --key server-key.pem --out msg.pkt
 
@@ -200,7 +200,7 @@ CI runs the `nocturne::hsm::PKCS11HSM` tests against a SoftHSM2 token; see the "
   --ca ca.pem --sni localhost --in msg.pkt
 ```
 
-Without `--ca`, `tls-send` does not verify the server certificate; with `--ca` but no `--sni`, it accepts any certificate that CA issued (NKX-AUD-012). `tls-recv` serves one connection, a failed handshake ends it, and there are no I/O timeouts (NKX-AUD-011). Without `--bind` it listens on the first wildcard address only, which on Windows is IPv6 (NKX-AUD-013). The TLS layer requires `ENABLE_TLS_TRANSPORT=ON` at build time and OpenSSL >= 3.0.
+`tls-send` verifies the server certificate by default: the chain against `--ca` (or the system trust store) and the name against `--sni` (or `--host`); `--insecure-skip-verify` turns this off for testing. `tls-recv` keeps listening until a client delivers a packet: a client that fails the handshake, stalls past a time limit or sends nothing is reported and skipped. Without `--bind` it listens on every interface, IPv4 and IPv6. The TLS layer requires `ENABLE_TLS_TRANSPORT=ON` at build time and OpenSSL >= 3.0.
 
 
 ## Documentation

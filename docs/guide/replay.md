@@ -20,10 +20,11 @@ What the defence needs:
    `--expect-pqc-signer`). Without one, anyone holding the receiver's
    public key could mint packets with any counter, so `decrypt` refuses
    with `ReplaySenderUnauthenticated`.
-4. **A replay DB on the sender**, so that its counters increase. Without
-   one, `encrypt` writes a random 64-bit counter, and the receiver
-   rejects every packet whose random counter happens to be lower than the
-   last one it accepted.
+4. **A replay DB on the sender**, so that its counters survive restarts
+   and clock changes. Without one, `encrypt` uses a clock counter
+   (microseconds since the Unix epoch, strictly increasing within a
+   process), which a receiver accepts as long as the sender's clock never
+   steps backwards.
 
 ## The defence in action
 

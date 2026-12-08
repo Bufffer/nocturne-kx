@@ -46,9 +46,9 @@ Every primitive is a libsodium or liboqs call. The constructions built from them
 - [ ] `NoNewPrivileges=true`, `PrivateTmp=true`, `ProtectSystem=strict` in the systemd unit.
 
 **Network**
-- [ ] `tls-send` always run with `--ca` and `--sni`: without `--ca` the server is not verified, and without `--sni` any certificate that CA issued is accepted (NKX-AUD-012). TLS 1.3 is the only version either side offers.
+- [ ] `tls-send` never run with `--insecure-skip-verify` outside tests. Pass `--ca` to trust only your own CA instead of the system trust store, and `--sni` when the certificate name differs from `--host`. TLS 1.3 is the only version either side offers.
 - [ ] mTLS (`--require-client-cert`) for service-to-service communication.
-- [ ] `tls-recv` kept off untrusted networks and given an explicit `--bind`: it serves one connection, a failed handshake ends it, and it has no I/O timeouts (NKX-AUD-011).
+- [ ] `tls-recv` given an explicit `--bind` and kept behind a firewall: it runs until one packet arrives and skips clients that fail or stall, but it is not built to face untrusted networks.
 
 ## What Nocturne-KX does not protect against
 

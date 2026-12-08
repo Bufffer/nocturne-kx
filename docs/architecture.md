@@ -125,7 +125,5 @@ In practice that means:
 - Memory: `sodium_memzero`, `sodium_memcmp`, `sodium_malloc`
 
 If a code review surfaces a hand-rolled cipher, hash or MAC in `src/`,
-treat it as a bug and open an issue. `src/core/side_channel.cpp` does
-contain small hand-written constant-time helpers (`ct_select`,
-`constant_time_conditional_copy`, the deprecated
-`constant_time_string_compare`).
+treat it as a bug and open an issue. `src/core/side_channel.cpp` only
+wraps `sodium_memcmp` and `sodium_memzero`.

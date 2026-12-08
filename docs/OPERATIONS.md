@@ -32,7 +32,7 @@ A typical layout looks like:
   audit.log.chain             # last chain hash, rewritten by the logger after each record
 ```
 
-All key files are raw bytes. `gen-receiver` and `gen-signer` write them with your default file permissions, so restrict them yourself. The passphrase-protected `NCHSM2` format is read only by the development `FileHSM` (`--sign-hsm-uri file://...`), and nothing in the toolkit writes it; receiver keys, PQC keys and the audit key are always raw files.
+All key files are raw bytes. `gen-receiver` and `gen-signer` create the secret keys owner-only (mode 0600; on Windows an owner-only ACL). Restrict keys you copy or provision by other means yourself. The passphrase-protected `NCHSM2` format is read only by the development `FileHSM` (`--sign-hsm-uri file://...`), and nothing in the toolkit writes it; receiver keys, PQC keys and the audit key are always raw files.
 
 Set permissions immediately after provisioning:
 
@@ -206,7 +206,7 @@ ERR: ReplayDetected: replay detected: counter too small
 
 1. The audit log does not record decrypts, so find the original delivery in your application's logs.
 2. If the replay came from an unexpected source, rotate receiver keys.
-3. If it came from a legitimate sender in a retry loop, check that the sender uses its own replay DB: without one it sends random counters, and packets whose counter happens to be lower than the last accepted one are rejected.
+3. If it came from a legitimate sender in a retry loop, check that the sender uses its own replay DB: without one it uses clock counters (microseconds since the Unix epoch), so packets are rejected as replays if the sender's clock steps backwards or it switches between a DB and no DB.
 
 ### AeadAuthFailed
 

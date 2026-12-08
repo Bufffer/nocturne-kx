@@ -3,7 +3,7 @@
 # Nocturne-KX Kubernetes manifest: a TEMPLATE, NOT A WORKING DEPLOYMENT
 # =============================================================================
 # nocturne-kx is a one-shot CLI. It has no daemon mode, no network listener
-# (apart from `tls-recv`, which serves one connection and exits), no metrics
+# (apart from `tls-recv`, which listens until one packet arrives, then exits), no metrics
 # endpoint and no health-check command, and the only environment variables
 # it reads are PKCS11_LIB, NOCTURNE_HSM_PIN, NOCTURNE_HSM_PASSPHRASE and
 # NOCTURNE_HSM_FIPS. The image's default command (`--help`) prints usage and
@@ -235,7 +235,7 @@ spec:
 
 ---
 # Service: nothing listens on 8443. nocturne-kx has no server mode; only a
-# `tls-recv` run listens, for a single connection, and then exits.
+# `tls-recv` run listens, until one packet arrives, and then exits.
 apiVersion: v1
 kind: Service
 metadata:

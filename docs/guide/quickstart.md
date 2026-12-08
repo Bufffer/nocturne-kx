@@ -81,8 +81,8 @@ both. (The combiner is project-specific, not an SP 800-56C KDF; see
 ```
 
 ::: warning Key hygiene
-The secret keys end up as raw bytes on disk, with your default file
-permissions: run `chmod 600 ./keys/*_sk.bin`. An HSM can hold only the
+The secret keys end up as raw bytes on disk, readable only by you
+(mode 0600, or an owner-only ACL on Windows). An HSM can hold only the
 classical Ed25519 signing key (`--sign-hsm-uri hsm://token:label`,
 PKCS#11); the KEM and PQC signing keys always stay in files. The
 [HSM guide](./hsm) walks through SoftHSM2.

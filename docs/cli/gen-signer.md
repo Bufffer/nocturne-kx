@@ -46,8 +46,8 @@ nocturne-kx gen-signer ./keys --sig-type hybrid
 
 ## HSM-backed signing
 
-`gen-signer` writes raw key files with your default file permissions
-(NKX-AUD-017); run `chmod 600` on the secret key. For HSM-backed
+`gen-signer` writes raw key files; the secret key is owner-only from
+the moment it exists (mode 0600, or an owner-only ACL on Windows). For HSM-backed
 Ed25519, create the key with the token's own tools (the library's
 `nocturne::hsm::PKCS11HSM::generate_key` also works; the CLI has no
 command for it) and reference it via `hsm://token:label` in
