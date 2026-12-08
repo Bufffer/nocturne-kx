@@ -339,9 +339,10 @@ public:
     // whole buffer, as it went on the wire, under the number stamp() gave
     // it. Other frame types are not kept. The const overload copies the
     // bytes, and only once the queue has admitted the frame; the rvalue
-    // overload moves the buffer in when it keeps it. A DATA frame the queue
-    // cannot keep (no room left, or no memory for it) is still sent but
-    // never retried, and dropped_retries() counts it.
+    // overload takes the buffer over, and leaves it with the caller when
+    // the queue has no room for it. A DATA frame the queue cannot keep (no
+    // room left, or no memory for it) is still sent but never retried, and
+    // dropped_retries() counts it.
     void track_sent(const Bytes& wire, std::size_t headroom = 0) noexcept { keep_for_retry(wire, headroom); }
     void track_sent(Bytes&& wire, std::size_t headroom = 0) noexcept { keep_for_retry(std::move(wire), headroom); }
 
