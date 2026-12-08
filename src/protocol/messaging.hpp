@@ -103,7 +103,17 @@ struct EncryptOptions {
     /// the clock passes the last counter they accepted. The counter also
     /// reveals the sender's clock at encryption time. Do not move a sender
     /// from clock counters to a DB for a receiver that already saw them:
-    /// DB counters start at 1 and would be rejected.
+    /// DB counters start at 1 and would be rejected. For the same reason a
+    /// sender DB must not be lost or re-created: its counters start at 1
+    /// again, and every receiver that accepted the old ones rejects the
+    /// new ones for good. Recovery takes a new signing key (a fresh scope
+    /// at each receiver) or a new receiver DB, which accepts every earlier
+    /// packet again.
+    ///
+    /// The counter is taken, and the DB written, before the signer is
+    /// checked: an encrypt that then fails (@c HsmUnhealthy,
+    /// @c HsmKeyNotFound, a PQC key-size mismatch) uses up one counter
+    /// value and one DB write. Receivers accept the gap.
     ReplayDB* replay_db{nullptr};
 
     /// Discriminator bound into signature transcripts and replay-counter
