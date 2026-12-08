@@ -47,6 +47,14 @@ namespace {
 constexpr char             kMetaPrefix      = '#';
 constexpr std::string_view kCounterBoundKey = "#counter-bound";
 
+/// Every counter key starts with this, so no counter line can ever be read
+/// as metadata.
+constexpr std::string_view kScopeKeyPrefix = "rx=";
+static_assert(kScopeKeyPrefix.front() != kMetaPrefix);
+
+/// Characters a scope key must not contain: each could end a store line.
+constexpr std::string_view kLineBreakers{"\r\n\0", 3};
+
 /// The external counter file: one little-endian u64, nothing else.
 constexpr std::size_t kCounterBytes = 8;
 
@@ -506,6 +514,30 @@ std::filesystem::path ReplayDB::lock_file_path(const std::filesystem::path& db) 
     std::filesystem::path lock = db;
     lock += ".lock";
     return lock;
+}
+
+std::string ReplayDB::make_scope_key(const std::string&                rx_hex,
+                                     const std::optional<std::string>& sender_pk_hex,
+                                     const std::optional<std::string>& session_id) {
+    std::string key;
+    key.reserve(rx_hex.size()
+                + (sender_pk_hex ? sender_pk_hex->size() : 1)
+                + (session_id    ? session_id->size()    : 1) + 16);
+    key += kScopeKeyPrefix;
+    key += rx_hex;
+    key += "&snd=";
+    key += sender_pk_hex ? std::string_view{*sender_pk_hex} : std::string_view{"-"};
+    key += "&sid=";
+    key += session_id ? std::string_view{*session_id} : std::string_view{"-"};
+    // The store is one "key:counter" line per scope, read back by splitting
+    // on '\n'. A line break in a caller's string injected lines: a '#' line
+    // made every later open fail ("unsupported metadata"), "#counter-bound:1"
+    // bound the store, and a counter line for another scope could reset
+    // that scope's counter. The in-tree callers hex-encode every part.
+    if (key.find_first_of(kLineBreakers) != std::string::npos) {
+        throw std::invalid_argument{"replay db scope key must not contain CR, LF or NUL"};
+    }
+    return key;
 }
 
 ReplayDB::ReplayDB(std::filesystem::path                       p,

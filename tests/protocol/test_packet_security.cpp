@@ -1470,6 +1470,36 @@ TEST_CASE("ReplayDB: stores without metadata open as before; unknown metadata is
     }
 }
 
+TEST_CASE("ReplayDB: scope keys cannot inject store lines", "[replay][security][regression]") {
+    // Review RC-6: the store is one "key:counter" line per scope, and key
+    // parts were written as given. A newline in any part injected lines: a
+    // '#' line made every later open fail with "unsupported metadata", and
+    // a counter line for another scope could reset that scope's counter.
+    init_once();
+    TempReplayDB t;
+    ReplayDB&    db = *t.get();
+    REQUIRE(db.advance_scoped("rx", std::string("snd"), std::nullopt, 3));
+    const Bytes before = read_all(t.path);
+    const std::vector<std::string> bad = {
+        "s\n#x", "s\r", std::string("s\0x", 3), "x\nrx=rx&snd=snd&sid=-:0\nrx=z", "\n"};
+    for (const std::string& b : bad) {
+        CAPTURE(b);
+        CHECK_THROWS_AS(db.advance_scoped("rx", std::string("snd"), b, 5), std::invalid_argument);
+        CHECK_THROWS_AS(db.advance_scoped("rx", b, std::nullopt, 5), std::invalid_argument);
+        CHECK_THROWS_AS(db.advance_scoped(b, std::nullopt, std::nullopt, 5), std::invalid_argument);
+        CHECK_THROWS_AS(db.next_scoped(b, std::nullopt, std::nullopt), std::invalid_argument);
+        CHECK_THROWS_AS(db.set_scoped("rx", b, std::nullopt, 5), std::invalid_argument);
+        CHECK_THROWS_AS(db.set(b, 5), std::invalid_argument);
+        CHECK_THROWS_AS(db.get_scoped("rx", std::nullopt, b), std::invalid_argument);
+        CHECK_THROWS_AS(db.get(b), std::invalid_argument);
+    }
+    CHECK(read_all(t.path) == before);  // Nothing was written.
+    t.db.reset();
+    t.db.emplace(t.path, t.key);  // The store still opens, unchanged.
+    REQUIRE(t.get()->get_scoped("rx", std::string("snd"), std::nullopt) == 3);
+    REQUIRE(t.get()->advance_scoped("rx", std::string("snd"), std::string("h:73"), 1));  // Hex is fine.
+}
+
 TEST_CASE("ReplayDB: CreateNew loses cleanly against an existing file",
           "[replay][security][regression]") {
     // CreateNew checked exists() and wrote the file later, so creators racing

@@ -123,6 +123,13 @@ enum class ReplayDbOpen {
 ///   bytes, so whoever can delete it can also rewrite it. Keep it on
 ///   storage outside their reach (another volume, a remote witness);
 ///   nothing here talks to a TPM or an HSM.
+///
+/// @par Scope keys
+///   The store keeps one "key:counter" line per scope. A key part (receiver,
+///   sender or session) that contains CR, LF or NUL is refused with
+///   std::invalid_argument before anything changes: it could inject lines,
+///   metadata among them. Hex-encode free-form identifiers, as
+///   encrypt_packet/decrypt_packet do.
 class ReplayDB {
   public:
     /// Largest store file, in bytes, that the loader reads and a write may
@@ -260,18 +267,11 @@ class ReplayDB {
     /// @pre tpm_counter_path_ is set.
     [[noreturn]] void refuse_missing_counter(std::string_view refused) const;
 
-    static std::string make_scope_key(const std::string&                rx_hex,
-                                      const std::optional<std::string>& sender_pk_hex,
-                                      const std::optional<std::string>& session_id) {
-        std::string key;
-        key.reserve(rx_hex.size()
-                    + (sender_pk_hex ? sender_pk_hex->size() : 1)
-                    + (session_id    ? session_id->size()    : 1) + 16);
-        key += "rx=";   key += rx_hex;
-        key += "&snd="; key += (sender_pk_hex ? *sender_pk_hex : std::string{"-"});
-        key += "&sid="; key += (session_id    ? *session_id    : std::string{"-"});
-        return key;
-    }
+    /// "rx=<rx>&snd=<sender or ->&sid=<session or ->".
+    /// @throws std::invalid_argument if a part contains CR, LF or NUL.
+    [[nodiscard]] static std::string make_scope_key(const std::string&                rx_hex,
+                                                    const std::optional<std::string>& sender_pk_hex,
+                                                    const std::optional<std::string>& session_id);
 
     std::filesystem::path                                                            path_;
     std::unordered_map<std::string, std::uint64_t>                                    m_;
