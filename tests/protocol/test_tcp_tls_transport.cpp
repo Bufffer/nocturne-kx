@@ -14,6 +14,8 @@
 //   4. Robustness: socket ownership, time limits, misbehaving peers,
 //      framing, dual-stack listening, server verification (NKX-AUD-011,
 //      -012, -013).
+//   5. Windows only: the default trust store includes the roots Windows
+//      trusts for TLS servers (Review TLS-8).
 //
 // Builds on Linux and Windows (MSYS2); peers that misbehave use the OS
 // socket API directly.
@@ -29,6 +31,7 @@
 #include <climits>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <filesystem>
@@ -37,6 +40,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -1920,3 +1924,235 @@ TEST_CASE("without sni_hostname the client verifies the host it dialled",
     // The name on the certificate passes.
     CHECK(client_handshake_error(acceptor, "localhost", cfg).empty());
 }
+
+#ifdef _WIN32
+// The Windows trust store (Review TLS-8). OpenSSL's default paths are not
+// it, so a client given no CA bundle could verify no public server.
+namespace {
+
+namespace tls_detail = nocturne::transport::tls::detail;
+using tls_detail::CertContextPtr;
+using tls_detail::CertStorePtr;
+using tls_detail::X509Ptr;
+
+constexpr DWORD kCertEncoding = X509_ASN_ENCODING | PKCS_7_ASN_ENCODING;
+
+// Sets an environment variable for one test and restores it afterwards.
+class ScopedEnv {
+public:
+    ScopedEnv(std::string name, const std::string& value) : name_(std::move(name)) {
+        if (const char* old = std::getenv(name_.c_str())) old_ = old;
+        REQUIRE(::_putenv_s(name_.c_str(), value.c_str()) == 0);
+    }
+    ~ScopedEnv() { ::_putenv_s(name_.c_str(), old_ ? old_->c_str() : ""); }  // "" unsets
+    ScopedEnv(const ScopedEnv&) = delete;
+    ScopedEnv& operator=(const ScopedEnv&) = delete;
+
+private:
+    std::string name_;
+    std::optional<std::string> old_;
+};
+
+struct X509StackFreer {
+    void operator()(STACK_OF(X509)* sk) const noexcept { sk_X509_pop_free(sk, X509_free); }
+};
+using X509Stack = std::unique_ptr<STACK_OF(X509), X509StackFreer>;
+
+// The certificates in @p store, a reference to each.
+X509Stack certs_in(X509_STORE* store) {
+    X509Stack certs(X509_STORE_get1_all_certs(store));
+    REQUIRE(certs != nullptr);
+    return certs;
+}
+
+std::string common_name(const X509* cert) {
+    std::array<char, 256> cn{};
+    const int n = X509_NAME_get_text_by_NID(X509_get_subject_name(cert), NID_commonName,
+                                            cn.data(), static_cast<int>(cn.size()));
+    return n > 0 ? std::string(cn.data(), static_cast<std::size_t>(n)) : std::string();
+}
+
+std::set<std::string> common_names(X509_STORE* store) {
+    const X509Stack certs = certs_in(store);
+    std::set<std::string> names;
+    for (int i = 0; i < sk_X509_num(certs.get()); ++i) {
+        names.insert(common_name(sk_X509_value(certs.get(), i)));
+    }
+    return names;
+}
+
+std::vector<unsigned char> der_of(const X509* cert) {
+    const int len = i2d_X509(cert, nullptr);
+    REQUIRE(len > 0);
+    std::vector<unsigned char> der(static_cast<std::size_t>(len));
+    unsigned char* out = der.data();
+    REQUIRE(i2d_X509(cert, &out) == len);
+    return der;
+}
+
+// A self-signed Ed25519 certificate for @p cn.
+X509Ptr self_signed(const std::string& cn) {
+    const std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)> key(
+        EVP_PKEY_Q_keygen(nullptr, nullptr, "ED25519"), &EVP_PKEY_free);
+    REQUIRE(key != nullptr);
+    X509Ptr cert(X509_new());
+    REQUIRE(cert != nullptr);
+    REQUIRE(ASN1_INTEGER_set(X509_get_serialNumber(cert.get()), 1) == 1);
+    REQUIRE(X509_gmtime_adj(X509_getm_notBefore(cert.get()), 0) != nullptr);
+    REQUIRE(X509_gmtime_adj(X509_getm_notAfter(cert.get()), 60 * 60 * 24) != nullptr);
+    REQUIRE(X509_set_pubkey(cert.get(), key.get()) == 1);
+    const std::unique_ptr<X509_NAME, decltype(&X509_NAME_free)> name(X509_NAME_new(),
+                                                                     &X509_NAME_free);
+    REQUIRE(name != nullptr);
+    REQUIRE(X509_NAME_add_entry_by_txt(name.get(), "CN", MBSTRING_ASC,
+                                       reinterpret_cast<const unsigned char*>(cn.c_str()),
+                                       -1, -1, 0) == 1);
+    REQUIRE(X509_set_subject_name(cert.get(), name.get()) == 1);
+    REQUIRE(X509_set_issuer_name(cert.get(), name.get()) == 1);
+    REQUIRE(X509_sign(cert.get(), key.get(), nullptr) > 0);
+    return cert;
+}
+
+// Adds a fresh self-signed certificate for @p cn to @p store and returns
+// the store entry, on which a test sets the properties Windows keeps.
+CertContextPtr add_self_signed(HCERTSTORE store, const std::string& cn) {
+    const std::vector<unsigned char> der = der_of(self_signed(cn).get());
+    PCCERT_CONTEXT entry = nullptr;
+    REQUIRE(::CertAddEncodedCertificateToStore(store, kCertEncoding, der.data(),
+                                               static_cast<DWORD>(der.size()),
+                                               CERT_STORE_ADD_ALWAYS, &entry));
+    return CertContextPtr(entry);
+}
+
+// The purposes an entry is good for, as Microsoft's root program or an
+// administrator restricts them; an empty list means none.
+void set_usage(PCCERT_CONTEXT entry, std::vector<const char*> oids) {
+    CERT_ENHKEY_USAGE usage{static_cast<DWORD>(oids.size()), const_cast<LPSTR*>(oids.data())};
+    REQUIRE(::CertSetEnhancedKeyUsage(entry, &usage));
+}
+
+void set_blob_property(PCCERT_CONTEXT entry, DWORD id, std::vector<BYTE> value) {
+    CRYPT_DATA_BLOB blob{static_cast<DWORD>(value.size()), value.data()};
+    REQUIRE(::CertSetCertificateContextProperty(entry, id, 0, &blob));
+}
+
+// The purposes Windows has distrusted an entry for.
+void set_disallowed_usage(PCCERT_CONTEXT entry, std::vector<const char*> oids) {
+    CERT_ENHKEY_USAGE usage{static_cast<DWORD>(oids.size()), const_cast<LPSTR*>(oids.data())};
+    DWORD len = 0;
+    REQUIRE(::CryptEncodeObject(X509_ASN_ENCODING, X509_ENHANCED_KEY_USAGE, &usage, nullptr,
+                                &len));
+    std::vector<BYTE> encoded(len);
+    REQUIRE(::CryptEncodeObject(X509_ASN_ENCODING, X509_ENHANCED_KEY_USAGE, &usage,
+                                encoded.data(), &len));
+    encoded.resize(len);
+    set_blob_property(entry, tls_detail::kDisallowedEkuProp, std::move(encoded));
+}
+
+// The verdict on @p entry's certificate, on its own, against @p trust.
+int verify_alone(X509_STORE* trust, PCCERT_CONTEXT entry) {
+    const unsigned char* der = entry->pbCertEncoded;
+    const X509Ptr cert(d2i_X509(nullptr, &der, static_cast<long>(entry->cbCertEncoded)));
+    REQUIRE(cert != nullptr);
+    const std::unique_ptr<X509_STORE_CTX, decltype(&X509_STORE_CTX_free)> ctx(
+        X509_STORE_CTX_new(), &X509_STORE_CTX_free);
+    REQUIRE(ctx != nullptr);
+    REQUIRE(X509_STORE_CTX_init(ctx.get(), trust, cert.get(), nullptr) == 1);
+    (void)X509_verify_cert(ctx.get());
+    return X509_STORE_CTX_get_error(ctx.get());
+}
+
+} // namespace
+
+TEST_CASE("a client given no CA bundle trusts the Windows ROOT store",
+          "[transport][tls][verify][windows]") {
+    // OpenSSL's own defaults point nowhere here, so whatever the client
+    // trusts came from Windows. Before the fix it trusted nothing.
+    const std::string nowhere =
+        (std::filesystem::temp_directory_path() / "nocturne-no-such-ca").string();
+    const ScopedEnv no_file("SSL_CERT_FILE", nowhere);
+    const ScopedEnv no_dir("SSL_CERT_DIR", nowhere);
+
+    const tls_detail::CtxPtr ctx = tls_detail::make_client_ctx(TlsConfig{});
+    const X509Stack trusted = certs_in(SSL_CTX_get_cert_store(ctx.get()));
+    INFO("certificates trusted: " << sk_X509_num(trusted.get()));
+    REQUIRE(sk_X509_num(trusted.get()) > 0);
+
+    // Each one is in the ROOT store (the current user's, which includes the
+    // machine's).
+    const CertStorePtr roots(::CertOpenStore(
+        CERT_STORE_PROV_SYSTEM_W, 0, 0,
+        CERT_SYSTEM_STORE_CURRENT_USER | CERT_STORE_READONLY_FLAG, L"ROOT"));
+    REQUIRE(roots != nullptr);
+    for (int i = 0; i < sk_X509_num(trusted.get()); ++i) {
+        const X509* cert = sk_X509_value(trusted.get(), i);
+        const std::vector<unsigned char> der = der_of(cert);
+        const CertContextPtr entry(::CertCreateCertificateContext(
+            kCertEncoding, der.data(), static_cast<DWORD>(der.size())));
+        REQUIRE(entry != nullptr);
+        INFO(common_name(cert));
+        CHECK(tls_detail::windows_store_holds(roots.get(), entry.get()));
+    }
+
+    // A CA bundle replaces the default store altogether.
+    EphemeralCert ec;
+    const tls_detail::CtxPtr with_ca = tls_detail::make_client_ctx(client_config(ec));
+    CHECK(common_names(SSL_CTX_get_cert_store(with_ca.get())) ==
+          std::set<std::string>{"localhost"});
+}
+
+TEST_CASE("only the roots Windows trusts for TLS servers join the trust store",
+          "[transport][tls][verify][windows]") {
+    const CertStorePtr roots(::CertOpenStore(CERT_STORE_PROV_MEMORY, 0, 0, 0, nullptr));
+    const CertStorePtr distrusted(::CertOpenStore(CERT_STORE_PROV_MEMORY, 0, 0, 0, nullptr));
+    REQUIRE(roots != nullptr);
+    REQUIRE(distrusted != nullptr);
+
+    // Each entry is named for what Windows says about it.
+    const CertContextPtr plain = add_self_signed(roots.get(), "plain");  // every purpose
+    const CertContextPtr tls_server = add_self_signed(roots.get(), "tls-server");
+    set_usage(tls_server.get(), {szOID_PKIX_KP_SERVER_AUTH, szOID_PKIX_KP_CLIENT_AUTH});
+    const CertContextPtr any_purpose = add_self_signed(roots.get(), "any-purpose");
+    set_usage(any_purpose.get(), {szOID_ANY_ENHANCED_KEY_USAGE});
+    // Distrusted for another purpose only, as Microsoft does with GlobalSign's
+    // roots for OCSP signing.
+    const CertContextPtr ocsp_distrusted = add_self_signed(roots.get(), "ocsp-distrusted");
+    set_disallowed_usage(ocsp_distrusted.get(), {szOID_PKIX_KP_OCSP_SIGNING});
+
+    // Code signing only, like several roots Microsoft ships for code
+    // signing or time stamping; OpenSSL alone would trust it for TLS
+    // servers, since the restriction lives in the store, not the certificate.
+    const CertContextPtr code_signing = add_self_signed(roots.get(), "code-signing");
+    set_usage(code_signing.get(), {szOID_PKIX_KP_CODE_SIGNING});
+    const CertContextPtr no_purpose = add_self_signed(roots.get(), "no-purpose");
+    set_usage(no_purpose.get(), {});
+    const CertContextPtr untrusted = add_self_signed(roots.get(), "untrusted");
+    REQUIRE(::CertAddCertificateContextToStore(distrusted.get(), untrusted.get(),
+                                               CERT_STORE_ADD_ALWAYS, nullptr));
+    // Distrusted for certificates issued after a date: OpenSSL cannot apply
+    // that rule, so the root is left out altogether.
+    const CertContextPtr dated = add_self_signed(roots.get(), "dated");
+    FILETIME since{};
+    ::GetSystemTimeAsFileTime(&since);
+    std::vector<BYTE> since_bytes(sizeof(since));
+    std::memcpy(since_bytes.data(), &since, sizeof(since));
+    set_blob_property(dated.get(), tls_detail::kDisallowedFiletimeProp, std::move(since_bytes));
+    const CertContextPtr tls_distrusted = add_self_signed(roots.get(), "tls-distrusted");
+    set_disallowed_usage(tls_distrusted.get(),
+                         {szOID_PKIX_KP_CLIENT_AUTH, szOID_PKIX_KP_SERVER_AUTH});
+
+    const std::unique_ptr<X509_STORE, decltype(&X509_STORE_free)> trust(X509_STORE_new(),
+                                                                        &X509_STORE_free);
+    REQUIRE(trust != nullptr);
+    CHECK(tls_detail::add_windows_roots(trust.get(), roots.get(), distrusted.get()) == 4);
+    CHECK(common_names(trust.get()) ==
+          std::set<std::string>{"any-purpose", "ocsp-distrusted", "plain", "tls-server"});
+
+    // The ones taken are trust anchors; the others are not.
+    CHECK(verify_alone(trust.get(), plain.get()) == X509_V_OK);
+    CHECK(verify_alone(trust.get(), tls_server.get()) == X509_V_OK);
+    CHECK(verify_alone(trust.get(), code_signing.get()) ==
+          X509_V_ERR_DEPTH_ZERO_SELF_SIGNED_CERT);
+    CHECK(verify_alone(trust.get(), untrusted.get()) == X509_V_ERR_DEPTH_ZERO_SELF_SIGNED_CERT);
+}
+#endif  // _WIN32

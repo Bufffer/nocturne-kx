@@ -16,7 +16,8 @@ asked for that). TLS adds:
 - Network reachability over arbitrary IP infrastructure.
 - Optional mutual authentication (mTLS) against a CA bundle.
 - Server certificate verification on every connection: the chain
-  against `--ca` (default: the system trust store) and the name against
+  against `--ca` (default: the system trust store; see
+  [Trust store](../cli/tls#trust-store)) and the name against
   `--sni` (default: `--host`). `--insecure-skip-verify` is the only way
   to turn it off.
 
@@ -127,6 +128,13 @@ that ciphertext is independent of transport.
   uses `DATA(seq=1) + CLOSE(seq=2)` for a clean one-shot.
 - Certificates are loaded from disk per invocation; no global state
   is shared across runs.
+- Without `--ca`, OpenSSL's default store is the system trust store on
+  Linux. On Windows it is not (an MSYS2 build looks under
+  `C:/msys64/ucrt64/etc/ssl`, usually empty), so the client also reads
+  the Windows ROOT store through CryptoAPI and keeps only the roots
+  Windows itself would accept for a TLS server: Microsoft restricts some
+  roots to code signing or other purposes, and distrusts others from a
+  date on, through store properties OpenSSL does not see.
 - Every network wait runs against a fixed deadline (see Defaults). An
   idle limit that each byte restarted let one peer hold `tls-recv`
   forever with a byte every 29 s. `tls-recv` serves one client at a

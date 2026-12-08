@@ -34,7 +34,7 @@ nocturne-kx tls-recv \
 | `--host`  | yes      | DNS name or IP of the receiver. |
 | `--port`  | yes      | TLS server port. |
 | `--in`    | yes      | Packet to send (produced by `encrypt`). |
-| `--ca`    | no       | CA bundle the server certificate must chain to. Default: the system trust store. |
+| `--ca`    | no       | CA bundle the server certificate must chain to. Default: the system trust store (see [Trust store](#trust-store)). |
 | `--sni`   | no       | Name the server certificate must match; also sent as SNI. Default: `--host` (an IP address is matched against the certificate's IP addresses and not sent as SNI). |
 | `--cert`  | no       | Client cert PEM for mTLS. |
 | `--key`   | no       | Client key PEM for mTLS. Required if `--cert`. |
@@ -43,6 +43,27 @@ nocturne-kx tls-recv \
 The server is always verified unless `--insecure-skip-verify` is given:
 a missing `--ca` means the system trust store, not "no check", and the
 name checked defaults to `--host`.
+
+## Trust store
+
+Without `--ca`, `tls-send` trusts:
+
+- **Linux and other Unix systems:** OpenSSL's default store, which
+  distributions point at the system CA bundle (under `/etc/ssl`, for
+  example). `SSL_CERT_FILE` and `SSL_CERT_DIR` override it.
+- **Windows:** the roots in the Windows *Trusted Root Certification
+  Authorities* store (the current user's, which includes the machine's),
+  plus OpenSSL's default store, which on Windows is usually empty. A
+  root is left out when Windows would not accept it for a TLS server:
+  it is also in *Untrusted Certificates*, its permitted purposes exclude
+  server authentication (Microsoft ships several roots for code signing
+  or time stamping only), or Windows distrusts it from a date on. Windows
+  downloads some roots only the first time it needs one, so a root it has
+  not fetched yet is missing; if verification fails with `unable to get
+  local issuer certificate`, pass the CA with `--ca`.
+
+`--ca` replaces the default store: only the certificates in the bundle
+are trusted.
 
 ## `tls-recv` flags
 

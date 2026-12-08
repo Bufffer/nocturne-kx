@@ -9,8 +9,9 @@
 // Design points:
 //   - TLS 1.3 only. Older versions explicitly disabled (SSL_OP_NO_TLSv1_2 etc).
 //   - The client always verifies the server: the chain against
-//     TlsConfig::ca_pem_path (default: OpenSSL's trust store) and the name
-//     against TlsConfig::sni_hostname, or else the host it dialled.
+//     TlsConfig::ca_pem_path (default: OpenSSL's trust store and, on
+//     Windows, the system ROOT store) and the name against
+//     TlsConfig::sni_hostname, or else the host it dialled.
 //     TlsConfig::insecure_skip_verify is the explicit opt-out (NKX-AUD-012).
 //   - Optional mTLS:
 //       * Server: TlsConfig::require_client_cert => SSL_VERIFY_PEER |
@@ -56,6 +57,7 @@
 #include <string>
 #include <system_error>
 #include <thread>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -65,8 +67,10 @@
   #endif
   #include <winsock2.h>
   #include <ws2tcpip.h>
+  #include <wincrypt.h>  // the Windows ROOT store (Review TLS-8)
   #ifdef _MSC_VER
     #pragma comment(lib, "Ws2_32.lib")
+    #pragma comment(lib, "Crypt32.lib")
   #endif
 #else
   #include <arpa/inet.h>
@@ -85,6 +89,14 @@
 #include <openssl/err.h>
 #include <openssl/ssl.h>
 #include <openssl/x509v3.h>
+#ifdef _WIN32
+// <wincrypt.h> defines X509_NAME, OCSP_REQUEST and a few other OpenSSL type
+// names as macros. <openssl/types.h> undefines them every time it is read
+// (that part sits outside its include guard), so reading it again here
+// covers a translation unit that included OpenSSL before this header, when
+// the includes above change nothing.
+#include <openssl/types.h>
+#endif
 
 // CMake turns the transport off for an OpenSSL older than 3.0; this stops a
 // build that includes the header some other way (Review TLS-7).
@@ -109,8 +121,10 @@ struct TlsConfig {
 
     // Trust anchor for verifying the peer (PEM bundle).
     // Server: enables client cert verification.
-    // Client: validates the server's cert. If empty, client uses OpenSSL's
-    // default trust store (only useful for public CAs).
+    // Client: validates the server's cert. If empty, the client uses
+    // OpenSSL's default trust store and, on Windows, the roots Windows
+    // trusts for TLS servers (only useful for public CAs). If set, only the
+    // bundle's certificates are trusted.
     std::optional<std::string> ca_pem_path;
 
     // Server-only: refuse the connection if the client presents no cert.
@@ -853,6 +867,183 @@ inline CtxPtr make_server_ctx(const TlsConfig& cfg) {
     return ctx;
 }
 
+#ifdef _WIN32
+// ---- The Windows trust store (Review TLS-8) --------------------------------
+//
+// SSL_CTX_set_default_verify_paths() reads OpenSSL's OPENSSLDIR (or
+// SSL_CERT_FILE / SSL_CERT_DIR). On Windows that is not the system trust
+// store: an MSYS2 build looks in C:/msys64/ucrt64/etc/ssl, which is often
+// empty and on other machines absent, so a client given no CA bundle could
+// verify no public server. It now also trusts the roots in the Windows ROOT
+// store, as far as Windows itself trusts them for TLS servers. Microsoft's
+// root program limits many of them to other purposes, such as code signing,
+// through store properties that OpenSSL never sees.
+
+struct CertStoreCloser {
+    void operator()(HCERTSTORE s) const noexcept { ::CertCloseStore(s, 0); }
+};
+using CertStorePtr = std::unique_ptr<std::remove_pointer_t<HCERTSTORE>, CertStoreCloser>;
+
+struct CertContextFreer {
+    void operator()(PCCERT_CONTEXT c) const noexcept { ::CertFreeCertificateContext(c); }
+};
+using CertContextPtr = std::unique_ptr<const CERT_CONTEXT, CertContextFreer>;
+
+struct X509Freer {
+    void operator()(X509* x) const noexcept { X509_free(x); }
+};
+using X509Ptr = std::unique_ptr<X509, X509Freer>;
+
+// Store properties through which Windows distrusts a root in part. The
+// values are fixed by the Windows ABI; older SDKs lack the macros.
+inline constexpr DWORD kDisallowedFiletimeProp = 104;  // CERT_DISALLOWED_FILETIME_PROP_ID
+inline constexpr DWORD kDisallowedEkuProp = 122;       // CERT_DISALLOWED_ENHKEY_USAGE_PROP_ID
+
+/// Aligned room for a CERT_ENHKEY_USAGE that CryptoAPI reports as @p bytes
+/// long: the structure, then the OID pointers and strings it points into.
+inline std::vector<CERT_ENHKEY_USAGE> enhkey_usage_buffer(DWORD bytes) {
+    return std::vector<CERT_ENHKEY_USAGE>(bytes / sizeof(CERT_ENHKEY_USAGE) + 1);
+}
+
+inline DWORD byte_size(const std::vector<CERT_ENHKEY_USAGE>& buf) noexcept {
+    return static_cast<DWORD>(buf.size() * sizeof(CERT_ENHKEY_USAGE));
+}
+
+/// Whether @p usage names TLS server authentication or any purpose.
+inline bool names_server_auth(const CERT_ENHKEY_USAGE& usage) noexcept {
+    for (DWORD i = 0; i < usage.cUsageIdentifier; ++i) {
+        const char* oid = usage.rgpszUsageIdentifier[i];
+        if (oid != nullptr && (std::strcmp(oid, szOID_PKIX_KP_SERVER_AUTH) == 0 ||
+                               std::strcmp(oid, szOID_ANY_ENHANCED_KEY_USAGE) == 0)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/**
+ * @brief Whether Windows lets @p cert vouch for TLS servers.
+ *
+ * CertGetEnhancedKeyUsage intersects the usage property that Microsoft's
+ * root program or an administrator set on the store entry with the
+ * certificate's own EKU extension. The result must name server
+ * authentication or any purpose. An empty result means every purpose when
+ * neither exists (CRYPT_E_NOT_FOUND) and none otherwise; a usage that
+ * cannot be read counts as none.
+ */
+inline bool windows_allows_server_auth(PCCERT_CONTEXT cert) {
+    DWORD bytes = 0;
+    if (!::CertGetEnhancedKeyUsage(cert, 0, nullptr, &bytes)) return false;
+    auto usage = enhkey_usage_buffer(bytes);
+    bytes = byte_size(usage);
+    if (!::CertGetEnhancedKeyUsage(cert, 0, usage.data(), &bytes)) return false;
+    if (usage.front().cUsageIdentifier == 0) {
+        return ::GetLastError() == static_cast<DWORD>(CRYPT_E_NOT_FOUND);
+    }
+    return names_server_auth(usage.front());
+}
+
+/**
+ * @brief Whether Windows distrusts @p cert in part, in a way that may reach
+ *        TLS servers: from a date on (certificates issued after it, a rule
+ *        OpenSSL cannot apply, so any such root is left out), or for a list
+ *        of purposes that names server authentication or any purpose. A
+ *        list that cannot be read counts as naming them.
+ */
+inline bool windows_distrusts_in_part(PCCERT_CONTEXT cert) {
+    DWORD bytes = 0;
+    if (::CertGetCertificateContextProperty(cert, kDisallowedFiletimeProp, nullptr, &bytes)) {
+        return true;
+    }
+    bytes = 0;
+    if (!::CertGetCertificateContextProperty(cert, kDisallowedEkuProp, nullptr, &bytes)) {
+        return false;  // no list
+    }
+    std::vector<BYTE> encoded(bytes);
+    if (encoded.empty() ||
+        !::CertGetCertificateContextProperty(cert, kDisallowedEkuProp, encoded.data(), &bytes)) {
+        return true;
+    }
+    DWORD decoded = 0;
+    if (!::CryptDecodeObject(X509_ASN_ENCODING, X509_ENHANCED_KEY_USAGE, encoded.data(), bytes,
+                             0, nullptr, &decoded)) {
+        return true;
+    }
+    auto usage = enhkey_usage_buffer(decoded);
+    decoded = byte_size(usage);
+    if (!::CryptDecodeObject(X509_ASN_ENCODING, X509_ENHANCED_KEY_USAGE, encoded.data(), bytes,
+                             0, usage.data(), &decoded)) {
+        return true;
+    }
+    return names_server_auth(usage.front());
+}
+
+/// Whether @p store holds @p cert itself.
+inline bool windows_store_holds(HCERTSTORE store, PCCERT_CONTEXT cert) {
+    const CertContextPtr found(::CertFindCertificateInStore(
+        store, X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, 0, CERT_FIND_EXISTING, cert, nullptr));
+    return found != nullptr;
+}
+
+/// Drops whatever OpenSSL queued on this thread during its lifetime.
+class OpenSslErrorScope {
+public:
+    OpenSslErrorScope() noexcept { ERR_set_mark(); }
+    ~OpenSslErrorScope() { ERR_pop_to_mark(); }
+    OpenSslErrorScope(const OpenSslErrorScope&) = delete;
+    OpenSslErrorScope& operator=(const OpenSslErrorScope&) = delete;
+};
+
+/**
+ * @brief Adds to @p trust each certificate in @p roots that Windows trusts
+ *        for TLS servers; returns how many it handed over.
+ *
+ * Left out: a certificate also in @p distrusted (Windows' "Untrusted
+ * Certificates"), one Windows distrusts in part (windows_distrusts_in_part),
+ * one whose usage excludes TLS servers (windows_allows_server_auth), and one
+ * OpenSSL cannot parse. OpenSSL still applies its own checks, such as the
+ * validity period and key strength, when it builds a chain. Both stores
+ * must be open.
+ */
+inline std::size_t add_windows_roots(X509_STORE* trust, HCERTSTORE roots,
+                                     HCERTSTORE distrusted) {
+    const OpenSslErrorScope errors;  // a certificate that is skipped is not an error
+    std::size_t added = 0;
+    // CertEnumCertificatesInStore frees the context it is given, so each one
+    // is released into the call that moves past it.
+    for (CertContextPtr cert(::CertEnumCertificatesInStore(roots, nullptr)); cert;
+         cert.reset(::CertEnumCertificatesInStore(roots, cert.release()))) {
+        if (cert->cbCertEncoded > static_cast<DWORD>(LONG_MAX) ||
+            windows_store_holds(distrusted, cert.get()) ||
+            windows_distrusts_in_part(cert.get()) ||
+            !windows_allows_server_auth(cert.get())) {
+            continue;
+        }
+        const unsigned char* der = cert->pbCertEncoded;
+        const X509Ptr x509(d2i_X509(nullptr, &der, static_cast<long>(cert->cbCertEncoded)));
+        if (x509 && X509_STORE_add_cert(trust, x509.get()) == 1) ++added;  // the store takes a reference
+    }
+    return added;
+}
+
+/**
+ * @brief Adds the current user's ROOT store, which includes the machine's,
+ *        to @p trust as add_windows_roots() filters it, the Disallowed
+ *        store standing for the distrusted certificates. Both stores are
+ *        opened read-only. Returns how many roots it handed over; 0, and
+ *        nothing added, when either store cannot be opened, so the client
+ *        fails closed.
+ */
+inline std::size_t add_windows_system_roots(X509_STORE* trust) {
+    constexpr DWORD kFlags = CERT_SYSTEM_STORE_CURRENT_USER | CERT_STORE_READONLY_FLAG;
+    const CertStorePtr roots(::CertOpenStore(CERT_STORE_PROV_SYSTEM_W, 0, 0, kFlags, L"ROOT"));
+    const CertStorePtr distrusted(
+        ::CertOpenStore(CERT_STORE_PROV_SYSTEM_W, 0, 0, kFlags, L"Disallowed"));
+    if (!roots || !distrusted) return 0;
+    return add_windows_roots(trust, roots.get(), distrusted.get());
+}
+#endif  // _WIN32
+
 inline CtxPtr make_client_ctx(const TlsConfig& cfg) {
     ensure_openssl_initialized();
     CtxPtr ctx(SSL_CTX_new(TLS_client_method()));
@@ -861,7 +1052,8 @@ inline CtxPtr make_client_ctx(const TlsConfig& cfg) {
 
     // The server is verified unless the caller opts out explicitly. A
     // missing CA used to switch verification off silently (NKX-AUD-012);
-    // it now means OpenSSL's default trust store, as documented.
+    // it now means the default trust store, as documented: OpenSSL's, and
+    // on Windows also the system's (Review TLS-8).
     if (cfg.insecure_skip_verify) {
         if (cfg.ca_pem_path) {
             throw std::runtime_error(
@@ -875,8 +1067,13 @@ inline CtxPtr make_client_ctx(const TlsConfig& cfg) {
                                               nullptr) != 1) {
                 throw std::runtime_error(openssl_last_error("load client CA bundle"));
             }
-        } else if (SSL_CTX_set_default_verify_paths(ctx.get()) != 1) {
-            throw std::runtime_error(openssl_last_error("load the default trust store"));
+        } else {
+            if (SSL_CTX_set_default_verify_paths(ctx.get()) != 1) {
+                throw std::runtime_error(openssl_last_error("load the default trust store"));
+            }
+#ifdef _WIN32
+            add_windows_system_roots(SSL_CTX_get_cert_store(ctx.get()));
+#endif
         }
         SSL_CTX_set_verify(ctx.get(), SSL_VERIFY_PEER, nullptr);
         SSL_CTX_set_verify_depth(ctx.get(), 4);

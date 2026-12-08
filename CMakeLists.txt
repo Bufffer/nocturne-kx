@@ -326,9 +326,13 @@ if(NOT BUILD_FUZZER)
         target_link_libraries(nocturne-kx ws2_32)
     endif()
 
-    # tls-send / tls-recv subcommands use src/tcp_tls_transport.hpp.
+    # tls-send / tls-recv subcommands use src/tcp_tls_transport.hpp, which
+    # on Windows also reads the system ROOT store (CryptoAPI, crypt32).
     if(ENABLE_TLS_TRANSPORT)
         target_link_libraries(nocturne-kx OpenSSL::SSL OpenSSL::Crypto)
+        if(WIN32)
+            target_link_libraries(nocturne-kx crypt32)
+        endif()
     endif()
 
     if(ENABLE_PQC)
@@ -606,7 +610,7 @@ if(BUILD_TESTS)
                 ${CMAKE_CURRENT_SOURCE_DIR}/src
             )
             if(WIN32)
-                target_link_libraries(tcp-tls-transport-test PRIVATE Ws2_32)
+                target_link_libraries(tcp-tls-transport-test PRIVATE Ws2_32 crypt32)
             endif()
             add_test(NAME tcp-tls-transport-test COMMAND tcp-tls-transport-test)
         endif()
