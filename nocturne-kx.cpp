@@ -374,6 +374,24 @@ Notes:
 }
 
 #if !defined(NOCTURNE_FUZZER_BUILD) && !defined(NOCTURNE_UNIT_TEST)
+// Runs a callable when it goes out of scope, on every path out. main() uses
+// it to wipe each buffer that holds secret key material (Review CLI-1 /
+// XC-2, NKX-AUD-017(d)); a stopgap until the project-wide secret type
+// replaces those buffers.
+template <class F>
+class ScopeExit {
+  public:
+    explicit ScopeExit(F f) noexcept : f_{std::move(f)} {}
+    ~ScopeExit() { f_(); }
+    ScopeExit(const ScopeExit&)            = delete;
+    ScopeExit& operator=(const ScopeExit&) = delete;
+
+  private:
+    F f_;
+};
+
+static void wipe_secret(std::span<std::uint8_t> s) noexcept { sodium_memzero(s.data(), s.size()); }
+
 int main(int argc, char** argv) {
     try {
         nocturne::check_sodium();
@@ -610,8 +628,11 @@ int main(int argc, char** argv) {
             // Optional PQC signer: --pqc-sign-key + --pqc-sig-type. Reads the
             // raw secret-key file and prepares a PqcSignerConfig that
             // encrypt_packet / encrypt_packet_kem will use to populate the
-            // FLAG_HAS_PQC_SIG block.
+            // FLAG_HAS_PQC_SIG block. The key is wiped on every way out.
             std::optional<nocturne::PqcSignerConfig> pqc_signer_cfg;
+            const ScopeExit wipe_pqc_sk{[&]() noexcept {
+                if (pqc_signer_cfg) wipe_secret(pqc_signer_cfg->secret_key);
+            }};
             if (!pqc_sign_key_path.empty() || !pqc_sign_pk_path.empty() || !pqc_sig_str.empty()) {
                 if (pqc_sign_key_path.empty() || pqc_sign_pk_path.empty() || pqc_sig_str.empty()) {
                     std::cerr << "ERR: --pqc-sign-key, --pqc-sign-pk and --pqc-sig-type must all be set\n";
@@ -619,6 +640,8 @@ int main(int argc, char** argv) {
                 }
                 const auto st = sig_str_to_type(pqc_sig_str);
                 auto sk_bytes = read_all(pqc_sign_key_path, MAX_KEY_FILE_SIZE);
+                // Until it is moved into the config, which wipe_pqc_sk covers.
+                const ScopeExit wipe_sk_bytes{[&]() noexcept { wipe_secret(sk_bytes); }};
                 auto scheme = nocturne::pqc::SignatureFactory{}.create(st);
                 if (sk_bytes.size() != scheme->secret_key_size()) {
                     std::cerr << "ERR: --pqc-sign-key size mismatch (expected "
@@ -701,7 +724,9 @@ int main(int argc, char** argv) {
                 else throw std::runtime_error("unknown arg: " + a);
             }
             if (rxpk.empty() || rxsk.empty() || in.empty() || out.empty()) throw std::runtime_error("missing required args");
-            auto rxpk_b = read_all(rxpk, MAX_KEY_FILE_SIZE); auto rxsk_b = read_all(rxsk, MAX_KEY_FILE_SIZE);
+            auto rxpk_b = read_all(rxpk, MAX_KEY_FILE_SIZE);
+            auto rxsk_b = read_all(rxsk, MAX_KEY_FILE_SIZE);
+            const ScopeExit wipe_rxsk_b{[&]() noexcept { wipe_secret(rxsk_b); }};
 
             std::optional<std::array<uint8_t, crypto_sign_PUBLICKEYBYTES>> expectpk_arr = std::nullopt;
             if (!expectpk_path.empty()) {
@@ -760,6 +785,7 @@ int main(int argc, char** argv) {
                 if (rxsk_b.size()!=crypto_kx_SECRETKEYBYTES) throw std::runtime_error("X25519 receiver sk size mismatch");
                 std::array<uint8_t, crypto_kx_PUBLICKEYBYTES> rxpk_arr{};
                 std::array<uint8_t, crypto_kx_SECRETKEYBYTES> rxsk_arr{};
+                const ScopeExit wipe_rxsk_arr{[&]() noexcept { wipe_secret(rxsk_arr); }};
                 std::memcpy(rxpk_arr.data(), rxpk_b.data(), rxpk_arr.size());
                 std::memcpy(rxsk_arr.data(), rxsk_b.data(), rxsk_arr.size());
                 pt = cli_unwrap(nocturne::decrypt_packet(rxpk_arr, rxsk_arr, pkt, dec_opts));
