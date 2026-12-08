@@ -40,7 +40,7 @@ nocturne-kx encrypt \
 | `--kem`               | `x25519`| KEM algorithm. See [KEM modes](../pqc/kem). |
 | `--sign-hsm-uri`      | unset   | URI selecting an Ed25519 signer. `file://` reads a raw or `NCHSM2` SK file (an `NCHSM2` file takes its passphrase from `--hsm-pass-file` or `NOCTURNE_HSM_PASSPHRASE`); `hsm://` drives `PKCS11HSM`. |
 | `--aad`               | empty   | Associated authenticated data, covered by the AEAD tag. |
-| `--rotation-id`       | `0`     | Key-rotation counter. Receiver enforces `--min-rotation` floor. |
+| `--rotation-id`       | `0`     | Sender-chosen epoch number, authenticated with the packet. The receiver can floor it with `--min-rotation`. It does not identify a key. |
 | `--ratchet`           | off     | X25519 mode only (ignored with a warning for `--kem hybrid` / `mlkem`). Mixes a second ephemeral DH share into the AEAD key. It gives **no forward secrecy**: that DH is with the receiver's same long-term key, so whoever gets the receiver's secret key can still decrypt every recorded packet (NKX-AUD-007). Adds 32 B and extra X25519 work per packet. |
 | `--pqc-sign-key`      | unset   | Path to a PQ signer SK file (matches `--pqc-sig-type`'s SK size). |
 | `--pqc-sign-pk`       | unset   | Matching PQ signer PK file. Required with `--pqc-sign-key`; its key id is bound into the packet, and a PK that does not match the SK is refused (`SignerBindingMismatch`). |
@@ -91,19 +91,24 @@ nocturne-kx encrypt \
 
 ## What gets written
 
-A serialised v3 packet, see [wire format](../guide/wire-format) for
-the field-by-field breakdown. Size is deterministic from the flags:
+A serialised v4 packet, see [wire format](../guide/wire-format) for
+the field-by-field breakdown. Size is deterministic from the flags;
+`n` is the plaintext plus `--aad` length:
 
-| Mode | Approximate size |
-|------|------------------|
-| Classical, unsigned | header + plaintext + 16 B tag (78 + n bytes) |
-| Hybrid, unsigned    | header + 1600 B KEM ct + plaintext + 16 B tag (~1.7 KiB + n) |
-| Hybrid, hybrid sig  | hybrid + 4691 B signature (~6.4 KiB + n) |
+| Mode | Size |
+|------|------|
+| Classical, unsigned | 94 + n bytes (70 B header, two 4 B lengths, 16 B tag) |
+| Classical, `--sign-hsm-uri` | 190 + n (adds the 32 B signer key and the 64 B signature) |
+| Hybrid, unsigned    | 1700 + n (adds the 5 B KEM prefix and the 1601 B KEM ciphertext) |
+| ML-KEM-1024, unsigned | 1667 + n (1568 B KEM ciphertext) |
+| Hybrid, hybrid sig  | 6428 + n (adds the 32 B signer key id and the 5 B prefix + 4691 B signature) |
+
+`--ratchet` adds 32 B.
 
 ## Exit codes
 
 | Code | Meaning |
 |------|---------|
 | 0    | Packet written successfully.                            |
-| 1    | Bad flag value, missing file, or HSM URI error.         |
-| 2    | Cryptographic failure (KEM, AEAD, or HSM-side).         |
+| 1    | Unknown or missing flag, missing `--rx-pk` / `--in` file, HSM URI or HSM set-up error, inconsistent `--pqc-sign-*` flags. |
+| 2    | Everything else: bad `--kem` value, key-size mismatch, missing replay DB or MAC key, cryptographic failures. |

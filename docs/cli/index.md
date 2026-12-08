@@ -5,9 +5,11 @@ description: Every Nocturne-KX subcommand, flag, and exit code. Stable across th
 
 # CLI reference
 
-`nocturne-kx` is a single static binary. Every subcommand is
-hand-written; there's no plugin loader, no dynamic dispatch, no
-runtime configuration file. All state lives in the flags.
+`nocturne-kx` is a single binary, dynamically linked against
+libsodium, the C++ runtime and (when enabled) OpenSSL and a shared
+liboqs. Every subcommand is hand-written, runs once and exits; there's
+no plugin loader, no daemon, no runtime configuration file. All state
+lives in the flags and the files they name.
 
 ## Synopsis
 
@@ -15,8 +17,13 @@ runtime configuration file. All state lives in the flags.
 nocturne-kx <subcommand> [<args>...] [<global-options>...]
 ```
 
-Global options can appear anywhere on the line; they're filtered out
-in a prescan before subcommand dispatch.
+Put global options **after** the subcommand name. A prescan removes
+them, but `encrypt`, `decrypt`, `replay-db-init`, `tls-send` and
+`tls-recv` then parse the command line from the word after the
+subcommand, so a global option placed before it breaks them (for
+example `ERROR: unknown argument: ./a.jsonl`). `gen-signer`,
+`audit-verify` and `memory-stats` reject global options in any
+position.
 
 ## Subcommands
 
@@ -28,12 +35,12 @@ in a prescan before subcommand dispatch.
 | [`decrypt`](./decrypt)           | Decrypt a Nocturne packet back to plaintext.             |
 | [`tls-send` / `tls-recv`](./tls) | Carry one packet over TLS 1.3.                            |
 | [`audit-verify`](./audit-verify) | Verify the BLAKE2b chain of an audit log.                |
-| `self-test`         | Run libsodium + KEM + signer sanity checks.                          |
-| `security-check`    | Inspect file permissions, env vars, entropy.                          |
-| `audit-log`         | Print the audit log header + last N records.                         |
+| `self-test`         | Classical path only: X25519/Ed25519 keygen, key derivation, one X25519 packet round trip, an Ed25519 signature, a replay-DB store/read. No ML-KEM, ML-DSA, HSM or TLS. Writes two scratch files to the current directory. |
+| `security-check`    | libsodium version, a non-zero RNG check (not a quality test), permissions of `receiver_x25519_sk.bin` / `sender_ed25519_sk.bin` in the current directory, and which HSM variables are set. |
+| `audit-log`         | Prints a fixed list of features, warnings and recommendations. Reads no log (see `audit-verify`). |
 | `replay-db-init`    | Create an empty replay DB (required once before `--replay-db`).     |
 | `memory-stats`      | Print secure-memory allocator statistics.                            |
-| `hs-demo`           | SIGMA handshake demo over `MemoryTransport`.                          |
+| `hs-demo`           | SIGMA-I style handshake between two in-memory parties.               |
 | `dr-demo`           | Double-ratchet encrypt/decrypt over `MemoryTransport`.               |
 
 ## Global options
@@ -67,8 +74,11 @@ passphrase files up to 4 KiB.
 | Code | Meaning                                                       |
 |------|---------------------------------------------------------------|
 | 0    | Success.                                                      |
-| 1    | Usage error (bad flag, missing file).                          |
-| 2    | Typed cryptographic / policy failure (auth fail, replay, etc.).|
+| 1    | Some usage errors: no or unknown subcommand (usage is printed), `encrypt` flag errors and missing `--rx-pk` / `--in` files, HSM URI errors, `gen-signer` / `audit-verify` unknown flags, `memory-stats` with extra arguments. |
+| 2    | Every other failure: typed cryptographic / policy errors (`ERR: <Name>: <message>`), `decrypt`, `tls-*` and `replay-db-init` usage errors, bad `--kem` / `--sig-type` values, missing files, replay DB errors. |
+| 3    | `audit-verify`: the chain did not verify.                     |
+
+Each subcommand page lists its own codes.
 
 The "replay" string in `stderr` is grep-stable for CI assertions. The
 `[pqc]` and `[hsm]` CI suites both rely on it.
@@ -85,36 +95,54 @@ The "replay" string in `stderr` is grep-stable for CI assertions. The
 
 ## Error code reference
 
-These are the typed `ErrorCode` values from `src/core/error.hpp`. The integer values are stable across the 4.x line and used by SIEM connectors.
+These are the typed `ErrorCode` values from `src/core/error.hpp` that the
+packet code returns. The CLI prints the name (`ERR: <Name>: <message>`);
+the integer is carried in `nocturne::Error` for library callers.
 
 | Code | Name | Meaning |
 |------|------|---------|
-| 1 | `Unknown` | Unclassified error. |
-| 2 | `AeadEncryptFailed` | XChaCha20-Poly1305 encryption failed (libsodium returned non-zero). |
-| 3 | `AeadAuthFailed` | Poly1305 tag mismatch on decrypt: tampered ciphertext or wrong key. |
-| 4 | `KemEncapFailed` | KEM encapsulation failed. |
-| 5 | `KemDecapFailed` | KEM decapsulation failed: wrong secret key or corrupted ciphertext. |
-| 6 | `SignFailed` | Signing operation failed. |
-| 7 | `SignatureVerifyFailed` | Signature verification failed: wrong signer key or tampered packet head. |
-| 8 | `ReplayDetected` | Replay database rejected the packet counter. |
-| 9 | `PacketFieldOversized` | A wire field exceeded its maximum size cap. |
-| 10 | `PacketVersionMismatch` | Packet `ver` byte does not match supported version. |
-| 11 | `KemTypeUnknown` | Unknown or unsupported KEM type byte in packet flags. |
-| 12 | `HsmError` | HSM operation failed (see stderr for PKCS#11 error detail). |
-| 13 | `IoError` | File read/write failed. |
-| 14 | `KeyDerivationFailed` | HKDF failed. |
+| 100 | `AeadAuthFailed` | Poly1305 tag mismatch on decrypt: tampered packet or wrong key. |
+| 101 | `AeadKeyDerivationFailed` | The keyed-BLAKE2b key derivation failed. |
+| 102 | `KeyAgreementFailed` | X25519 failed (for example a low-order public key). |
+| 200 | `PacketTruncated` | Input ended in the middle of a field. |
+| 201 | `PacketUnknownVersion` | Version byte is not 4. |
+| 202 | `PacketFieldOversized` | A length field exceeds its cap. |
+| 203 | `PacketTrailingBytes` | Bytes left after the last field. |
+| 204 | `PacketFlagInconsistent` | Unknown flag bit, or a flag without its field. |
+| 300 | `SignatureMissing` | A signer is pinned but the packet lacks that signature. |
+| 301 | `SignatureVerifyFailed` | The signature does not verify under the pinned key. |
+| 302 | `SignatureTypeMismatch` | The packet's PQC signature type differs from `--pqc-sig-type`. |
+| 303 | `SignatureKeySizeMismatch` | A signing or pinned key has the wrong size. |
+| 304 | `SignatureKeygenFailed` | The PQC signing backend failed. |
+| 305 | `SignerBindingMismatch` | The packet is bound to another signer, or (at encrypt) a signer's public key does not match its secret key. |
+| 400 | `KemEncapsulateFailed` | KEM encapsulation failed. |
+| 401 | `KemDecapsulateFailed` | KEM decapsulation failed. |
+| 403 | `KemSizeMismatch` | Key or ciphertext size does not match the KEM mode. |
+| 404 | `KemTypeUnknown` | KEM type not compiled into this build. |
+| 500 | `ReplayDetected` | The counter is not above the last one accepted for this signer. |
+| 505 | `ReplaySenderUnauthenticated` | `--replay-db` without a pinned signer. |
+| 600 | `RotationStale` | `rotation_id` below `--min-rotation`. |
+| 901 | `HsmUnhealthy` | The signer reports itself unhealthy. |
+| 902 | `HsmKeyNotFound` | The signer has no public key to bind into the packet. |
+| 1003 | `Internal` | libsodium reported an unexpected failure. |
+
+`error.hpp` defines further codes (for example `RateLimited`,
+`CounterRegression`, `ReplayDbCorrupt`, the `Audit*` and most `Hsm*`
+codes) that no code path returns today. Replay-DB, file and HSM set-up
+failures reach the CLI as plain messages (`ERR: <message>` or
+`HSM ERROR: <message>`).
 
 ## Quick troubleshooting
 
 | Symptom | Likely cause | Fix |
 |---------|-------------|-----|
 | `AeadAuthFailed` | Wrong `--rx-sk` or packet tampered | Verify key pair matches; check packet integrity |
-| `ReplayDetected` | Packet already processed | Expected on replay; if unexpected, check sender retry logic |
+| `ReplayDetected` | Packet already processed | Expected on replay; if unexpected, check that the sender uses its own replay DB |
 | `SignatureVerifyFailed` | Wrong `--expect-pqc-signer` key | Ensure sender's public key is current |
-| `KemDecapFailed` | Wrong `--rx-sk` for hybrid packet | Confirm secret key matches the receiver pk the sender encrypted to |
+| `KemDecapsulateFailed` | Wrong `--rx-sk` for hybrid packet | Confirm secret key matches the receiver pk the sender encrypted to |
 | `PacketFieldOversized` | Corrupt or truncated packet | Re-receive the packet; check transport |
-| `HsmError` | Wrong PIN or library path | Check `PKCS11_LIB`, `NOCTURNE_HSM_PIN`, run `pkcs11-tool --test` |
-| `exit 1` (usage) | Missing required flag | Check `--help` output for the subcommand |
+| `HSM ERROR: ...` | Wrong PIN, library path or token label | Check `PKCS11_LIB`, `NOCTURNE_HSM_PIN`, run `pkcs11-tool --test` |
+| `exit 1` (usage) | Missing required flag | Run `nocturne-kx` without arguments to print the usage text |
 
 ## Stability promise
 

@@ -7,7 +7,7 @@ description: Generate a Nocturne-KX receiver KEM keypair (X25519, hybrid, or pur
 
 Generate the keypair the *receiver* of a Nocturne packet needs. The
 public key is what the sender pins via `--rx-pk`; the secret key
-must stay on the receiver's box (or in an HSM).
+must stay on the receiver's box. KEM keys cannot live in an HSM.
 
 ## Synopsis
 
@@ -39,7 +39,7 @@ sizes on read.
 # Default classical X25519
 nocturne-kx gen-receiver ./keys
 
-# Hybrid PQC (recommended for production)
+# Hybrid PQC (recommended)
 nocturne-kx gen-receiver ./keys --kem hybrid
 
 # Pure ML-KEM-1024
@@ -52,18 +52,20 @@ nocturne-kx gen-receiver ./keys --kem mlkem
   `0600` on POSIX, and on Windows a protected ACL that grants only the
   current user. It is written to a temporary file and renamed into place,
   replacing any older file. File systems without permissions (FAT, exFAT,
-  some network shares) cannot enforce either. `security-check` reports
-  world-readable permissions as a warning.
-- For production, generate the keypair on the eventual receiver box
-  and never transfer the secret key, or generate inside an HSM and
-  export only the public key.
-- The `NCHSM2` format wraps a secret key under an Argon2id-derived
-  AEAD; pass its passphrase with `--hsm-pass-file` (or set
-  `NOCTURNE_HSM_PASSPHRASE`) to use it.
+  some network shares) cannot enforce either. `security-check` looks only
+  at `./receiver_x25519_sk.bin` and warns when the group or others can
+  read it.
+- Generate the keypair on the eventual receiver box and never transfer
+  the secret key.
+- Receiver keys are always raw files. The passphrase-protected `NCHSM2`
+  format is read only for Ed25519 signing keys (`--sign-hsm-uri
+  file://...`, passphrase via `--hsm-pass-file` or
+  `NOCTURNE_HSM_PASSPHRASE`), and nothing in the toolkit writes it.
 
 ## Exit codes
 
 | Code | Meaning |
 |------|---------|
 | 0    | Both files written.                                   |
-| 1    | Bad `--kem` value, missing `&lt;outdir&gt;`, or filesystem error. |
+| 1    | Missing `<outdir>` (usage is printed).                |
+| 2    | Bad `--kem` value, unknown argument, or filesystem error. |

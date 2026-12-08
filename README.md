@@ -65,7 +65,7 @@ cmake -B build \
 cmake --build build -j
 ```
 
-The binary lands at `build/nocturne-kx`. Run `./build/nocturne-kx self-test` before doing anything else — it checks that libsodium and liboqs both initialise correctly.
+The binary lands at `build/nocturne-kx`. Run `./build/nocturne-kx self-test` before doing anything else. It checks only the classical path (X25519 and Ed25519 key generation, key derivation, one X25519 packet round trip, an Ed25519 signature, a replay-DB store/read) and writes two scratch files to the current directory; it does not touch liboqs, HSMs or TLS. The hybrid round trip below is the first test of ML-KEM and ML-DSA.
 
 
 ## CLI quickstart

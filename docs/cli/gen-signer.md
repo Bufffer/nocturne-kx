@@ -46,17 +46,20 @@ nocturne-kx gen-signer ./keys --sig-type hybrid
 
 ## HSM-backed signing
 
-`gen-signer` produces software-resident keys. For HSM-backed Ed25519,
-use the HSM's own key-generation interface (e.g. `pkcs11-tool` or
-`KeyRotationManager::generate_initial_key`) and reference the result
-via `hsm://token:label` in `encrypt --sign-hsm-uri`.
+`gen-signer` writes raw key files with your default file permissions
+(NKX-AUD-017); run `chmod 600` on the secret key. For HSM-backed
+Ed25519, create the key with the token's own tools (the library's
+`nocturne::hsm::PKCS11HSM::generate_key` also works; the CLI has no
+command for it) and reference it via `hsm://token:label` in
+`encrypt --sign-hsm-uri`.
 
-PQ signatures (`--pqc-sig-type hybrid|mldsa`) are software-only, no
-HSM hardware ships ML-DSA-87 at scale yet.
+PQ signatures (`--pqc-sig-type hybrid|mldsa`) are software-only: the
+CLI reads PQC signing keys from files.
 
 ## Exit codes
 
 | Code | Meaning |
 |------|---------|
 | 0    | Both files written.                                   |
-| 1    | Bad `--sig-type` value, missing `&lt;outdir&gt;`, or filesystem error. |
+| 1    | Missing `<outdir>` (usage is printed) or unknown argument. |
+| 2    | Bad `--sig-type` value or filesystem error.           |
