@@ -151,3 +151,41 @@ TEST_CASE("SecretBytes: adopts a buffer; a move leaves the source empty", "[secr
     CHECK(z.size() == 16);
     CHECK(all_zero(z));
 }
+
+// ---------------------------------------------------------------------------
+// Classical key pairs (core/types.hpp)
+// ---------------------------------------------------------------------------
+
+static_assert(kMoveOnlyNoThrow<nocturne::X25519KeyPair>);
+static_assert(kMoveOnlyNoThrow<nocturne::Ed25519KeyPair>);
+// The public halves stay plain, cheap values.
+static_assert(std::is_trivially_copyable_v<decltype(nocturne::X25519KeyPair::pk)>);
+static_assert(std::is_trivially_copyable_v<decltype(nocturne::Ed25519KeyPair::pk)>);
+
+TEST_CASE("Classical key pairs: a move wipes the source's secret key", "[secret][keys]") {
+    init_sodium();
+
+    SECTION("X25519") {
+        auto kp = nocturne::gen_x25519();
+        const auto pk = kp.pk;
+        const Bytes sk = bytes_of(kp.sk);
+        nocturne::X25519KeyPair moved{std::move(kp)};
+        CHECK(all_zero(kp.sk));
+        CHECK(bytes_of(moved.sk) == sk);
+        std::array<std::uint8_t, crypto_kx_PUBLICKEYBYTES> derived{};
+        REQUIRE(crypto_scalarmult_base(derived.data(), moved.sk.data()) == 0);
+        CHECK(derived == pk);
+    }
+    SECTION("Ed25519") {
+        auto kp = nocturne::gen_ed25519();
+        const auto pk = kp.pk;
+        const Bytes sk = bytes_of(kp.sk);
+        nocturne::Ed25519KeyPair moved;
+        moved = std::move(kp);
+        CHECK(all_zero(kp.sk));
+        CHECK(bytes_of(moved.sk) == sk);
+        std::array<std::uint8_t, crypto_sign_PUBLICKEYBYTES> derived{};
+        REQUIRE(crypto_sign_ed25519_sk_to_pk(derived.data(), moved.sk.data()) == 0);
+        CHECK(derived == pk);
+    }
+}

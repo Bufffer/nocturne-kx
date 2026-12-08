@@ -14,11 +14,13 @@
 #pragma once
 
 #include "byte_span.hpp"
+#include "secret.hpp"
 
 #include <array>
 #include <cstddef>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <utility>
 
 #include <sodium.h>
@@ -31,27 +33,34 @@ namespace nocturne {
 
 /// @brief X25519 (Curve25519 ECDH) key pair, 32-byte pk / 32-byte sk.
 ///
-/// Backing storage is `std::array` so the size is encoded in the type
-/// and `sizeof(X25519KeyPair)` is a compile-time constant. Fields are
-/// public for ergonomic structured-binding access; treat the type as a
-/// value-semantic record. Secret keys are NOT auto-zeroed on
-/// destruction — call sites that hold long-lived sks must wrap them in
-/// `memory_protection::SecureMemory` or call
-/// `side_channel::secure_zero_memory` explicitly before drop.
+/// Sizes are encoded in the types, so `sizeof(X25519KeyPair)` is a
+/// compile-time constant. Fields are public for structured-binding access.
+/// The public key is a plain `std::array`, cheap to copy. The secret key is
+/// a @ref Secret: wiped on destruction and never copied implicitly, which
+/// makes the key pair move-only (a move wipes the source's secret key). It
+/// converts to `const std::array&`, so the primitives take `kp.sk` by
+/// reference.
 struct X25519KeyPair {
     std::array<std::uint8_t, crypto_kx_PUBLICKEYBYTES> pk{};
-    std::array<std::uint8_t, crypto_kx_SECRETKEYBYTES> sk{};
+    Secret<crypto_kx_SECRETKEYBYTES>                    sk;
 };
+static_assert(!std::is_copy_constructible_v<X25519KeyPair>);
+static_assert(std::is_nothrow_move_constructible_v<X25519KeyPair>);
+static_assert(std::is_nothrow_move_assignable_v<X25519KeyPair>);
 
 /// @brief Ed25519 (signature) key pair, 32-byte pk / 64-byte sk.
 ///
 /// libsodium's Ed25519 SK is 64 bytes because it includes the public
 /// key concatenated to the seed half — keeping that layout because
-/// `crypto_sign_detached` expects it.
+/// `crypto_sign_detached` expects it. Same ownership rules as
+/// @ref X25519KeyPair.
 struct Ed25519KeyPair {
     std::array<std::uint8_t, crypto_sign_PUBLICKEYBYTES> pk{};
-    std::array<std::uint8_t, crypto_sign_SECRETKEYBYTES> sk{};
+    Secret<crypto_sign_SECRETKEYBYTES>                    sk;
 };
+static_assert(!std::is_copy_constructible_v<Ed25519KeyPair>);
+static_assert(std::is_nothrow_move_constructible_v<Ed25519KeyPair>);
+static_assert(std::is_nothrow_move_assignable_v<Ed25519KeyPair>);
 
 // -----------------------------------------------------------------------
 // Exception hierarchy
