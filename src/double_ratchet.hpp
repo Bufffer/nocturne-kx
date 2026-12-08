@@ -1,21 +1,25 @@
 #pragma once
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <deque>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <queue>
 #include <string>
+#include <type_traits>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <stdexcept>
 #include <sodium.h>
+
+#include "core/secret.hpp"
 
 namespace nocturne {
 
@@ -53,6 +57,10 @@ namespace nocturne {
  *     rejected.
  *   - All secret material is wiped (sodium_memzero) when it goes out of
  *     scope, including every transient copy.
+ *   - Session objects are move-only: a copy would fork the session (two
+ *     states encrypting with the same message keys). Moves never throw, so
+ *     std::vector moves sessions on reallocation instead of copying them,
+ *     and a moved-from session is wiped and uninitialized.
  *
  * Roles: the initiator must know the responder's ratchet public key (e.g.
  * from the authenticated handshake). The responder cannot send until it has
@@ -185,23 +193,33 @@ inline std::vector<std::uint8_t> build_ad(const std::vector<std::uint8_t>& ad,
 
 } // namespace dr
 
-/// A stored message key for a message that has not arrived yet.
+/// A stored message key for a message that has not arrived yet. Move-only:
+/// the key is a Secret, wiped on destruction and when moved from.
 struct SkippedMessageKey {
     dr::Pub dh_public_key{};
     std::uint32_t message_number{0};
-    dr::Key message_key{};
+    Secret<dr::KEY_BYTES> message_key;
 
     SkippedMessageKey() = default;
-    SkippedMessageKey(const dr::Pub& dh, std::uint32_t n, const dr::Key& mk)
+    SkippedMessageKey(const dr::Pub& dh, std::uint32_t n, const dr::Key& mk) noexcept
         : dh_public_key(dh), message_number(n), message_key(mk) {}
-    SkippedMessageKey(const SkippedMessageKey&) = default;
-    SkippedMessageKey& operator=(const SkippedMessageKey&) = default;
-    SkippedMessageKey(SkippedMessageKey&&) noexcept = default;
-    SkippedMessageKey& operator=(SkippedMessageKey&&) noexcept = default;
-    ~SkippedMessageKey() { sodium_memzero(message_key.data(), message_key.size()); }
+
+    /// The deliberate copy (RatchetState::clone).
+    [[nodiscard]] SkippedMessageKey clone() const noexcept {
+        return SkippedMessageKey(dh_public_key, message_number, message_key);
+    }
 };
+static_assert(!std::is_copy_constructible_v<SkippedMessageKey>);
+static_assert(std::is_nothrow_move_constructible_v<SkippedMessageKey>);
+static_assert(std::is_nothrow_move_assignable_v<SkippedMessageKey>);
 
 /// Complete Double Ratchet session state. Secrets are wiped on destruction.
+///
+/// Move-only: a copy would fork the session. clone() is the deliberate deep
+/// copy (decrypt_message works on one). A move leaves the source exactly
+/// like a default-constructed state: no key bytes, no skipped keys, not
+/// initialized, so a moved-from session can never encrypt under a zeroed,
+/// publicly derivable chain key.
 struct RatchetState {
     // DHs — our current ratchet key pair
     dr::Key dh_private_key{};
@@ -219,17 +237,25 @@ struct RatchetState {
     std::uint32_t recv_message_count{0};  // Nr
     std::uint32_t prev_send_count{0};     // PN
 
-    // Oldest first; bounded by dr::MAX_SKIPPED_KEYS.
-    std::deque<SkippedMessageKey> skipped_message_keys;
+    // Oldest first; bounded by dr::MAX_SKIPPED_KEYS. A std::vector, not a
+    // std::deque: its move constructor is noexcept on every standard library.
+    std::vector<SkippedMessageKey> skipped_message_keys;
 
     bool is_initialized{false};
 
     RatchetState() = default;
-    RatchetState(const RatchetState&) = default;
-    RatchetState& operator=(const RatchetState&) = default;
-    RatchetState(RatchetState&&) = default;
-    RatchetState& operator=(RatchetState&&) = default;
+    RatchetState(const RatchetState&) = delete;
+    RatchetState& operator=(const RatchetState&) = delete;
+    RatchetState(RatchetState&& other) noexcept { swap_with(other); }
+    RatchetState& operator=(RatchetState&& other) noexcept {
+        RatchetState taken{std::move(other)};
+        swap_with(taken);  // `taken` now holds our old state and wipes it on scope exit.
+        return *this;
+    }
     ~RatchetState() { wipe(); }
+
+    /// Deep copy, secrets included.
+    [[nodiscard]] RatchetState clone() const;
 
     void wipe() noexcept {
         sodium_memzero(dh_private_key.data(), dh_private_key.size());
@@ -238,7 +264,14 @@ struct RatchetState {
         sodium_memzero(recv_chain_key.data(), recv_chain_key.size());
         skipped_message_keys.clear();  // element destructors wipe each key
     }
+
+private:
+    /// Exchanges every member. Keep in sync with the member list and clone().
+    void swap_with(RatchetState& other) noexcept;
 };
+static_assert(!std::is_copy_constructible_v<RatchetState>);
+static_assert(std::is_nothrow_move_constructible_v<RatchetState>);
+static_assert(std::is_nothrow_move_assignable_v<RatchetState>);
 
 struct RatchetMessage {
     std::array<uint8_t, crypto_kx_PUBLICKEYBYTES> dh_public_key{};
@@ -248,15 +281,15 @@ struct RatchetMessage {
     std::array<uint8_t, crypto_aead_xchacha20poly1305_ietf_NPUBBYTES> nonce{};
 };
 
-/// X25519 ratchet key pair; the secret is wiped on destruction.
+/// X25519 ratchet key pair. Move-only: the secret is a Secret, wiped on
+/// destruction and when moved from.
 struct RatchetKeyPair {
     dr::Pub pk{};
-    dr::Key sk{};
-    RatchetKeyPair() = default;
-    RatchetKeyPair(const RatchetKeyPair&) = default;
-    RatchetKeyPair& operator=(const RatchetKeyPair&) = default;
-    ~RatchetKeyPair() { sodium_memzero(sk.data(), sk.size()); }
+    Secret<dr::KEY_BYTES> sk;
 };
+static_assert(!std::is_copy_constructible_v<RatchetKeyPair>);
+static_assert(std::is_nothrow_move_constructible_v<RatchetKeyPair>);
+static_assert(std::is_nothrow_move_assignable_v<RatchetKeyPair>);
 
 class DoubleRatchet {
 public:
@@ -275,13 +308,15 @@ public:
     static DoubleRatchet responder(const SharedSecret& shared_secret,
                                    const RatchetKeyPair& own_ratchet_keypair);
 
-    /// Restore from a previously exported state (for persistence).
-    explicit DoubleRatchet(const RatchetState& state);
+    /// Restore from a previously exported state (for persistence). Takes
+    /// the state over; @p state is left wiped.
+    explicit DoubleRatchet(RatchetState&& state) noexcept;
 
-    DoubleRatchet(const DoubleRatchet&) = default;
-    DoubleRatchet& operator=(const DoubleRatchet&) = default;
-    DoubleRatchet(DoubleRatchet&&) = default;
-    DoubleRatchet& operator=(DoubleRatchet&&) = default;
+    // Move-only (see RatchetState). A moved-from session is uninitialized.
+    DoubleRatchet(const DoubleRatchet&) = delete;
+    DoubleRatchet& operator=(const DoubleRatchet&) = delete;
+    DoubleRatchet(DoubleRatchet&&) noexcept = default;
+    DoubleRatchet& operator=(DoubleRatchet&&) noexcept = default;
     ~DoubleRatchet() = default;  // RatchetState wipes itself
 
     /// Encrypt; @p associated_data must match on the receiving side.
@@ -296,8 +331,12 @@ public:
                                          const std::vector<uint8_t>& associated_data = {});
 
     // State management
-    RatchetState get_state() const;
-    void set_state(const RatchetState& state);
+    /// The live state, by reference: no copy of the secrets. Valid until
+    /// this session is modified or destroyed; get_state().clone() makes a
+    /// snapshot.
+    const RatchetState& get_state() const noexcept;
+    /// Replace the state; @p state is left wiped.
+    void set_state(RatchetState&& state) noexcept;
 
     /// Our current ratchet public key (DHs).
     std::array<uint8_t, crypto_kx_PUBLICKEYBYTES> get_public_key() const;
@@ -326,6 +365,49 @@ private:
                                           const RatchetMessage& message,
                                           const std::vector<uint8_t>& associated_data);
 };
+static_assert(!std::is_copy_constructible_v<DoubleRatchet>);
+static_assert(std::is_nothrow_move_constructible_v<DoubleRatchet>);
+static_assert(std::is_nothrow_move_assignable_v<DoubleRatchet>);
+
+// ===== RatchetState inline implementation =====
+
+inline RatchetState RatchetState::clone() const {
+    RatchetState c;
+    c.dh_private_key = dh_private_key;
+    c.dh_public_key = dh_public_key;
+    c.dh_remote_public_key = dh_remote_public_key;
+    c.root_key = root_key;
+    c.send_chain_key = send_chain_key;
+    c.recv_chain_key = recv_chain_key;
+    c.has_send_chain = has_send_chain;
+    c.has_recv_chain = has_recv_chain;
+    c.send_message_count = send_message_count;
+    c.recv_message_count = recv_message_count;
+    c.prev_send_count = prev_send_count;
+    c.skipped_message_keys.reserve(skipped_message_keys.size());
+    for (const auto& k : skipped_message_keys) {
+        c.skipped_message_keys.push_back(k.clone());
+    }
+    c.is_initialized = is_initialized;
+    return c;
+}
+
+inline void RatchetState::swap_with(RatchetState& other) noexcept {
+    using std::swap;
+    swap(dh_private_key, other.dh_private_key);
+    swap(dh_public_key, other.dh_public_key);
+    swap(dh_remote_public_key, other.dh_remote_public_key);
+    swap(root_key, other.root_key);
+    swap(send_chain_key, other.send_chain_key);
+    swap(recv_chain_key, other.recv_chain_key);
+    swap(has_send_chain, other.has_send_chain);
+    swap(has_recv_chain, other.has_recv_chain);
+    swap(send_message_count, other.send_message_count);
+    swap(recv_message_count, other.recv_message_count);
+    swap(prev_send_count, other.prev_send_count);
+    swap(skipped_message_keys, other.skipped_message_keys);
+    swap(is_initialized, other.is_initialized);
+}
 
 // ===== DoubleRatchet inline implementation =====
 
@@ -387,7 +469,7 @@ inline DoubleRatchet DoubleRatchet::responder(const SharedSecret& shared_secret,
     return r;
 }
 
-inline DoubleRatchet::DoubleRatchet(const RatchetState& state) : state_(state) {}
+inline DoubleRatchet::DoubleRatchet(RatchetState&& state) noexcept : state_(std::move(state)) {}
 
 inline std::array<uint8_t, crypto_kx_PUBLICKEYBYTES> DoubleRatchet::get_public_key() const {
     return state_.dh_public_key;
@@ -402,12 +484,12 @@ inline void DoubleRatchet::reset() {
     state_ = RatchetState{};
 }
 
-inline RatchetState DoubleRatchet::get_state() const {
+inline const RatchetState& DoubleRatchet::get_state() const noexcept {
     return state_;
 }
 
-inline void DoubleRatchet::set_state(const RatchetState& state) {
-    state_ = state;
+inline void DoubleRatchet::set_state(RatchetState&& state) noexcept {
+    state_ = std::move(state);
 }
 
 inline size_t DoubleRatchet::get_skipped_message_count() const {
@@ -450,14 +532,24 @@ inline void DoubleRatchet::skip_message_keys(RatchetState& s, std::uint32_t unti
         throw std::runtime_error("DR: skip requested without a receiving chain");
     }
     const dr::Pub remote = s.dh_remote_public_key.value();
+    auto& store = s.skipped_message_keys;
+    // Evict the oldest keys in one erase rather than one front erase per new
+    // key (each would shift the whole vector). Same result as evicting the
+    // oldest key before every insertion.
+    const auto incoming = static_cast<std::size_t>(until - s.recv_message_count);
+    if (store.size() + incoming > dr::MAX_SKIPPED_KEYS) {
+        const std::size_t excess = store.size() + incoming - dr::MAX_SKIPPED_KEYS;
+        const std::size_t evict = excess < store.size() ? excess : store.size();
+        store.erase(store.begin(), store.begin() + static_cast<std::ptrdiff_t>(evict));
+    }
     dr::Key mk{};
     dr::KeyWiper wipe_mk(mk);
     while (s.recv_message_count < until) {
         dr::kdf_ck(s.recv_chain_key, s.recv_chain_key, mk);
-        if (s.skipped_message_keys.size() >= dr::MAX_SKIPPED_KEYS) {
-            s.skipped_message_keys.pop_front();
+        if (store.size() >= dr::MAX_SKIPPED_KEYS) {  // Only if MAX_SKIP > MAX_SKIPPED_KEYS.
+            store.erase(store.begin());
         }
-        s.skipped_message_keys.emplace_back(remote, s.recv_message_count, mk);
+        store.emplace_back(remote, s.recv_message_count, mk);
         ++s.recv_message_count;
     }
 }
@@ -561,7 +653,7 @@ inline std::vector<uint8_t> DoubleRatchet::decrypt_message(const RatchetMessage&
     }
 
     // 2. Work on a copy; commit only once the AEAD tag verifies.
-    RatchetState s = state_;
+    RatchetState s = state_.clone();
     if (!s.dh_remote_public_key.has_value() || *s.dh_remote_public_key != message.dh_public_key) {
         if (s.has_recv_chain) {
             skip_message_keys(s, message.prev_chain_count);
@@ -676,6 +768,7 @@ inline std::optional<DoubleRatchet> DoubleRatchet::deserialize_state(const std::
             sodium_memcmp(derived.data(), st.dh_public_key.data(), derived.size()) != 0) {
             return std::nullopt;
         }
+        st.skipped_message_keys.reserve(count);
         for (std::uint32_t i = 0; i < count; ++i) {
             SkippedMessageKey e;
             take(e.dh_public_key);
@@ -683,7 +776,7 @@ inline std::optional<DoubleRatchet> DoubleRatchet::deserialize_state(const std::
             take(e.message_key);
             st.skipped_message_keys.push_back(std::move(e));
         }
-        return DoubleRatchet(st);
+        return DoubleRatchet(std::move(st));
     } catch (...) {
         return std::nullopt;
     }
@@ -955,7 +1048,7 @@ RatchetSessionManager::list_sessions() const {
         info.message_count = 0; // tracked at higher layers if needed
         info.last_activity = std::chrono::system_clock::now();
         if (dr) {
-            auto state = dr->get_state();
+            const RatchetState& state = dr->get_state();
             if (state.dh_remote_public_key.has_value()) {
                 info.remote_public_key = *state.dh_remote_public_key;
             } else {
@@ -978,7 +1071,7 @@ RatchetSessionManager::get_session_info(const std::string& session_id) const {
     info.message_count = 0;
     info.last_activity = std::chrono::system_clock::now();
     if (it->second) {
-        auto state = it->second->get_state();
+        const RatchetState& state = it->second->get_state();
         if (state.dh_remote_public_key.has_value()) {
             info.remote_public_key = *state.dh_remote_public_key;
         } else {

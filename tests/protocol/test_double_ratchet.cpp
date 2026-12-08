@@ -118,8 +118,8 @@ TEST_CASE("DR: the two directions use independent chains", "[dr][security]") {
     auto b0 = p.bob.encrypt_message(text("b0"));
     REQUIRE(p.alice.decrypt_message(b0) == text("b0"));
 
-    const auto sa = p.alice.get_state();
-    const auto sb = p.bob.get_state();
+    const auto& sa = p.alice.get_state();
+    const auto& sb = p.bob.get_state();
     // Alice's receiving chain is Bob's sending chain ...
     REQUIRE(sa.recv_chain_key == sb.send_chain_key);
     // ... and no chain key is shared across directions.
@@ -628,6 +628,65 @@ TEST_CASE("DR: randomized lossy, reordering, duplicating network", "[dr][e2e]") 
         REQUIRE(delivered > 1000);
         REQUIRE(duplicates > 0);
         REQUIRE(dropped > 0);
+    }
+}
+
+TEST_CASE("DR: a moved-from session is reset and cannot fork the chain", "[dr][security]") {
+    // NKX-AUD-030: the defaulted move left the source with every key and
+    // is_initialized == true, so the old object could still encrypt, under
+    // the same message key as the new one.
+    init_sodium();
+    auto p = make_peers();
+    REQUIRE(p.bob.decrypt_message(p.alice.encrypt_message(text("a"))) == text("a"));
+
+    DoubleRatchet alice = std::move(p.alice);
+    REQUIRE_FALSE(p.alice.is_initialized());
+    REQUIRE_THROWS_AS(p.alice.encrypt_message(text("fork")), std::runtime_error);
+    REQUIRE(p.bob.decrypt_message(alice.encrypt_message(text("b"))) == text("b"));
+
+    // Move-assignment: the destination's session is replaced, the source reset.
+    auto q = make_peers();
+    alice = std::move(q.alice);
+    REQUIRE_FALSE(q.alice.is_initialized());
+    REQUIRE_THROWS_AS(q.alice.encrypt_message(text("fork")), std::runtime_error);
+    REQUIRE(q.bob.decrypt_message(alice.encrypt_message(text("c"))) == text("c"));
+}
+
+TEST_CASE("DR: sessions keep working while a std::vector reallocates them", "[dr][e2e]") {
+    // Reallocation relocates every session. DoubleRatchet's move is noexcept,
+    // so this moves them; a throwing move would make std::vector copy the
+    // secret state instead (std::move_if_noexcept).
+    init_sodium();
+    std::vector<DoubleRatchet> alices;
+    std::vector<DoubleRatchet> bobs;
+    std::vector<std::vector<RatchetMessage>> early;  // their keys sit in bob's skipped store
+    std::size_t reallocations = 0;
+    for (int i = 0; i < 40; ++i) {
+        const std::string n = std::to_string(i);
+        const auto secret = random_secret();
+        auto bob_kp = DoubleRatchet::generate_keypair();
+        const auto capacity = alices.capacity();
+        alices.push_back(DoubleRatchet::initiator(secret, bob_kp.pk));
+        bobs.push_back(DoubleRatchet::responder(secret, bob_kp));
+        if (alices.capacity() != capacity) ++reallocations;
+
+        DoubleRatchet& a = alices.back();
+        DoubleRatchet& b = bobs.back();
+        std::vector<RatchetMessage> held;
+        held.push_back(a.encrypt_message(text("early0 " + n)));
+        held.push_back(a.encrypt_message(text("early1 " + n)));
+        REQUIRE(b.decrypt_message(a.encrypt_message(text("late " + n))) == text("late " + n));
+        early.push_back(std::move(held));
+    }
+    REQUIRE(reallocations >= 3);
+
+    for (std::size_t i = 0; i < alices.size(); ++i) {
+        const std::string n = std::to_string(i);
+        REQUIRE(bobs[i].get_skipped_message_count() == 2);
+        REQUIRE(bobs[i].decrypt_message(early[i][1]) == text("early1 " + n));
+        REQUIRE(bobs[i].decrypt_message(early[i][0]) == text("early0 " + n));
+        REQUIRE(alices[i].decrypt_message(bobs[i].encrypt_message(text("reply " + n))) == text("reply " + n));
+        REQUIRE(bobs[i].decrypt_message(alices[i].encrypt_message(text("again " + n))) == text("again " + n));
     }
 }
 

@@ -235,3 +235,67 @@ TEST_CASE("Handshake: uses the caller's identity in place and leaves it intact",
     CHECK(bytes_of(i.sk) == i_sk);
     CHECK(bytes_of(r.sk) == r_sk);
 }
+
+// ---------------------------------------------------------------------------
+// Double Ratchet
+// ---------------------------------------------------------------------------
+
+static_assert(kMoveOnlyNoThrow<nocturne::RatchetKeyPair>);
+static_assert(kMoveOnlyNoThrow<nocturne::SkippedMessageKey>);
+static_assert(kMoveOnlyNoThrow<nocturne::RatchetState>);
+static_assert(kMoveOnlyNoThrow<nocturne::DoubleRatchet>);
+
+TEST_CASE("RatchetKeyPair: a move wipes the source's secret key", "[secret][dr]") {
+    init_sodium();
+    auto kp = nocturne::DoubleRatchet::generate_keypair();
+    const Bytes sk = bytes_of(kp.sk);
+    nocturne::RatchetKeyPair moved{std::move(kp)};
+    CHECK(all_zero(kp.sk));
+    CHECK(bytes_of(moved.sk) == sk);
+}
+
+TEST_CASE("RatchetState: a move leaves a fresh state; clone() is a deep copy", "[secret][dr]") {
+    init_sodium();
+    nocturne::DoubleRatchet::SharedSecret secret{};
+    randombytes_buf(secret.data(), secret.size());
+    auto bob_kp = nocturne::DoubleRatchet::generate_keypair();
+    auto alice = nocturne::DoubleRatchet::initiator(secret, bob_kp.pk);
+    auto bob = nocturne::DoubleRatchet::responder(secret, bob_kp);
+    const auto m0 = alice.encrypt_message(Bytes{0});
+    const auto m1 = alice.encrypt_message(Bytes{1});
+    REQUIRE(bob.decrypt_message(alice.encrypt_message(Bytes{2})) == Bytes{2});
+    REQUIRE(bob.get_skipped_message_count() == 2);
+
+    nocturne::RatchetState copy = bob.get_state().clone();
+    CHECK(copy.root_key == bob.get_state().root_key);
+    REQUIRE(copy.skipped_message_keys.size() == 2);
+    CHECK(copy.skipped_message_keys[1].message_key == bob.get_state().skipped_message_keys[1].message_key);
+
+    nocturne::RatchetState moved{std::move(copy)};
+    // The source is now exactly a default-constructed state.
+    CHECK_FALSE(copy.is_initialized);
+    CHECK_FALSE(copy.has_send_chain);
+    CHECK_FALSE(copy.has_recv_chain);
+    CHECK_FALSE(copy.dh_remote_public_key.has_value());
+    CHECK(all_zero(copy.dh_private_key));
+    CHECK(all_zero(copy.root_key));
+    CHECK(all_zero(copy.send_chain_key));
+    CHECK(all_zero(copy.recv_chain_key));
+    CHECK(copy.skipped_message_keys.empty());
+    CHECK(copy.send_message_count == 0);
+    CHECK(copy.recv_message_count == 0);
+    CHECK(copy.prev_send_count == 0);
+
+    // What moved is the whole session: restore it and keep going.
+    nocturne::DoubleRatchet restored{std::move(moved)};
+    CHECK_FALSE(moved.is_initialized);
+    CHECK(restored.serialize_state() == bob.serialize_state());
+    CHECK(restored.decrypt_message(m1) == Bytes{1});
+
+    // set_state() takes the state over as well.
+    nocturne::RatchetState next = restored.get_state().clone();
+    bob.set_state(std::move(next));
+    CHECK_FALSE(next.is_initialized);
+    CHECK(bob.serialize_state() == restored.serialize_state());
+    CHECK(bob.decrypt_message(m0) == Bytes{0});
+}
