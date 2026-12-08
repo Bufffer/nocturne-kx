@@ -4,18 +4,39 @@
  */
 
 #include "kem_interface.hpp"
+#include "../../core/secret.hpp"
 #include "../../core/side_channel.hpp"
 #include <sodium.h>
+#include <utility>
 
 namespace nocturne {
 namespace pqc {
 
+KEMKeyPair::KEMKeyPair(KEMKeyPair&& other) noexcept
+    : public_key(std::move(other.public_key)),
+      secret_key(std::move(other.secret_key)),
+      type(other.type),
+      created_at(other.created_at),
+      hsm_key_id(other.hsm_key_id) {
+    secure_clear(other.secret_key);  // No-op: a moved-from vector is empty.
+}
+
+KEMKeyPair& KEMKeyPair::operator=(KEMKeyPair&& other) noexcept {
+    if (this != &other) {
+        secure_clear(secret_key);
+        public_key = std::move(other.public_key);
+        secret_key = std::move(other.secret_key);
+        type       = other.type;
+        created_at = other.created_at;
+        hsm_key_id = other.hsm_key_id;
+        secure_clear(other.secret_key);
+    }
+    return *this;
+}
+
 // KEMKeyPair destructor - securely wipe secret key
 KEMKeyPair::~KEMKeyPair() {
-    if (!secret_key.empty()) {
-        side_channel::secure_zero_memory(
-            secret_key.data(), secret_key.size());
-    }
+    secure_clear(secret_key);
 }
 
 // KEMSharedSecret destructor - securely wipe shared secret

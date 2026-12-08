@@ -12,10 +12,12 @@
 
 #include <vector>
 #include <array>
+#include <memory>
 #include <string>
 #include <optional>
 #include <chrono>
 #include <cstdint>
+#include <type_traits>
 
 namespace nocturne {
 namespace pqc {
@@ -63,13 +65,18 @@ struct KEMKeyPair {
     KEMKeyPair(const KEMKeyPair&) = delete;
     KEMKeyPair& operator=(const KEMKeyPair&) = delete;
 
-    // Allow move
-    KEMKeyPair(KEMKeyPair&&) noexcept = default;
-    KEMKeyPair& operator=(KEMKeyPair&&) noexcept = default;
+    /// Moves leave the source without a secret key. Move-assignment wipes
+    /// the destination's old secret key first: std::vector would otherwise
+    /// free that buffer without clearing it.
+    KEMKeyPair(KEMKeyPair&& other) noexcept;
+    KEMKeyPair& operator=(KEMKeyPair&& other) noexcept;
 
     // Default constructor
     KEMKeyPair() : type(KEMType::CLASSIC_X25519), created_at(std::chrono::system_clock::now()) {}
 };
+static_assert(!std::is_copy_constructible_v<KEMKeyPair>);
+static_assert(std::is_nothrow_move_constructible_v<KEMKeyPair>);
+static_assert(std::is_nothrow_move_assignable_v<KEMKeyPair>);
 
 /**
  * @brief KEM ciphertext structure

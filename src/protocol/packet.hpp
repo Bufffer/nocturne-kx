@@ -66,12 +66,14 @@
 #include "../core/byte_span.hpp"
 #include "../core/result.hpp"
 #include "../core/flags.hpp"
+#include "../core/secret.hpp"
 #include "../core/types.hpp"
 #include "../pqc/sig/sig_interface.hpp"
 
 #include <array>
 #include <cstdint>
 #include <optional>
+#include <type_traits>
 #include <sodium.h>
 
 namespace nocturne {
@@ -137,14 +139,22 @@ struct Packet {
 /// the in-memory secret key. A future revision can add a variable-size
 /// @c HSMInterface::sign_pqc and route PQC keys through the same
 /// adapter.
+///
+/// Move-only, because @c secret_key is a @ref SecretBytes (wiped on
+/// destruction, emptied when moved from). Build it from an rvalue buffer,
+/// e.g. `{type, std::move(sk), pk}`; an lvalue key does not convert, so a
+/// copy of the secret has to be written out explicitly.
 struct PqcSignerConfig {
     pqc::SigType type;
-    Bytes        secret_key;  ///< Raw bytes; size validated by SignatureFactory.
+    SecretBytes  secret_key;  ///< Raw bytes; size validated by SignatureFactory.
     /// Matching public key. Required: the encrypt path binds
     /// @ref pqc_signer_id of this key into the packet and verifies its own
     /// signature against it, so a mismatched pair is rejected at encrypt.
     Bytes        public_key;
 };
+static_assert(!std::is_copy_constructible_v<PqcSignerConfig>);
+static_assert(std::is_nothrow_move_constructible_v<PqcSignerConfig>);
+static_assert(std::is_nothrow_move_assignable_v<PqcSignerConfig>);
 
 /// @brief Caller-supplied parameters for the verify-side companion.
 struct PqcVerifierConfig {

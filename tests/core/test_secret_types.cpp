@@ -299,3 +299,68 @@ TEST_CASE("RatchetState: a move leaves a fresh state; clone() is a deep copy", "
     CHECK(bob.serialize_state() == restored.serialize_state());
     CHECK(bob.decrypt_message(m0) == Bytes{0});
 }
+
+// ---------------------------------------------------------------------------
+// PQC key pairs and the PQC signer configuration
+// ---------------------------------------------------------------------------
+
+static_assert(kMoveOnlyNoThrow<nocturne::pqc::KEMKeyPair>);
+static_assert(kMoveOnlyNoThrow<nocturne::pqc::SigKeyPair>);
+static_assert(kMoveOnlyNoThrow<nocturne::pqc::KEMSharedSecret>);
+static_assert(kMoveOnlyNoThrow<nocturne::PqcSignerConfig>);
+
+TEST_CASE("KEMKeyPair / SigKeyPair: moves hand the secret over and leave none behind",
+          "[secret][pqc]") {
+    nocturne::pqc::KEMKeyPair a;
+    a.public_key = {1, 2, 3};
+    a.secret_key = {4, 5, 6, 7};
+    const std::uint8_t* const storage = a.secret_key.data();
+    nocturne::pqc::KEMKeyPair b{std::move(a)};
+    CHECK(a.secret_key.empty());
+    CHECK(b.secret_key.data() == storage);  // handed over, not copied
+    CHECK(b.secret_key == Bytes{4, 5, 6, 7});
+
+    nocturne::pqc::KEMKeyPair c;
+    c.secret_key = {9, 9};
+    c = std::move(b);  // c's old key is wiped before std::vector frees it
+    CHECK(b.secret_key.empty());
+    CHECK(c.secret_key.data() == storage);
+    CHECK(c.public_key == Bytes{1, 2, 3});
+
+    nocturne::pqc::SigKeyPair s;
+    s.secret_key = {8, 8, 8};
+    const std::uint8_t* const sig_storage = s.secret_key.data();
+    nocturne::pqc::SigKeyPair t;
+    t.secret_key = {1};
+    t = std::move(s);
+    CHECK(s.secret_key.empty());
+    CHECK(t.secret_key.data() == sig_storage);
+    nocturne::pqc::SigKeyPair u{std::move(t)};
+    CHECK(t.secret_key.empty());
+    CHECK(u.secret_key == Bytes{8, 8, 8});
+
+    // Growth relocates the key pairs by move.
+    std::vector<nocturne::pqc::KEMKeyPair> pairs;
+    for (std::uint8_t i = 0; i < 20; ++i) {
+        pairs.emplace_back();
+        pairs.back().secret_key = {i, i};
+    }
+    for (std::uint8_t i = 0; i < 20; ++i) {
+        CHECK(pairs[i].secret_key == Bytes{i, i});
+    }
+}
+
+TEST_CASE("PqcSignerConfig: adopts the secret key buffer and is move-only", "[secret][packet]") {
+    Bytes sk(64, 0x5A);
+    const std::uint8_t* const storage = sk.data();
+    nocturne::PqcSignerConfig cfg{nocturne::pqc::SigType::CLASSIC_ED25519, std::move(sk), {}};
+    CHECK(cfg.secret_key.data() == storage);  // the caller's buffer itself, no copy
+
+    nocturne::PqcSignerConfig moved{std::move(cfg)};
+    CHECK(cfg.secret_key.empty());
+    CHECK(moved.secret_key.data() == storage);
+
+    const Bytes& for_backend = moved.secret_key;  // what SignatureScheme::sign takes
+    CHECK(for_backend.data() == storage);
+    CHECK(for_backend.size() == 64);
+}

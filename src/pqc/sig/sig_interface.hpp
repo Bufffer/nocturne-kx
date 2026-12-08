@@ -19,6 +19,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 namespace nocturne {
@@ -58,9 +59,15 @@ struct SigKeyPair {
     SigKeyPair(const SigKeyPair&)            = delete;
     SigKeyPair& operator=(const SigKeyPair&) = delete;
 
-    SigKeyPair(SigKeyPair&&) noexcept            = default;
-    SigKeyPair& operator=(SigKeyPair&&) noexcept = default;
+    /// Moves leave the source without a secret key. Move-assignment wipes
+    /// the destination's old secret key first: std::vector would otherwise
+    /// free that buffer without clearing it.
+    SigKeyPair(SigKeyPair&& other) noexcept;
+    SigKeyPair& operator=(SigKeyPair&& other) noexcept;
 };
+static_assert(!std::is_copy_constructible_v<SigKeyPair>);
+static_assert(std::is_nothrow_move_constructible_v<SigKeyPair>);
+static_assert(std::is_nothrow_move_assignable_v<SigKeyPair>);
 
 /**
  * @brief Produced signature bytes + the type that emitted them. The

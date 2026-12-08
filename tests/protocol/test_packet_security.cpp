@@ -1753,7 +1753,7 @@ struct PqcIdentity {
     explicit PqcIdentity(pqc::SigType t)
         : type{t},
           kp{pqc::SignatureFactory{}.create(t)->generate_keypair()},
-          signer{t, kp.secret_key, kp.public_key},
+          signer{t, Bytes(kp.secret_key), kp.public_key},
           verifier{t, kp.public_key} {}
 };
 }  // namespace
@@ -1835,12 +1835,12 @@ TEST_CASE("signer binding: encrypt validates the PQC signer public key", "[packe
     PqcIdentity a{pqc::SigType::PURE_MLDSA87};
     PqcIdentity b{pqc::SigType::PURE_MLDSA87};
 
-    PqcSignerConfig missing{a.type, a.kp.secret_key, {}};
+    PqcSignerConfig missing{a.type, Bytes(a.kp.secret_key), {}};
     auto r1 = encrypt_packet(rx.pk, kPlain, EncryptOptions{.pqc_signer = &missing});
     REQUIRE_FALSE(r1.has_value());
     REQUIRE(r1.error().code == ErrorCode::SignatureKeySizeMismatch);
 
-    PqcSignerConfig mismatched{a.type, a.kp.secret_key, b.kp.public_key};
+    PqcSignerConfig mismatched{a.type, Bytes(a.kp.secret_key), b.kp.public_key};
     auto r2 = encrypt_packet(rx.pk, kPlain, EncryptOptions{.pqc_signer = &mismatched});
     REQUIRE_FALSE(r2.has_value());
     REQUIRE(r2.error().code == ErrorCode::SignerBindingMismatch);
