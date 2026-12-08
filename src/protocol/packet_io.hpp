@@ -157,7 +157,7 @@ namespace nocturne::packet_io {
     pqc::Signature sig;
     try {
         auto scheme = pqc::SignatureFactory{}.create(cfg.type);
-        sig = scheme->sign(*region, cfg.secret_key);
+        sig = scheme->sign(*region, cfg.secret_key.bytes());
     } catch (const std::exception& e) {
         // Backend rejects (wrong sk size, unavailable scheme) arrive as
         // exceptions from the factory layer; fold them into the typed

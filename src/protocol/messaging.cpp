@@ -307,7 +307,7 @@ Result<Bytes> encrypt_packet(
     auto eph = gen_x25519();
     SecretGuard eph_guard{eph.sk.data(), eph.sk.size()};
 
-    auto key = derive_tx_key_client(eph.pk, eph.sk, receiver_x25519_pk);
+    auto key = derive_tx_key_client(eph.pk, eph.sk.bytes(), receiver_x25519_pk);
     if (!key) {
         return std::unexpected{key.error()};
     }

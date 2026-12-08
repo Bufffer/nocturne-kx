@@ -101,8 +101,8 @@ TEST_CASE("Key derivation", "[crypto]") {
     auto bob = gen_x25519();
     
     SECTION("Client-server key derivation") {
-        auto client_tx = derive_tx_key_client(alice.pk, alice.sk, bob.pk);
-        auto server_rx = derive_rx_key_server(alice.pk, bob.pk, bob.sk);
+        auto client_tx = derive_tx_key_client(alice.pk, alice.sk.bytes(), bob.pk);
+        auto server_rx = derive_rx_key_server(alice.pk, bob.pk, bob.sk.bytes());
 
         REQUIRE(client_tx.has_value());
         REQUIRE(server_rx.has_value());
@@ -172,21 +172,21 @@ TEST_CASE("Digital signatures", "[crypto]") {
     Bytes message = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
     
     SECTION("Sign and verify") {
-        auto signature = ed25519_sign(message, kp.sk);
+        auto signature = ed25519_sign(message, kp.sk.bytes());
         REQUIRE(signature.size() == crypto_sign_BYTES);
         
         REQUIRE(ed25519_verify(message, kp.pk, signature));
     }
     
     SECTION("Tampered message should fail") {
-        auto signature = ed25519_sign(message, kp.sk);
+        auto signature = ed25519_sign(message, kp.sk.bytes());
         message[0] ^= 1; // Flip one bit
         
         REQUIRE_FALSE(ed25519_verify(message, kp.pk, signature));
     }
     
     SECTION("Wrong public key should fail") {
-        auto signature = ed25519_sign(message, kp.sk);
+        auto signature = ed25519_sign(message, kp.sk.bytes());
         auto wrong_kp = gen_ed25519();
         
         REQUIRE_FALSE(ed25519_verify(message, wrong_kp.pk, signature));
@@ -244,7 +244,7 @@ TEST_CASE("End-to-end encryption/decryption", "[e2e]") {
         REQUIRE(encrypted.has_value());
         REQUIRE(!encrypted->empty());
 
-        auto decrypted = decrypt_packet(receiver.pk, receiver.sk, *encrypted);
+        auto decrypted = decrypt_packet(receiver.pk, receiver.sk.bytes(), *encrypted);
         REQUIRE(decrypted.has_value());
         REQUIRE(*decrypted == plaintext);
     }
@@ -262,7 +262,7 @@ TEST_CASE("End-to-end encryption/decryption", "[e2e]") {
         REQUIRE(encrypted.has_value());
         REQUIRE(!encrypted->empty());
 
-        auto decrypted = decrypt_packet(receiver.pk, receiver.sk, *encrypted,
+        auto decrypted = decrypt_packet(receiver.pk, receiver.sk.bytes(), *encrypted,
             DecryptOptions{.expected_signer_ed25519_pk = sender.pk});
         REQUIRE(decrypted.has_value());
         REQUIRE(*decrypted == plaintext);
@@ -277,7 +277,7 @@ TEST_CASE("End-to-end encryption/decryption", "[e2e]") {
         REQUIRE(encrypted.has_value());
         REQUIRE(!encrypted->empty());
 
-        auto decrypted = decrypt_packet(receiver.pk, receiver.sk, *encrypted);
+        auto decrypted = decrypt_packet(receiver.pk, receiver.sk.bytes(), *encrypted);
         REQUIRE(decrypted.has_value());
         REQUIRE(*decrypted == plaintext);
     }
@@ -289,13 +289,13 @@ TEST_CASE("End-to-end encryption/decryption", "[e2e]") {
 
         // Must fail with min_rotation_id > packet rotation_id — typed
         // RotationStale, not an exception (P6.1b error contract).
-        auto stale = decrypt_packet(receiver.pk, receiver.sk, *encrypted,
+        auto stale = decrypt_packet(receiver.pk, receiver.sk.bytes(), *encrypted,
             DecryptOptions{.min_rotation_id = 101});
         REQUIRE_FALSE(stale.has_value());
         REQUIRE(stale.error().code == ErrorCode::RotationStale);
 
         // Should succeed with min_rotation_id <= packet rotation_id
-        auto decrypted = decrypt_packet(receiver.pk, receiver.sk, *encrypted,
+        auto decrypted = decrypt_packet(receiver.pk, receiver.sk.bytes(), *encrypted,
             DecryptOptions{.min_rotation_id = 100});
         REQUIRE(decrypted.has_value());
         REQUIRE(*decrypted == plaintext);
@@ -329,7 +329,7 @@ TEST_CASE("PQC signature roundtrip on encrypt_packet", "[pqc-sig]") {
 
         SECTION(std::string(label) + " happy path") {
             nocturne::PqcVerifierConfig verifier{st, kp.public_key};
-            auto decrypted = decrypt_packet(receiver.pk, receiver.sk, *packet,
+            auto decrypted = decrypt_packet(receiver.pk, receiver.sk.bytes(), *packet,
                 DecryptOptions{.pqc_verifier = &verifier});
             REQUIRE(decrypted.has_value());
             REQUIRE(*decrypted == pt);
@@ -338,7 +338,7 @@ TEST_CASE("PQC signature roundtrip on encrypt_packet", "[pqc-sig]") {
         SECTION(std::string(label) + " wrong pk is rejected") {
             auto kp2 = scheme->generate_keypair();
             nocturne::PqcVerifierConfig verifier{st, kp2.public_key};
-            auto r = decrypt_packet(receiver.pk, receiver.sk, *packet,
+            auto r = decrypt_packet(receiver.pk, receiver.sk.bytes(), *packet,
                 DecryptOptions{.pqc_verifier = &verifier});
             REQUIRE_FALSE(r.has_value());
             REQUIRE(r.error().code == ErrorCode::SignatureVerifyFailed);
@@ -349,7 +349,7 @@ TEST_CASE("PQC signature roundtrip on encrypt_packet", "[pqc-sig]") {
             auto bare = encrypt_packet(receiver.pk, pt, EncryptOptions{.aad = aad});
             REQUIRE(bare.has_value());
             nocturne::PqcVerifierConfig verifier{st, kp.public_key};
-            auto r = decrypt_packet(receiver.pk, receiver.sk, *bare,
+            auto r = decrypt_packet(receiver.pk, receiver.sk.bytes(), *bare,
                 DecryptOptions{.pqc_verifier = &verifier});
             REQUIRE_FALSE(r.has_value());
             REQUIRE(r.error().code == ErrorCode::SignatureMissing);

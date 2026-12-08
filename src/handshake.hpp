@@ -64,7 +64,9 @@ namespace handshake {
 using Bytes       = std::vector<uint8_t>;
 using IdentityPk  = std::array<uint8_t, crypto_sign_PUBLICKEYBYTES>;
 using EphemeralPk = std::array<uint8_t, crypto_kx_PUBLICKEYBYTES>;
-using SessionKey  = std::array<uint8_t, crypto_aead_xchacha20poly1305_ietf_KEYBYTES>;
+/// A directional session key. A Secret, so a caller reads it in place and
+/// cannot copy it into a plain, never-wiped buffer by accident.
+using SessionKey  = Secret<crypto_aead_xchacha20poly1305_ietf_KEYBYTES>;
 using Transcript  = std::array<uint8_t, 32>;
 
 /// Long-term identity. Move-only: the secret key is a Secret, wiped on
@@ -293,7 +295,7 @@ struct KeySchedule {
 
 /// X25519 + BLAKE2b key schedule. Every intermediate (shared secret, prk)
 /// lives in a wiped stack buffer; nothing touches the heap.
-inline void derive_keys(const std::array<uint8_t, crypto_kx_SECRETKEYBYTES>& eph_sk,
+inline void derive_keys(const Secret<crypto_kx_SECRETKEYBYTES>& eph_sk,
                         const EphemeralPk& peer_eph_pk,
                         const Transcript& th,
                         KeySchedule& out) {
@@ -316,7 +318,7 @@ inline void derive_keys(const std::array<uint8_t, crypto_kx_SECRETKEYBYTES>& eph
 }
 
 inline std::array<uint8_t, crypto_sign_BYTES> sign(Role role, const Transcript& th,
-                                                   const std::array<uint8_t, crypto_sign_SECRETKEYBYTES>& sk) {
+                                                   const Secret<crypto_sign_SECRETKEYBYTES>& sk) {
     const auto m = role_message(role, th);
     std::array<uint8_t, crypto_sign_BYTES> sig{};
     crypto_sign_detached(sig.data(), nullptr, m.data(), m.size(), sk.data());
@@ -418,8 +420,8 @@ public:
     bool is_complete() const { return state_ == State::Complete; }
 
     /// Session keys, by reference so the secret is not duplicated; valid
-    /// until this object is destroyed. Throw std::logic_error until the
-    /// handshake is complete.
+    /// until this object is destroyed. A copy must be spelled out (clone()
+    /// or bytes()). Throw std::logic_error until the handshake is complete.
     const SessionKey& tx_key() const { require_complete(); return tx_key_; }
     const SessionKey& rx_key() const { require_complete(); return rx_key_; }
 
@@ -512,8 +514,8 @@ public:
     bool is_complete() const { return state_ == State::Complete; }
 
     /// Session keys, by reference so the secret is not duplicated; valid
-    /// until this object is destroyed. Throw std::logic_error until the
-    /// handshake is complete.
+    /// until this object is destroyed. A copy must be spelled out (clone()
+    /// or bytes()). Throw std::logic_error until the handshake is complete.
     const SessionKey& tx_key() const { require_complete(); return tx_key_; }
     const SessionKey& rx_key() const { require_complete(); return rx_key_; }
 

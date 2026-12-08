@@ -68,12 +68,26 @@ nocturne::Secret<32> random_secret() {
 
 static_assert(kMoveOnlyNoThrow<nocturne::Secret<32>>);
 static_assert(kMoveOnlyNoThrow<nocturne::SecretBytes>);
-// A secret reaches the primitives by reference, and never from a temporary.
-static_assert(std::is_convertible_v<const nocturne::Secret<32>&, const Key32&>);
-static_assert(!std::is_convertible_v<nocturne::Secret<32>&&, const Key32&>);
+// No implicit way out to a plain container (NKX-AUD-030-R3): copy
+// initialisation (`Key32 k = kp.sk;`, a by-value parameter) and reference
+// binding both fail, so neither a silent copy nor a hidden exposure compiles.
+static_assert(!std::is_convertible_v<const nocturne::Secret<32>&, Key32>);
+static_assert(!std::is_convertible_v<const nocturne::Secret<32>&, const Key32&>);
+static_assert(!std::is_constructible_v<Key32, const nocturne::Secret<32>&>);
+static_assert(!std::is_convertible_v<const nocturne::SecretBytes&, Bytes>);
+static_assert(!std::is_convertible_v<const nocturne::SecretBytes&, const Bytes&>);
+static_assert(!std::is_constructible_v<Bytes, const nocturne::SecretBytes&>);
+// bytes() is the named exposure: a reference, never on a temporary.
+template <typename T>
+concept ExposesBytes = requires(T&& t) { std::forward<T>(t).bytes(); };
+static_assert(ExposesBytes<const nocturne::Secret<32>&>);
+static_assert(!ExposesBytes<nocturne::Secret<32>>);
+static_assert(std::is_same_v<decltype(std::declval<const nocturne::Secret<32>&>().bytes()), const Key32&>);
+static_assert(ExposesBytes<const nocturne::SecretBytes&>);
+static_assert(!ExposesBytes<nocturne::SecretBytes>);
+static_assert(std::is_same_v<decltype(std::declval<const nocturne::SecretBytes&>().bytes()), const Bytes&>);
+// A non-owning view is still fine: it copies nothing.
 static_assert(std::is_convertible_v<const nocturne::Secret<32>&, nocturne::BytesView>);
-static_assert(std::is_convertible_v<const nocturne::SecretBytes&, const Bytes&>);
-static_assert(!std::is_convertible_v<nocturne::SecretBytes&&, const Bytes&>);
 // A SecretBytes adopts an rvalue buffer; copying an lvalue key is explicit.
 static_assert(std::is_convertible_v<Bytes&&, nocturne::SecretBytes>);
 static_assert(!std::is_convertible_v<Bytes&, nocturne::SecretBytes>);
@@ -111,7 +125,7 @@ TEST_CASE("Secret: wipe(), clone() and constant-time equality", "[secret]") {
 
 TEST_CASE("Secret: hands its bytes to the primitives without a copy", "[secret]") {
     const nocturne::Secret<32> s;
-    const Key32& as_array = s;
+    const Key32& as_array = s.bytes();
     CHECK(as_array.data() == s.data());
     const nocturne::BytesView as_view = s;
     CHECK(as_view.data() == s.data());
@@ -137,7 +151,7 @@ TEST_CASE("SecretBytes: adopts a buffer; a move leaves the source empty", "[secr
     c = std::move(b);  // wipes c's old 7 bytes, then takes b's buffer
     CHECK(b.empty());
     CHECK(c.data() == storage);
-    const Bytes& as_vector = c;
+    const Bytes& as_vector = c.bytes();
     CHECK(as_vector.data() == storage);
 
     const auto d = c.clone();
@@ -206,6 +220,12 @@ static_assert(std::is_constructible_v<nocturne::handshake::InitiatorHandshake,
 static_assert(std::is_constructible_v<nocturne::handshake::ResponderHandshake,
                                       nocturne::handshake::Ed25519KeyPair&&,
                                       const nocturne::handshake::IdentityPk&>);
+// Session keys are handed out as Secrets: `auto k = hs.tx_key();` does not
+// compile, so a copy into a plain buffer must be spelled out.
+static_assert(std::is_same_v<decltype(std::declval<const nocturne::handshake::InitiatorHandshake&>().tx_key()),
+                             const nocturne::Secret<crypto_aead_xchacha20poly1305_ietf_KEYBYTES>&>);
+static_assert(std::is_same_v<decltype(std::declval<const nocturne::handshake::ResponderHandshake&>().rx_key()),
+                             const nocturne::Secret<crypto_aead_xchacha20poly1305_ietf_KEYBYTES>&>);
 
 TEST_CASE("Handshake identity: a move wipes the source's secret key", "[secret][handshake]") {
     init_sodium();
@@ -381,7 +401,7 @@ TEST_CASE("PqcSignerConfig: adopts the secret key buffer and is move-only", "[se
     CHECK(cfg.secret_key.empty());
     CHECK(moved.secret_key.data() == storage);
 
-    const Bytes& for_backend = moved.secret_key;  // what SignatureScheme::sign takes
+    const Bytes& for_backend = moved.secret_key.bytes();  // what SignatureScheme::sign takes
     CHECK(for_backend.data() == storage);
     CHECK(for_backend.size() == 64);
 }

@@ -312,7 +312,7 @@ TEST_CASE("packet v4: version byte and stale v3 packets", "[packet][security]") 
 
     auto p = parse(*wire);
     p.version = 0x03;
-    auto r = decrypt_packet(rx.pk, rx.sk, reserialize(p));
+    auto r = decrypt_packet(rx.pk, rx.sk.bytes(), reserialize(p));
     REQUIRE_FALSE(r.has_value());
     REQUIRE(r.error().code == ErrorCode::PacketUnknownVersion);
 }
@@ -368,7 +368,7 @@ TEST_CASE("packet v4: unsigned X25519 packet header tampering is detected", "[pa
         auto wire = encrypt_packet(rx.pk, kPlain,
                                    EncryptOptions{.aad = kAad, .rotation_id = 5, .use_ratchet = ratchet});
         REQUIRE(wire.has_value());
-        auto ok = decrypt_packet(rx.pk, rx.sk, *wire);
+        auto ok = decrypt_packet(rx.pk, rx.sk.bytes(), *wire);
         REQUIRE(ok.has_value());
         REQUIRE(*ok == kPlain);
 
@@ -376,14 +376,14 @@ TEST_CASE("packet v4: unsigned X25519 packet header tampering is detected", "[pa
             CAPTURE(name);
             Packet p = parse(*wire);
             mutate(p);
-            auto r = decrypt_packet(rx.pk, rx.sk, reserialize(p));
+            auto r = decrypt_packet(rx.pk, rx.sk.bytes(), reserialize(p));
             REQUIRE_FALSE(r.has_value());
             REQUIRE(r.error().code == ErrorCode::AeadAuthFailed);
         }
         if (ratchet) {
             Packet p = parse(*wire);
             (*p.ratchet_pk)[0] ^= 1;
-            auto r = decrypt_packet(rx.pk, rx.sk, reserialize(p));
+            auto r = decrypt_packet(rx.pk, rx.sk.bytes(), reserialize(p));
             REQUIRE_FALSE(r.has_value());
         }
         // Dropping the ratchet flag (and its key) must also fail.
@@ -391,7 +391,7 @@ TEST_CASE("packet v4: unsigned X25519 packet header tampering is detected", "[pa
             Packet p = parse(*wire);
             p.flags &= static_cast<std::uint8_t>(~FLAG_HAS_RATCHET);
             p.ratchet_pk.reset();
-            auto r = decrypt_packet(rx.pk, rx.sk, reserialize(p));
+            auto r = decrypt_packet(rx.pk, rx.sk.bytes(), reserialize(p));
             REQUIRE_FALSE(r.has_value());
         }
     }
@@ -406,7 +406,7 @@ TEST_CASE("packet v4: every single-bit flip of the wire bytes is rejected", "[pa
         for (int bit = 0; bit < 8; ++bit) {
             Bytes t = *wire;
             t[i] ^= static_cast<std::uint8_t>(1u << bit);
-            auto r = decrypt_packet(rx.pk, rx.sk, t);
+            auto r = decrypt_packet(rx.pk, rx.sk.bytes(), t);
             INFO("byte " << i << " bit " << bit);
             REQUIRE_FALSE(r.has_value());
         }
@@ -420,7 +420,7 @@ TEST_CASE("packet v4: replay tracking requires an authenticated sender", "[packe
     auto wire = encrypt_packet(rx.pk, kPlain, EncryptOptions{.aad = kAad});
     REQUIRE(wire.has_value());
 
-    auto r = decrypt_packet(rx.pk, rx.sk, *wire, DecryptOptions{.replay_db = rdb.get()});
+    auto r = decrypt_packet(rx.pk, rx.sk.bytes(), *wire, DecryptOptions{.replay_db = rdb.get()});
     REQUIRE_FALSE(r.has_value());
     REQUIRE(r.error().code == ErrorCode::ReplaySenderUnauthenticated);
 }
@@ -439,13 +439,13 @@ TEST_CASE("packet v4: replay detection with a pinned signer", "[packet][replay][
     REQUIRE(parse(*p1).counter == 1);
     REQUIRE(parse(*p3).counter == 3);
 
-    REQUIRE(decrypt_packet(rx.pk, rx.sk, *p1, dec).value() == Bytes{1});
-    auto again = decrypt_packet(rx.pk, rx.sk, *p1, dec);
+    REQUIRE(decrypt_packet(rx.pk, rx.sk.bytes(), *p1, dec).value() == Bytes{1});
+    auto again = decrypt_packet(rx.pk, rx.sk.bytes(), *p1, dec);
     REQUIRE_FALSE(again.has_value());
     REQUIRE(again.error().code == ErrorCode::ReplayDetected);
 
-    REQUIRE(decrypt_packet(rx.pk, rx.sk, *p3, dec).value() == Bytes{3});
-    auto stale = decrypt_packet(rx.pk, rx.sk, *p2, dec);  // older than the high-water mark
+    REQUIRE(decrypt_packet(rx.pk, rx.sk.bytes(), *p3, dec).value() == Bytes{3});
+    auto stale = decrypt_packet(rx.pk, rx.sk.bytes(), *p2, dec);  // older than the high-water mark
     REQUIRE_FALSE(stale.has_value());
     REQUIRE(stale.error().code == ErrorCode::ReplayDetected);
 
@@ -453,7 +453,7 @@ TEST_CASE("packet v4: replay detection with a pinned signer", "[packet][replay][
     rx_db.db.reset();
     rx_db.db.emplace(rx_db.path, rx_db.key);
     const DecryptOptions dec2{.expected_signer_ed25519_pk = signer.pk(), .replay_db = rx_db.get()};
-    auto after_reopen = decrypt_packet(rx.pk, rx.sk, *p3, dec2);
+    auto after_reopen = decrypt_packet(rx.pk, rx.sk.bytes(), *p3, dec2);
     REQUIRE_FALSE(after_reopen.has_value());
     REQUIRE(after_reopen.error().code == ErrorCode::ReplayDetected);
 }
@@ -477,7 +477,7 @@ TEST_CASE("packet v4: forged or corrupted packets never advance the replay count
         p.flags &= static_cast<std::uint8_t>(~FLAG_HAS_SIG);
         p.signature.reset();
         REQUIRE(packet_io::attach_classical_signature(p, attacker, "").has_value());
-        auto r = decrypt_packet(rx.pk, rx.sk, reserialize(p), dec);
+        auto r = decrypt_packet(rx.pk, rx.sk.bytes(), reserialize(p), dec);
         REQUIRE_FALSE(r.has_value());
         REQUIRE(r.error().code == ErrorCode::SignatureVerifyFailed);
     }
@@ -489,7 +489,7 @@ TEST_CASE("packet v4: forged or corrupted packets never advance the replay count
         p.flags &= static_cast<std::uint8_t>(~FLAG_HAS_SIG);
         p.signature.reset();
         REQUIRE(packet_io::attach_classical_signature(p, signer, "").has_value());
-        auto r = decrypt_packet(rx.pk, rx.sk, reserialize(p), dec);
+        auto r = decrypt_packet(rx.pk, rx.sk.bytes(), reserialize(p), dec);
         REQUIRE_FALSE(r.has_value());
         REQUIRE(r.error().code == ErrorCode::AeadAuthFailed);
     }
@@ -499,12 +499,12 @@ TEST_CASE("packet v4: forged or corrupted packets never advance the replay count
         p.flags &= static_cast<std::uint8_t>(~FLAG_HAS_SIG);
         p.signature.reset();
         REQUIRE(packet_io::attach_classical_signature(p, signer, "").has_value());
-        auto r = decrypt_packet(rx.pk, rx.sk, reserialize(p), dec);
+        auto r = decrypt_packet(rx.pk, rx.sk.bytes(), reserialize(p), dec);
         REQUIRE_FALSE(r.has_value());
         REQUIRE(r.error().code == ErrorCode::AeadAuthFailed);
     }
     // In every case the genuine packet is still accepted afterwards.
-    auto r = decrypt_packet(rx.pk, rx.sk, *good, dec);
+    auto r = decrypt_packet(rx.pk, rx.sk.bytes(), *good, dec);
     REQUIRE(r.has_value());
     REQUIRE(*r == kPlain);
 }
@@ -544,19 +544,19 @@ TEST_CASE("signer binding: a second trusted signer cannot re-sign another sender
     for (bool accepted_first : {false, true}) {
         CAPTURE(accepted_first);
         if (accepted_first) {
-            REQUIRE(decrypt_packet(rx.pk, rx.sk, *a1, pin(alice)).value() == Bytes{1});
+            REQUIRE(decrypt_packet(rx.pk, rx.sk.bytes(), *a1, pin(alice)).value() == Bytes{1});
         }
         // Binding still names Alice: rejected by the binding check.
-        auto r1 = decrypt_packet(rx.pk, rx.sk, resign_as_mallory(false), pin(mallory));
+        auto r1 = decrypt_packet(rx.pk, rx.sk.bytes(), resign_as_mallory(false), pin(mallory));
         REQUIRE_FALSE(r1.has_value());
         REQUIRE(r1.error().code == ErrorCode::SignerBindingMismatch);
         // Same without a replay DB: binding is enforced on its own.
-        auto r1b = decrypt_packet(rx.pk, rx.sk, resign_as_mallory(false),
+        auto r1b = decrypt_packet(rx.pk, rx.sk.bytes(), resign_as_mallory(false),
                                   DecryptOptions{.expected_signer_ed25519_pk = mallory.pk()});
         REQUIRE_FALSE(r1b.has_value());
         REQUIRE(r1b.error().code == ErrorCode::SignerBindingMismatch);
         // Binding rewritten to Mallory: the AEAD (which covers it) fails.
-        auto r2 = decrypt_packet(rx.pk, rx.sk, resign_as_mallory(true), pin(mallory));
+        auto r2 = decrypt_packet(rx.pk, rx.sk.bytes(), resign_as_mallory(true), pin(mallory));
         REQUIRE_FALSE(r2.has_value());
         REQUIRE(r2.error().code == ErrorCode::AeadAuthFailed);
     }
@@ -566,13 +566,13 @@ TEST_CASE("signer binding: a second trusted signer cannot re-sign another sender
     auto m1 = encrypt_packet(rx.pk, Bytes{9}, EncryptOptions{.signer = &mallory, .replay_db = mallory_tx.get()});
     REQUIRE(m1.has_value());
     REQUIRE(parse(*m1).counter == 1);
-    REQUIRE(decrypt_packet(rx.pk, rx.sk, *m1, pin(mallory)).value() == Bytes{9});
-    auto replay = decrypt_packet(rx.pk, rx.sk, *a1, pin(alice));
+    REQUIRE(decrypt_packet(rx.pk, rx.sk.bytes(), *m1, pin(mallory)).value() == Bytes{9});
+    auto replay = decrypt_packet(rx.pk, rx.sk.bytes(), *a1, pin(alice));
     REQUIRE_FALSE(replay.has_value());
     REQUIRE(replay.error().code == ErrorCode::ReplayDetected);
 
     // A packet signed by Mallory is never accepted under Alice's pin.
-    auto cross = decrypt_packet(rx.pk, rx.sk, *m1, pin(alice));
+    auto cross = decrypt_packet(rx.pk, rx.sk.bytes(), *m1, pin(alice));
     REQUIRE_FALSE(cross.has_value());
     REQUIRE(cross.error().code == ErrorCode::SignatureVerifyFailed);
 }
@@ -585,7 +585,7 @@ TEST_CASE("signer binding: independent signers have independent replay counters"
     MemSigner alice, bob;
     TempReplayDB alice_tx, bob_tx, rx_db;
     auto dec = [&](const Bytes& w, MemSigner& s) {
-        return decrypt_packet(rx.pk, rx.sk, w,
+        return decrypt_packet(rx.pk, rx.sk.bytes(), w,
             DecryptOptions{.expected_signer_ed25519_pk = s.pk(), .replay_db = rx_db.get()});
     };
 
@@ -633,12 +633,12 @@ TEST_CASE("signer binding: an unbound packet signed by the pinned key is rejecte
     REQUIRE(packet_io::attach_classical_signature(p, alice, "").has_value());
     const Bytes unbound = reserialize(p);
     for (const DecryptOptions& o : {dec, DecryptOptions{.expected_signer_ed25519_pk = alice.pk()}}) {
-        auto r = decrypt_packet(rx.pk, rx.sk, unbound, o);
+        auto r = decrypt_packet(rx.pk, rx.sk.bytes(), unbound, o);
         REQUIRE_FALSE(r.has_value());
         REQUIRE(r.error().code == ErrorCode::SignerBindingMismatch);
     }
     // Not burned.
-    REQUIRE(decrypt_packet(rx.pk, rx.sk, *good, dec).value() == kPlain);
+    REQUIRE(decrypt_packet(rx.pk, rx.sk.bytes(), *good, dec).value() == kPlain);
 }
 
 TEST_CASE("signer binding: wire format and invariants", "[packet][binding]") {
@@ -661,7 +661,7 @@ TEST_CASE("signer binding: wire format and invariants", "[packet][binding]") {
     REQUIRE(s.signer_ed25519_pk == alice.pk());
     REQUIRE(reserialize(s) == *signed_wire);
     // Receivers that do not pin a signer still decrypt bound packets.
-    REQUIRE(decrypt_packet(rx.pk, rx.sk, *signed_wire).value() == kPlain);
+    REQUIRE(decrypt_packet(rx.pk, rx.sk.bytes(), *signed_wire).value() == kPlain);
 
     SECTION("serialize rejects flag/field disagreement and unknown bits") {
         Packet a = s; a.signer_ed25519_pk.reset();
@@ -702,13 +702,13 @@ TEST_CASE("signer binding: every single-bit flip of a signed, bound packet is re
     auto wire = encrypt_packet(rx.pk, kPlain, EncryptOptions{.aad = kAad, .signer = &alice});
     REQUIRE(wire.has_value());
     const DecryptOptions dec{.expected_signer_ed25519_pk = alice.pk()};
-    REQUIRE(decrypt_packet(rx.pk, rx.sk, *wire, dec).has_value());
+    REQUIRE(decrypt_packet(rx.pk, rx.sk.bytes(), *wire, dec).has_value());
     for (size_t i = 0; i < wire->size(); ++i) {
         for (int bit = 0; bit < 8; ++bit) {
             Bytes t = *wire;
             t[i] ^= static_cast<std::uint8_t>(1u << bit);
             INFO("byte " << i << " bit " << bit);
-            REQUIRE_FALSE(decrypt_packet(rx.pk, rx.sk, t, dec).has_value());
+            REQUIRE_FALSE(decrypt_packet(rx.pk, rx.sk.bytes(), t, dec).has_value());
         }
     }
 }
@@ -766,7 +766,7 @@ TEST_CASE("packet v4: replay counters are scoped per session id", "[packet][repl
     REQUIRE(parse(*pb).counter == 1);
 
     auto dec = [&](const Bytes& w, const std::string& sid) {
-        return decrypt_packet(rx.pk, rx.sk, w, DecryptOptions{
+        return decrypt_packet(rx.pk, rx.sk.bytes(), w, DecryptOptions{
             .expected_signer_ed25519_pk = alice.pk(), .replay_db = rx_db.get(), .session_id = sid});
     };
     REQUIRE(dec(*pa, sid_a).has_value());
@@ -802,7 +802,7 @@ TEST_CASE("packet v4: concurrent decrypts of one packet accept it exactly once",
         std::vector<std::thread> threads;
         for (int t = 0; t < 8; ++t) {
             threads.emplace_back([&] {
-                auto r = decrypt_packet(rx.pk, rx.sk, *w, dec);
+                auto r = decrypt_packet(rx.pk, rx.sk.bytes(), *w, dec);
                 if (r.has_value()) ++accepted;
                 else if (r.error().code == ErrorCode::ReplayDetected) ++replayed;
                 else ++other;
@@ -858,7 +858,7 @@ TEST_CASE("packet v4: without a replay DB the sender's counters strictly increas
         for (int i = 0; i < kPackets; ++i) {
             auto wire = encrypt_packet(rx.pk, kPlain, EncryptOptions{.aad = kAad});
             REQUIRE(wire.has_value());
-            REQUIRE(decrypt_packet(rx.pk, rx.sk, *wire).value() == kPlain);
+            REQUIRE(decrypt_packet(rx.pk, rx.sk.bytes(), *wire).value() == kPlain);
             counters.push_back(parse(*wire).counter);
         }
         REQUIRE(strictly_increasing(counters));
@@ -881,7 +881,7 @@ TEST_CASE("packet v4: without a replay DB the sender's counters strictly increas
             const Bytes msg{static_cast<std::uint8_t>(i)};
             auto wire = encrypt_packet(rx.pk, msg, EncryptOptions{.signer = &signer});
             REQUIRE(wire.has_value());
-            auto r = decrypt_packet(rx.pk, rx.sk, *wire, dec);
+            auto r = decrypt_packet(rx.pk, rx.sk.bytes(), *wire, dec);
             REQUIRE(r.has_value());
             REQUIRE(*r == msg);
         }
@@ -1618,7 +1618,7 @@ TEST_CASE("encrypt refuses what decrypt would reject: payload and AAD caps",
     const Bytes largest(kMaxCt - kTag, 0x42);  // Ciphertext exactly at the cap.
     auto wire = encrypt_packet(rx.pk, largest, EncryptOptions{});
     REQUIRE(wire.has_value());
-    auto back = decrypt_packet(rx.pk, rx.sk, *wire);
+    auto back = decrypt_packet(rx.pk, rx.sk.bytes(), *wire);
     REQUIRE(back.has_value());
     REQUIRE(*back == largest);
 
@@ -1642,7 +1642,7 @@ TEST_CASE("encrypt/decrypt: no per-process operation budget", "[packet][regressi
         CAPTURE(i);
         auto wire = encrypt_packet(rx.pk, kPlain, EncryptOptions{});
         REQUIRE(wire.has_value());
-        auto ok = decrypt_packet(rx.pk, rx.sk, *wire);
+        auto ok = decrypt_packet(rx.pk, rx.sk.bytes(), *wire);
         REQUIRE(ok.has_value());
         REQUIRE(*ok == kPlain);
     }
@@ -1829,7 +1829,7 @@ TEST_CASE("signer binding: PQC re-sign by another trusted PQC signer is rejected
 
     auto a1 = encrypt_packet(rx.pk, Bytes{1}, EncryptOptions{.replay_db = alice_tx.get(), .pqc_signer = &alice.signer});
     REQUIRE(a1.has_value());
-    REQUIRE(decrypt_packet(rx.pk, rx.sk, *a1, pin(alice)).value() == Bytes{1});
+    REQUIRE(decrypt_packet(rx.pk, rx.sk.bytes(), *a1, pin(alice)).value() == Bytes{1});
 
     for (bool rewrite : {false, true}) {
         CAPTURE(rewrite);
@@ -1842,15 +1842,15 @@ TEST_CASE("signer binding: PQC re-sign by another trusted PQC signer is rejected
         p.pqc_sig.clear();
         p.pqc_sig_type = 0;
         REQUIRE(packet_io::attach_pqc_signature(p, mallory.signer, "").has_value());
-        auto r = decrypt_packet(rx.pk, rx.sk, reserialize(p), pin(mallory));
+        auto r = decrypt_packet(rx.pk, rx.sk.bytes(), reserialize(p), pin(mallory));
         REQUIRE_FALSE(r.has_value());
         REQUIRE(r.error().code == (rewrite ? ErrorCode::AeadAuthFailed : ErrorCode::SignerBindingMismatch));
     }
     // Independent counters; nothing burned.
     auto m1 = encrypt_packet(rx.pk, Bytes{9}, EncryptOptions{.replay_db = mallory_tx.get(), .pqc_signer = &mallory.signer});
     REQUIRE(m1.has_value());
-    REQUIRE(decrypt_packet(rx.pk, rx.sk, *m1, pin(mallory)).value() == Bytes{9});
-    auto replay = decrypt_packet(rx.pk, rx.sk, *a1, pin(alice));
+    REQUIRE(decrypt_packet(rx.pk, rx.sk.bytes(), *m1, pin(mallory)).value() == Bytes{9});
+    auto replay = decrypt_packet(rx.pk, rx.sk.bytes(), *a1, pin(alice));
     REQUIRE_FALSE(replay.has_value());
     REQUIRE(replay.error().code == ErrorCode::ReplayDetected);
 }
@@ -1895,19 +1895,19 @@ TEST_CASE("signer binding: classical + PQC signer together", "[packet][binding][
     const Packet p = parse(*wire);
     REQUIRE(p.flags == (FLAG_HAS_SIGNER_ED | FLAG_HAS_SIGNER_PQC | FLAG_HAS_SIG | FLAG_HAS_PQC_SIG));
 
-    REQUIRE(decrypt_packet(rx.pk, rx.sk, *wire, DecryptOptions{.expected_signer_ed25519_pk = ed.pk()}).value() == kPlain);
-    REQUIRE(decrypt_packet(rx.pk, rx.sk, *wire, DecryptOptions{.pqc_verifier = &pq.verifier}).value() == kPlain);
-    REQUIRE(decrypt_packet(rx.pk, rx.sk, *wire,
+    REQUIRE(decrypt_packet(rx.pk, rx.sk.bytes(), *wire, DecryptOptions{.expected_signer_ed25519_pk = ed.pk()}).value() == kPlain);
+    REQUIRE(decrypt_packet(rx.pk, rx.sk.bytes(), *wire, DecryptOptions{.pqc_verifier = &pq.verifier}).value() == kPlain);
+    REQUIRE(decrypt_packet(rx.pk, rx.sk.bytes(), *wire,
         DecryptOptions{.expected_signer_ed25519_pk = ed.pk(), .pqc_verifier = &pq.verifier}).value() == kPlain);
 
     // Accepted once under the Ed25519 pin; a replay is caught under any pin set.
-    REQUIRE(decrypt_packet(rx.pk, rx.sk, *wire,
+    REQUIRE(decrypt_packet(rx.pk, rx.sk.bytes(), *wire,
         DecryptOptions{.expected_signer_ed25519_pk = ed.pk(), .replay_db = rx_db.get()}).has_value());
     for (const DecryptOptions& o : {
              DecryptOptions{.expected_signer_ed25519_pk = ed.pk(), .replay_db = rx_db.get()},
              DecryptOptions{.replay_db = rx_db.get(), .pqc_verifier = &pq.verifier},
              DecryptOptions{.expected_signer_ed25519_pk = ed.pk(), .replay_db = rx_db.get(), .pqc_verifier = &pq.verifier}}) {
-        auto r = decrypt_packet(rx.pk, rx.sk, *wire, o);
+        auto r = decrypt_packet(rx.pk, rx.sk.bytes(), *wire, o);
         REQUIRE_FALSE(r.has_value());
         REQUIRE(r.error().code == ErrorCode::ReplayDetected);
     }
@@ -1917,7 +1917,7 @@ TEST_CASE("signer binding: classical + PQC signer together", "[packet][binding][
     stripped.flags &= static_cast<std::uint8_t>(~FLAG_HAS_PQC_SIG);
     stripped.pqc_sig.clear();
     stripped.pqc_sig_type = 0;
-    auto r = decrypt_packet(rx.pk, rx.sk, reserialize(stripped),
+    auto r = decrypt_packet(rx.pk, rx.sk.bytes(), reserialize(stripped),
         DecryptOptions{.expected_signer_ed25519_pk = ed.pk(), .replay_db = rx_db.get()});
     REQUIRE_FALSE(r.has_value());
     REQUIRE(r.error().code == ErrorCode::ReplayDetected);

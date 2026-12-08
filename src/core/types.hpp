@@ -37,9 +37,9 @@ namespace nocturne {
 /// compile-time constant. Fields are public for structured-binding access.
 /// The public key is a plain `std::array`, cheap to copy. The secret key is
 /// a @ref Secret: wiped on destruction and never copied implicitly, which
-/// makes the key pair move-only (a move wipes the source's secret key). It
-/// converts to `const std::array&`, so the primitives take `kp.sk` by
-/// reference.
+/// makes the key pair move-only (a move wipes the source's secret key). The
+/// primitives that take `const std::array&` read it in place through
+/// `kp.sk.bytes()`.
 struct X25519KeyPair {
     std::array<std::uint8_t, crypto_kx_PUBLICKEYBYTES> pk{};
     Secret<crypto_kx_SECRETKEYBYTES>                    sk;

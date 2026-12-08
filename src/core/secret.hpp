@@ -3,9 +3,11 @@
 ///        size, inline storage) and @ref SecretBytes (variable size, heap).
 ///
 /// Both types follow the same rules (NKX-AUD-030):
-///   - No implicit copy. The copy operations are deleted, so a container,
-///     a by-value parameter or `auto x = y` cannot duplicate a key without
-///     the author noticing. `clone()` is the deliberate copy.
+///   - No implicit copy. The copy operations are deleted and there is no
+///     implicit conversion to the underlying container, so a container, a
+///     by-value parameter, `auto x = y` or a plain `std::array` /
+///     `std::vector` destination cannot duplicate a key without the author
+///     noticing. `clone()` is the deliberate copy.
 ///   - Moves never throw. std::vector therefore moves them when it
 ///     reallocates; with a throwing move, std::move_if_noexcept makes it
 ///     copy instead.
@@ -15,12 +17,17 @@
 ///   - The destructor wipes with sodium_memzero.
 ///   - Equality is constant time (sodium_memcmp).
 ///
-/// A Secret converts implicitly to `const std::array<std::uint8_t, N>&` and
-/// a SecretBytes to `const std::vector<std::uint8_t>&`. The primitives that
-/// take those types therefore accept a secret by reference, with no copy.
-/// The conversion is deleted on temporaries, whose storage dies at the end
-/// of the full-expression. Both types are also contiguous byte ranges
-/// (begin/end/data/size), so they convert to @c BytesView.
+/// bytes() hands out a Secret as `const std::array<std::uint8_t, N>&` and a
+/// SecretBytes as `const std::vector<std::uint8_t>&`, so the primitives that
+/// take those types read a secret in place, with no copy. The accessor is
+/// named rather than an implicit conversion (NKX-AUD-030-R3): every
+/// exposure is written out and can be found with grep, and a typed copy
+/// such as `std::array<std::uint8_t, 32> k = kp.sk;` does not compile. A
+/// copy made from bytes() is still a plain, never-wiped copy, so keep
+/// secrets in these types. bytes() is deleted on temporaries, whose storage
+/// dies at the end of the full-expression. Both types are also contiguous
+/// byte ranges (begin/end/data/size), so they convert to @c BytesView, a
+/// non-owning view.
 ///
 /// Only libsodium and the standard library are used, so the header-only
 /// modules (handshake, double ratchet) can hold secrets without linking
@@ -105,9 +112,9 @@ class Secret {
     [[nodiscard]] const_iterator end() const noexcept { return bytes_.data() + N; }
 
     /// @brief The bytes as the array type the primitives take: a reference,
-    ///        never a copy. Implicit on purpose (see the file comment).
-    operator const array_type&() const& noexcept { return bytes_; }
-    operator const array_type&() const&& = delete;
+    ///        never a copy (see the file comment).
+    [[nodiscard]] const array_type& bytes() const& noexcept { return bytes_; }
+    const array_type&               bytes() const&& = delete;
 
     /// @brief Constant-time comparison.
     [[nodiscard]] friend bool operator==(const Secret& a, const Secret& b) noexcept {
@@ -120,7 +127,7 @@ class Secret {
 
 /// @brief Variable-size secret, stored on the heap.
 ///
-/// Wraps a std::vector so that it can be handed to the APIs that take
+/// Wraps a std::vector so that bytes() can hand it to the APIs that take
 /// `const std::vector<std::uint8_t>&` (the PQC signature and KEM
 /// back-ends) without a copy. It never grows: there is no resize or
 /// insert, so the buffer is never reallocated behind a stale copy.
@@ -175,9 +182,9 @@ class SecretBytes {
     [[nodiscard]] const std::uint8_t* end() const noexcept { return bytes_.data() + bytes_.size(); }
 
     /// @brief The bytes as the vector type the back-ends take: a reference,
-    ///        never a copy. Implicit on purpose (see the file comment).
-    operator const std::vector<std::uint8_t>&() const& noexcept { return bytes_; }
-    operator const std::vector<std::uint8_t>&() const&& = delete;
+    ///        never a copy (see the file comment).
+    [[nodiscard]] const std::vector<std::uint8_t>& bytes() const& noexcept { return bytes_; }
+    const std::vector<std::uint8_t>&               bytes() const&& = delete;
 
     /// @brief Constant time in the contents; the lengths are not secret.
     [[nodiscard]] friend bool operator==(const SecretBytes& a, const SecretBytes& b) noexcept {

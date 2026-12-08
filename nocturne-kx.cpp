@@ -807,13 +807,13 @@ int main(int argc, char** argv) {
                 nocturne::Secret<crypto_kx_SECRETKEYBYTES> rxsk_arr;
                 std::memcpy(rxpk_arr.data(), rxpk_b.data(), rxpk_arr.size());
                 std::memcpy(rxsk_arr.data(), rxsk_b.data(), rxsk_arr.size());
-                pt = cli_unwrap(nocturne::decrypt_packet(rxpk_arr, rxsk_arr, pkt, dec_opts));
+                pt = cli_unwrap(nocturne::decrypt_packet(rxpk_arr, rxsk_arr.bytes(), pkt, dec_opts));
                 std::cout << "Decrypted (X25519"
                           << (pqc_vptr ? std::string(" + ") + nocturne::pqc::sig_type_to_string(pqc_vptr->type) + " verified" : "")
                           << ") -> " << out << " (" << pt.size() << " bytes)\n";
             } else {
                 // KEMFactory + size validation happens inside decrypt_packet_kem.
-                pt = cli_unwrap(nocturne::decrypt_packet_kem(rxpk_b, rxsk_b, pkt, dec_opts));
+                pt = cli_unwrap(nocturne::decrypt_packet_kem(rxpk_b, rxsk_b.bytes(), pkt, dec_opts));
                 std::cout << "Decrypted (PQC/KEM"
                           << (pqc_vptr ? std::string(" + ") + nocturne::pqc::sig_type_to_string(pqc_vptr->type) + " verified" : "")
                           << ") -> " << out << " (" << pt.size() << " bytes)\n";
@@ -1008,8 +1008,8 @@ int main(int argc, char** argv) {
             std::cout << "  Testing key derivation...\n";
             auto alice = nocturne::gen_x25519();
             auto bob = nocturne::gen_x25519();
-            auto client_tx = nocturne::derive_tx_key_client(alice.pk, alice.sk, bob.pk);
-            auto server_rx = nocturne::derive_rx_key_server(alice.pk, bob.pk, bob.sk);
+            auto client_tx = nocturne::derive_tx_key_client(alice.pk, alice.sk.bytes(), bob.pk);
+            auto server_rx = nocturne::derive_rx_key_server(alice.pk, bob.pk, bob.sk.bytes());
             if (client_tx.has_value() && server_rx.has_value() && *client_tx == *server_rx) {
                 std::cout << "    ✓ X25519 key derivation (client TX == server RX)\n";
             } else {
@@ -1022,7 +1022,7 @@ int main(int argc, char** argv) {
             nocturne::Bytes test_aad = {0xAA, 0xBB, 0xCC, 0xDD};
             auto encrypted = cli_unwrap(nocturne::encrypt_packet(bob.pk, test_pt,
                 nocturne::EncryptOptions{.aad = test_aad}));
-            auto decrypted = cli_unwrap(nocturne::decrypt_packet(bob.pk, bob.sk, encrypted));
+            auto decrypted = cli_unwrap(nocturne::decrypt_packet(bob.pk, bob.sk.bytes(), encrypted));
             if (decrypted == test_pt) {
                 std::cout << "    ✓ X25519 packet encrypt/decrypt\n";
             } else {
@@ -1032,7 +1032,7 @@ int main(int argc, char** argv) {
             // Test signatures
             std::cout << "  Testing digital signatures...\n";
             nocturne::Bytes test_msg = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
-            auto sig = nocturne::ed25519_sign(test_msg, ed25519_kp.sk);
+            auto sig = nocturne::ed25519_sign(test_msg, ed25519_kp.sk.bytes());
             if (nocturne::ed25519_verify(test_msg, ed25519_kp.pk, sig)) {
                 std::cout << "    ✓ Ed25519 sign/verify\n";
             } else {

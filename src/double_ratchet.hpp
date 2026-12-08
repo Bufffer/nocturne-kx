@@ -206,7 +206,7 @@ struct SkippedMessageKey {
 
     /// The deliberate copy (RatchetState::clone).
     [[nodiscard]] SkippedMessageKey clone() const noexcept {
-        return SkippedMessageKey(dh_public_key, message_number, message_key);
+        return SkippedMessageKey(dh_public_key, message_number, message_key.bytes());
     }
 };
 static_assert(!std::is_copy_constructible_v<SkippedMessageKey>);
@@ -654,7 +654,7 @@ inline std::vector<uint8_t> DoubleRatchet::decrypt_message(const RatchetMessage&
          it != state_.skipped_message_keys.end(); ++it) {
         if (it->message_number == message.message_count &&
             it->dh_public_key == message.dh_public_key) {
-            auto pt = aead_open(it->message_key, message, associated_data);
+            auto pt = aead_open(it->message_key.bytes(), message, associated_data);
             state_.skipped_message_keys.erase(it);
             return pt;
         }
