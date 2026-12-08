@@ -2040,10 +2040,10 @@ void set_blob_property(PCCERT_CONTEXT entry, DWORD id, std::vector<BYTE> value) 
 void set_disallowed_usage(PCCERT_CONTEXT entry, std::vector<const char*> oids) {
     CERT_ENHKEY_USAGE usage{static_cast<DWORD>(oids.size()), const_cast<LPSTR*>(oids.data())};
     DWORD len = 0;
-    REQUIRE(::CryptEncodeObject(X509_ASN_ENCODING, X509_ENHANCED_KEY_USAGE, &usage, nullptr,
+    REQUIRE(::CryptEncodeObject(X509_ASN_ENCODING, szOID_ENHANCED_KEY_USAGE, &usage, nullptr,
                                 &len));
     std::vector<BYTE> encoded(len);
-    REQUIRE(::CryptEncodeObject(X509_ASN_ENCODING, X509_ENHANCED_KEY_USAGE, &usage,
+    REQUIRE(::CryptEncodeObject(X509_ASN_ENCODING, szOID_ENHANCED_KEY_USAGE, &usage,
                                 encoded.data(), &len));
     encoded.resize(len);
     set_blob_property(entry, tls_detail::kDisallowedEkuProp, std::move(encoded));

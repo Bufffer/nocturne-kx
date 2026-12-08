@@ -964,14 +964,17 @@ inline bool windows_distrusts_in_part(PCCERT_CONTEXT cert) {
         !::CertGetCertificateContextProperty(cert, kDisallowedEkuProp, encoded.data(), &bytes)) {
         return true;
     }
+    // The list is encoded like the EKU extension. The structure is named by
+    // its OID: with OpenSSL included first, the Windows SDK may define the
+    // X509_* structure constants only with a WINCRYPT_ prefix.
     DWORD decoded = 0;
-    if (!::CryptDecodeObject(X509_ASN_ENCODING, X509_ENHANCED_KEY_USAGE, encoded.data(), bytes,
+    if (!::CryptDecodeObject(X509_ASN_ENCODING, szOID_ENHANCED_KEY_USAGE, encoded.data(), bytes,
                              0, nullptr, &decoded)) {
         return true;
     }
     auto usage = enhkey_usage_buffer(decoded);
     decoded = byte_size(usage);
-    if (!::CryptDecodeObject(X509_ASN_ENCODING, X509_ENHANCED_KEY_USAGE, encoded.data(), bytes,
+    if (!::CryptDecodeObject(X509_ASN_ENCODING, szOID_ENHANCED_KEY_USAGE, encoded.data(), bytes,
                              0, usage.data(), &decoded)) {
         return true;
     }
