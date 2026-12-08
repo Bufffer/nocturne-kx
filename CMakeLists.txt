@@ -656,8 +656,8 @@ if(BUILD_FUZZER)
     # macro guards the main()), so it pulls in the encrypt_packet_kem /
     # decrypt_packet_kem references to KEMFactory. Those symbols live in
     # kem_interface.cpp and kem_factory.cpp — link them explicitly here.
-    # The factory's PQC backends are gated by #ifdef NOCTURNE_ENABLE_PQC, so
-    # this stays compatible with the fuzzer's ENABLE_PQC=OFF build.
+    # The factory's PQC backends are gated by #ifdef NOCTURNE_ENABLE_PQC;
+    # with ENABLE_PQC=ON they need liboqs, wired up below.
     add_executable(nocturne-fuzzer
         tests/fuzzer_main.cpp
         src/core/side_channel.cpp
@@ -679,6 +679,10 @@ if(BUILD_FUZZER)
 
     # Link libraries
     target_link_libraries(nocturne-fuzzer ${SODIUM_LIBRARIES})
+    if(ENABLE_PQC)
+        target_include_directories(nocturne-fuzzer PRIVATE ${LIBOQS_INCLUDE_DIR})
+        target_link_libraries(nocturne-fuzzer ${LIBOQS_LIBRARY})
+    endif()
 
     # Use Clang's default stdlib (libstdc++ on Ubuntu/Debian). libFuzzer's
     # runtime is shipped pre-built against libstdc++, so forcing -stdlib=libc++
