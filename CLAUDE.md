@@ -47,4 +47,4 @@ cd build && ctest --output-on-failure
 
 ## Gotchas
 - Two `HSMInterface` definitions exist (inline in `nocturne-kx.cpp` and `nocturne::hsm::HSMInterface` in `src/hsm/`). Don't conflate.
-- Two `PKCS11HSM` classes too — the inline one in `nocturne-kx.cpp` is now a thin adapter that delegates to the production `nocturne::hsm::PKCS11HSM` via env vars (P1#4, commit `864d041`).
+- Two `PKCS11HSM` classes too — the inline one in `nocturne-kx.cpp` is now a thin adapter that delegates to the canonical `nocturne::hsm::PKCS11HSM` via env vars (P1#4, commit `864d041`).

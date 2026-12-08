@@ -98,10 +98,12 @@ what stops a second trusted signer from re-signing a packet as their own.
 ## HSM-backed Ed25519
 
 When `--sign-hsm-uri` is set, the CLI delegates the Ed25519 sign step
-to the HSM. The HSM never returns the secret key, every signature is
-computed on-device via `CKM_EDDSA`. See the [HSM guide](../guide/hsm).
+to the HSM. The CLI never asks the token for the secret key: every
+signature is computed on the token via `CKM_EDDSA`. Whether the key
+could be exported at all depends on its `CKA_SENSITIVE` /
+`CKA_EXTRACTABLE` attributes. See the [HSM guide](../guide/hsm).
 
-The PQ signer path (`--pqc-sign-key`) is a separate code path.
-no HSM support yet, since ML-DSA-aware HSMs are still rare. When
+The PQ signer path (`--pqc-sign-key`) is a separate code path with
+no HSM support: PQC signing keys are always files. When
 ML-DSA hardware lands, the `SignatureScheme` interface absorbs it
 without protocol changes; just add a new factory backend.
