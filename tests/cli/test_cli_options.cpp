@@ -697,3 +697,50 @@ TEST_CASE("the HSM passphrase may come from one option only", "[cli][options][pa
     CHECK_THROWS_WITH(nocturne::cli::parse_global_options(both.argc(), both.argv(), warn),
                       ContainsSubstring("give the HSM passphrase once"));
 }
+
+TEST_CASE("every passphrase source opens an NCHSM2 key through the global options",
+          "[cli][passphrase]") {
+    // The hand-off main() makes, argv -> GlobalOptions -> FileHSM, with a
+    // real NCHSM2 envelope. cli_e2e.sh cannot cover it: it has no way to
+    // write such an envelope (NKX-AUD-017(b)), so its passphrase cases sign
+    // with a raw key that needs no passphrase (Review CLI-6).
+    nocturne::check_sodium();
+    const ScopedEnv no_env{kPassEnv, nullptr};
+    std::array<std::uint8_t, crypto_sign_PUBLICKEYBYTES> pk{};
+    std::array<std::uint8_t, crypto_sign_SECRETKEYBYTES> sk{};
+    REQUIRE(crypto_sign_keypair(pk.data(), sk.data()) == 0);
+    ScratchDir     dir;
+    const fs::path key  = dir.path() / "signer.nchsm2";
+    const auto     blob = make_nchsm2(sk, "correct horse");
+    sodium_memzero(sk.data(), sk.size());
+    write_text(key, std::string_view{reinterpret_cast<const char*>(blob.data()), blob.size()});
+    const fs::path plain = dir.path() / "plain.pass";
+    const fs::path bom   = dir.path() / "bom.pass";
+    const fs::path wrong = dir.path() / "wrong.pass";
+    write_text(plain, "correct horse\n");
+    write_text(bom, "\xEF\xBB\xBF" "correct horse\r\n");
+    write_text(wrong, "correct horses\n");
+
+    std::ostringstream warn;
+    const auto         signer_key_of = [&](Argv argv) {
+        const auto g = nocturne::cli::parse_global_options(argv.argc(), argv.argv(), warn);
+        return FileHSM{key, g.hsm_passphrase()}.get_public_key();
+    };
+    CHECK(signer_key_of({"nocturne-kx", "encrypt", "--hsm-pass-file", plain.string()}) == pk);
+    CHECK(signer_key_of({"nocturne-kx", "--hsm-pass-file", bom.string(), "encrypt"}) == pk);
+    CHECK(signer_key_of({"nocturne-kx", "encrypt", "--hsm-pass", "correct horse"}) == pk);
+    {
+        INFO("standard input, with the plaintext after the passphrase line");
+        int fds[2] = {-1, -1};
+        REQUIRE(fd_pipe(fds) == 0);
+        REQUIRE(fd_write(fds[1], "correct horse\nplaintext") == 23);
+        fd_close(fds[1]);
+        const StdinFrom stdin_from{fds[0]};
+        fd_close(fds[0]);
+        CHECK(signer_key_of({"nocturne-kx", "encrypt", "--hsm-pass-file", "-"}) == pk);
+        CHECK(rest_of_stdin() == "plaintext");
+    }
+    CHECK_THROWS_WITH(signer_key_of({"nocturne-kx", "encrypt", "--hsm-pass-file", wrong.string()}),
+                      ContainsSubstring("decryption failed"));
+    CHECK_THROWS_WITH(signer_key_of({"nocturne-kx", "encrypt"}), ContainsSubstring("--hsm-pass-file"));
+}
