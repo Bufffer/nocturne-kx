@@ -146,7 +146,7 @@ What CI (GitHub Actions) runs on pushes and pull requests to `main`:
 | KEM | ML-KEM-1024 | NIST category 5 | NIST FIPS 203 (liboqs) |
 | KEM | X25519 | 256-bit | RFC 7748 |
 | AEAD | XChaCha20-Poly1305 | 256-bit | draft-irtf-cfrg-xchacha (libsodium) |
-| Hash / KDF | BLAKE2b, 256-bit output (keyed for KDFs) | 256-bit | RFC 7693 |
+| Hash / KDF | BLAKE2b, 256-bit output (keyed for most KDFs; the X-Wing-style hybrid KEM combiner is unkeyed) | 256-bit | RFC 7693 |
 | Signature | Ed25519 | 256-bit | RFC 8032 |
 | Signature | ML-DSA-87 | NIST category 5 | NIST FIPS 204 (liboqs) |
 

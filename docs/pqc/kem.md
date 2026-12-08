@@ -97,8 +97,8 @@ because it would complicate the constant-time analysis.
 |------------------------|-------|
 | `KemTypeUnknown`       | Requested wire ID is not compiled in. Adversarial type byte from a malformed packet. |
 | `KemSizeMismatch`      | `receiver_pk` size doesn't match the declared KEM type. |
-| `KemEncapsulateFailed` | libsodium / liboqs internal failure (extremely rare; usually a build issue). |
-| `KemDecapsulateFailed` | Ciphertext doesn't decapsulate against this secret key. Either a wrong key, active tampering, or a hybrid ciphertext version this build does not accept (e.g. 4, from a build before the X-Wing-style combiner). |
+| `KemEncapsulateFailed` | The receiver public key was refused: its X25519 half is a low-order point, or its ML-KEM half fails liboqs's FIPS 203 key check (corrupted or malicious key file). Otherwise a libsodium / liboqs internal failure (extremely rare; usually a build issue). |
+| `KemDecapsulateFailed` | The KEM refused the ciphertext or the secret key before deriving a key: a hybrid ciphertext version other than 5 (4: written by a build before the X-Wing-style combiner, so decrypt it with that build and re-encrypt; any other value: a damaged or tampered packet), a low-order X25519 ephemeral key (tampered or malicious packet), or an ML-KEM secret key that liboqs's FIPS 203 key check rejects (corrupted key file). A well-formed but wrong secret key, and other changes to the ciphertext, give `AeadAuthFailed` instead. With a pinned signer, tampering is caught first, as `SignatureVerifyFailed`. |
 
 `KEMInterface` itself throws (`std::invalid_argument`,
 `std::runtime_error`); `encrypt_packet_kem` / `decrypt_packet_kem`

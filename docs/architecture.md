@@ -118,8 +118,10 @@ In practice that means:
 - AEAD: `crypto_aead_xchacha20poly1305_ietf_*`
 - DH: `crypto_kx_*` and `crypto_scalarmult_*`
 - Signatures: `crypto_sign_*` (Ed25519, RFC 8032 deterministic)
-- Hash and KDF: `crypto_generichash_*` (BLAKE2b, keyed with a label per
-  purpose); the handshake also uses `crypto_kdf_derive_from_key`
+- Hash and KDF: `crypto_generichash_*` (BLAKE2b; most derivations use
+  their label as the BLAKE2b key, while the hybrid KEM combiner and the
+  PQC signer key id hash an unkeyed input that contains the label); the
+  handshake also uses `crypto_kdf_derive_from_key`
 - MAC: `crypto_auth` (HMAC-SHA-512-256, handshake key confirmation)
 - Password hashing: `crypto_pwhash` (Argon2id, `NCHSM2` key envelopes)
 - RNG: `randombytes_buf` (and `OQS_randombytes_*` inside liboqs)

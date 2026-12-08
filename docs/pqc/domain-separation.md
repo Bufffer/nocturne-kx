@@ -98,10 +98,13 @@ collision.
 
 ## Verifying domain separation
 
-Nothing records the protocol version at run time; the audit log does
-not log encrypt or decrypt operations at all. The labels are the fixed
-strings in the table above. Apart from the PQC signer key id, no
-derivation has a known-answer test (NKX-AUD-032), so a changed label
+Nothing logs the versions or labels in use at run time; the audit log
+does not log encrypt or decrypt operations at all. The labels are the
+fixed strings in the table above. Two derivations have known-answer
+tests: the hybrid KEM combiner (`tests/pqc/test_pqc_vectors.cpp`, tag
+`[combiner]`, which also pins `COMBINER_LABEL` and `CIPHERTEXT_VERSION`)
+and the PQC signer key id (`tests/protocol/test_packet_security.cpp`).
+No other derivation has one (NKX-AUD-032), so a changed label there
 shows up only when a peer built from older code fails to decrypt. If you
 see the same ciphertext under two different contexts, file an issue;
 that is a domain-separation regression.

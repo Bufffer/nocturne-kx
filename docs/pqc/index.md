@@ -12,9 +12,10 @@ Nocturne-KX uses post-quantum cryptography in two places:
 
 Both surfaces have a **hybrid mode**, and it is the recommended
 setting. It is not the default: the CLI uses `--kem x25519` and no PQC
-signature unless told otherwise. In hybrid KEM mode the two shared
-secrets are hashed together with keyed BLAKE2b, so recovering a packet
-key needs both; a hybrid signature is valid only if both halves verify.
+signature unless told otherwise. In hybrid KEM mode an X-Wing-style
+combiner (unkeyed BLAKE2b-256) hashes the two shared secrets together
+with the X25519 ciphertext and public key, so recovering a packet key
+needs both; a hybrid signature is valid only if both halves verify.
 
 ## Algorithm picker
 
