@@ -11,7 +11,7 @@ First tagged release of Nocturne-KX, a C++23 hybrid post-quantum cryptographic t
 - **Replay protection (opt-in)** — per-signer monotonic counters in an AEAD-encrypted on-disk DB, written via temp file + `rename(2)` (no fsync). Needs a pinned signer; rollback detection needs the `--tpm-counter` file, which is a plain file, not a TPM.
 - **PKCS#11 HSM signing** — the Ed25519 signing key can stay on a token (`CKM_EDDSA` through the v2.40 `CK_FUNCTION_LIST`); KEM and PQC keys are files. Tested against SoftHSM2 in CI; written for any module with `CKM_EDDSA`, but no other token has been tried.
 - **BLAKE2b hash-chained audit log** — optional per-record Ed25519 signatures, a mirror directory (owner-write bit cleared; not WORM), `audit-verify` CLI command. The CLI records only replay-DB rollback events and an optional anchor, and verification misses records cut from the end.
-- **TLS 1.3 transport** — `tls-send` / `tls-recv` CLI subcommands, optional mTLS, SNI.
+- **TLS 1.3 transport** — `tls-send` / `tls-recv` CLI subcommands, optional mTLS, SNI. `tls-send` verifies the server only with `--ca`, and the host name only with `--sni`; `tls-recv` serves one connection and has no timeouts.
 - **SIGMA handshake + Double Ratchet** — library code with `hs-demo` / `dr-demo`; not wired to packets. Packets have no forward secrecy, with or without `--ratchet`.
 - **Complete documentation site** — [bufffer.github.io/nocturne-kx](https://bufffer.github.io/nocturne-kx/)
 

@@ -7,7 +7,8 @@ description: Carry one encrypted Nocturne packet over TLS 1.3 with optional mTLS
 
 One-shot TLS 1.3 sender and receiver pair. The on-the-wire payload
 is the same opaque packet `encrypt` produced, TLS just provides
-reachability, server authentication, and optional mTLS.
+reachability, server authentication when you pass `--ca` (and `--sni`
+for the host name), and optional mTLS.
 
 See the [TLS guide](../guide/tls) for the operational story; this
 page documents the flags.
@@ -108,17 +109,17 @@ nocturne-kx tls-send \
   handshake, 30 s without progress while a frame is sent or received.
   Library callers set them in `TlsConfig`.
 
-These are intentional. TLS-the-protocol has too many knobs that
-weaken it; we picked the conservative end of every one.
+These are intentional. Server verification, on the other hand, is off
+unless you pass `--ca` (and `--sni`).
 
 ## Build requirement
 
 `tls-send` / `tls-recv` only exist when the binary was built with
-`-DENABLE_TLS_TRANSPORT=ON` (default on Linux/macOS where OpenSSL is
-available). Without that, both subcommands print:
+`-DENABLE_TLS_TRANSPORT=ON` (the default) and CMake found OpenSSL.
+Without that, both subcommands print:
 
 ```
-ERR: this binary was built without the TLS transport
+ERR: this binary was built without the TLS transport (ENABLE_TLS_TRANSPORT=OFF or OpenSSL missing)
 exit 2
 ```
 
@@ -127,5 +128,4 @@ exit 2
 | Code | Meaning |
 |------|---------|
 | 0    | One packet sent / received cleanly.                    |
-| 1    | Usage error (missing flag, file).                       |
-| 2    | `tls-send`: connect, handshake or I/O error (including a time limit). `tls-recv`: the listening socket failed. Build without OpenSSL. |
+| 2    | Any failure: usage errors (unknown flag, missing `--port`), unreadable files, `tls-send` connect, handshake or I/O errors (including a time limit), a listening socket that fails in `tls-recv`, a build without OpenSSL. |

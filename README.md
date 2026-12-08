@@ -188,23 +188,19 @@ CI runs the `nocturne::hsm::PKCS11HSM` tests against a SoftHSM2 token; see the "
 
 ## TLS transport
 
-```bash
-# Start receiver
-./build/nocturne-kx tls-recv \
-  --cert server.pem --key server-key.pem \
-  --rx-pk ./keys/receiver_hybrid_pk.bin \
-  --rx-sk ./keys/receiver_hybrid_sk.bin \
-  --port 9443
+`tls-send` / `tls-recv` carry one packet made by `encrypt` over TLS 1.3; `decrypt` it afterwards.
 
-# Send from another terminal
-./build/nocturne-kx tls-send \
-  --host 127.0.0.1 --port 9443 \
-  --rx-pk ./keys/receiver_hybrid_pk.bin \
-  --kem hybrid \
-  --in message.txt
+```bash
+# Receiver: accepts one connection, writes the packet, exits
+./build/nocturne-kx tls-recv --port 9443 --bind 127.0.0.1 \
+  --cert server.pem --key server-key.pem --out msg.pkt
+
+# Sender, from another terminal
+./build/nocturne-kx tls-send --host 127.0.0.1 --port 9443 \
+  --ca ca.pem --sni localhost --in msg.pkt
 ```
 
-The TLS layer requires `ENABLE_TLS_TRANSPORT=ON` at build time and OpenSSL >= 3.0.
+Without `--ca`, `tls-send` does not verify the server certificate; with `--ca` but no `--sni`, it accepts any certificate that CA issued (NKX-AUD-012). `tls-recv` serves one connection, a failed handshake ends it, and there are no I/O timeouts (NKX-AUD-011). Without `--bind` it listens on the first wildcard address only, which on Windows is IPv6 (NKX-AUD-013). The TLS layer requires `ENABLE_TLS_TRANSPORT=ON` at build time and OpenSSL >= 3.0.
 
 
 ## Documentation
