@@ -67,7 +67,10 @@ reads `NOCTURNE_HSM_PASSPHRASE`.
 A file larger than its use allows is refused before it is read into
 memory: plaintext up to 1 048 560 bytes (1 MiB minus the 16-byte tag, the
 most a packet can carry), packet files up to 2 MiB, key files up to 8 KiB,
-passphrase files up to 4 KiB.
+passphrase files up to 4 KiB. `--audit-sign-key` is read no further than
+its 64 bytes (any other size leaves the log unsigned), and an
+`--audit-anchor` file over 64 KiB is not recorded. Any other input is
+refused past 64 MiB.
 
 ## Exit codes
 

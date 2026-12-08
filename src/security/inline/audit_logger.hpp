@@ -51,6 +51,8 @@
 
 #pragma once
 
+#include "../../core/file_io.hpp"
+
 #include <array>
 #include <chrono>
 #include <cstdint>
@@ -137,14 +139,20 @@ class AuditLogger {
             load_chain_state();
         }
         if (key_path && std::filesystem::exists(*key_path)) {
-            std::ifstream kf{*key_path, std::ios::binary};
-            std::vector<std::uint8_t> kb{(std::istreambuf_iterator<char>(kf)),
-                                          std::istreambuf_iterator<char>()};
-            if (kb.size() == crypto_sign_SECRETKEYBYTES) {
-                std::memcpy(sk_.data(), kb.data(), kb.size());
-                if (crypto_sign_ed25519_sk_to_pk(pk_.data(), sk_.data()) == 0) {
-                    sign_enabled_ = true;
-                }
+            // Straight into sk_ and no further than its size: no other copy
+            // of the key is made, and an oversized or endless file is never
+            // buffered (Review CLI-5 / XC-6). Anything but a readable
+            // 64-byte key leaves the log unsigned, as before.
+            std::size_t n = 0;
+            try {
+                n = nocturne::read_all_into(*key_path, sk_);
+            } catch (const std::exception&) {
+                n = 0;
+            }
+            if (n == sk_.size() && crypto_sign_ed25519_sk_to_pk(pk_.data(), sk_.data()) == 0) {
+                sign_enabled_ = true;
+            } else {
+                sodium_memzero(sk_.data(), sk_.size());
             }
         }
         if (anchor_file) {
@@ -152,6 +160,13 @@ class AuditLogger {
             maybe_anchor_from_file_unlocked(anchor_file);
         }
     }
+
+    // Not copyable or movable (the mutex), so declaring this costs nothing.
+    ~AuditLogger() { sodium_memzero(sk_.data(), sk_.size()); }
+
+    /// The largest anchor file that is read (an RFC 3161 token is a few
+    /// KiB); a larger one is not recorded.
+    static constexpr std::size_t kMaxAnchorBytes = 64 * 1024;
 
     /// @brief Append a record to the JSONL log under the running chain.
     /// @par Thread safety: Locked; safe to call concurrently.
@@ -245,9 +260,7 @@ class AuditLogger {
     {
         if (!anchor_file || !std::filesystem::exists(*anchor_file)) return;
         try {
-            std::ifstream af{*anchor_file, std::ios::binary};
-            std::vector<std::uint8_t> buf{(std::istreambuf_iterator<char>(af)),
-                                            std::istreambuf_iterator<char>()};
+            const auto        buf        = nocturne::read_all(*anchor_file, kMaxAnchorBytes);
             const std::string anchor_hex = hex_from(buf.data(), buf.size());
             append_record_unlocked(Severity::SECURITY, "ANCHOR", "TSA", anchor_hex);
         } catch (...) {

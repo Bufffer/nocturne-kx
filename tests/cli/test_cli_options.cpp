@@ -9,6 +9,7 @@
 #include "cli/global_options.hpp"
 #include "cli/passphrase.hpp"
 #include "hsm/inline/file_hsm.hpp"
+#include "security/inline/audit_logger.hpp"
 
 #include <array>
 #include <cstdint>
@@ -16,6 +17,7 @@
 #include <filesystem>
 #include <fstream>
 #include <initializer_list>
+#include <iterator>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -67,6 +69,11 @@ void write_text(const fs::path& p, std::string_view text) {
     std::ofstream f{p, std::ios::binary | std::ios::trunc};
     f.write(text.data(), static_cast<std::streamsize>(text.size()));
     REQUIRE(f.good());
+}
+
+std::string text_of(const fs::path& p) {
+    std::ifstream f{p, std::ios::binary};
+    return std::string{std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>()};
 }
 
 /// Sets (or, with nullptr, removes) an environment variable for a scope.
@@ -245,6 +252,45 @@ TEST_CASE("FileHSM loads a raw 64-byte key and refuses other sizes", "[cli][secr
     const fs::path big = dir.path() / "big.bin";
     write_text(big, std::string(4097, 'k'));
     CHECK_THROWS_WITH(FileHSM(big), ContainsSubstring("exceeds the 4096-byte limit"));
+}
+
+TEST_CASE("the audit log reads its signing key and its anchor with a cap",
+          "[cli][audit][limits]") {
+    nocturne::check_sodium();
+    ScratchDir dir;
+    std::array<std::uint8_t, crypto_sign_PUBLICKEYBYTES> pk{};
+    std::array<std::uint8_t, crypto_sign_SECRETKEYBYTES> sk{};
+    REQUIRE(crypto_sign_keypair(pk.data(), sk.data()) == 0);
+    const fs::path key = dir.path() / "audit_sk.bin";
+    write_text(key, std::string_view{reinterpret_cast<const char*>(sk.data()), sk.size()});
+    sodium_memzero(sk.data(), sk.size());
+    const auto log_with = [&](const std::string& name, const std::optional<fs::path>& sign_key,
+                              const std::optional<fs::path>& anchor) {
+        const fs::path log = dir.path() / name;
+        audit_log::AuditLogger{log, sign_key, anchor, std::nullopt}.log(audit_log::Severity::INFO,
+                                                                          "CAT", "SUB", "record");
+        return log;
+    };
+
+    INFO("a 64-byte key signs every record");
+    CHECK(audit_log::verify_chain(log_with("signed.jsonl", key, std::nullopt), pk).ok);
+
+    INFO("an anchor up to the cap is recorded; a larger one is not even read");
+    const fs::path anchor = dir.path() / "tsa.token";
+    write_text(anchor, std::string(audit_log::AuditLogger::kMaxAnchorBytes, 'a'));
+    CHECK_THAT(text_of(log_with("anchored.jsonl", std::nullopt, anchor)),
+               ContainsSubstring("\"cat\":\"ANCHOR\""));
+    write_text(anchor, std::string(audit_log::AuditLogger::kMaxAnchorBytes + 1, 'a'));
+    const fs::path big = log_with("big-anchor.jsonl", std::nullopt, anchor);
+    CHECK(text_of(big).find("ANCHOR") == std::string::npos);
+    CHECK(audit_log::verify_chain(big).ok);
+
+#ifndef _WIN32
+    INFO("an endless key or anchor is refused at the cap, not read until memory runs out");
+    const fs::path endless = log_with("endless.jsonl", fs::path{"/dev/zero"}, fs::path{"/dev/zero"});
+    CHECK(text_of(endless).find("ANCHOR") == std::string::npos);
+    CHECK(text_of(endless).find("\"sig\"") == std::string::npos);
+#endif
 }
 
 TEST_CASE("--hsm-pass-file reads the first line of a file or of standard input",
