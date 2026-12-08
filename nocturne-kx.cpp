@@ -346,8 +346,9 @@ Global options (before or after the subcommand):
                             rollback detection. Not a TPM: whoever can replace
                             the DB can usually replace this file too.
   --hsm-pass-file <file|->  Passphrase for an NCHSM2-encrypted FileHSM key: the
-                            first line of the file ('-' reads standard input).
-                            Without it, NOCTURNE_HSM_PASSPHRASE is used.
+                            first line of the file ('-' reads one line of
+                            standard input, with a prompt and echo off on a
+                            terminal). Without it, NOCTURNE_HSM_PASSPHRASE is used.
   --hsm-pass <str>          Deprecated: other local users can read it in the
                             process list. Prefer --hsm-pass-file.
 

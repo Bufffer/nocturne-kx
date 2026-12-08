@@ -18,7 +18,8 @@ with a URI:
 
 `FileHSM` accepts both raw 64 B Ed25519 secret keys and the encrypted
 `NCHSM2` format (Argon2id-derived AEAD). The CLI takes its passphrase
-from `--hsm-pass-file <file>` (`-` reads stdin) and hands it to
+from `--hsm-pass-file <file>` (`-` reads one line of stdin; on a terminal
+it prompts and turns echo off while you type) and hands it to
 `FileHSM` in-process; without that option, `NOCTURNE_HSM_PASSPHRASE` is
 used. `--hsm-pass` still works but is deprecated: argv is visible to
 other local users. Nothing in the toolkit writes `NCHSM2` files.

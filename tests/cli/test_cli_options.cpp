@@ -12,8 +12,12 @@
 #include "security/inline/audit_logger.hpp"
 
 #include <array>
+#include <atomic>
+#include <cerrno>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <initializer_list>
@@ -23,6 +27,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <thread>
 #include <vector>
 
 #include <sodium.h>
@@ -31,6 +36,7 @@
 #ifdef _WIN32
 #  include <io.h>
 #else
+#  include <termios.h>
 #  include <unistd.h>
 #endif
 
@@ -156,30 +162,37 @@ long long fd_write(int fd, std::string_view s) { return ::write(fd, s.data(), s.
 long long fd_read(int fd, char* buf, std::size_t n) { return ::read(fd, buf, n); }
 #endif
 
-/// Puts @p fd on standard input (descriptor 0) for a scope, then restores
-/// what was there. The caller may close @p fd once this is built.
-class StdinFrom {
+/// Puts @p fd on descriptor @p target for a scope, then restores what was
+/// there. The caller may close @p fd once this is built.
+class Redirect {
   public:
-    explicit StdinFrom(int fd) : saved_{fd_dup(0)} {
+    Redirect(int target, int fd) : target_{target}, saved_{fd_dup(target)} {
         REQUIRE(saved_ >= 0);
-        REQUIRE(fd_dup2(fd, 0) == 0);
+        REQUIRE(fd_dup2(fd, target) == target);
     }
-    ~StdinFrom() {
-        fd_dup2(saved_, 0);
+    ~Redirect() {
+        fd_dup2(saved_, target_);
         fd_close(saved_);
     }
-    StdinFrom(const StdinFrom&)            = delete;
-    StdinFrom& operator=(const StdinFrom&) = delete;
+    Redirect(const Redirect&)            = delete;
+    Redirect& operator=(const Redirect&) = delete;
 
   private:
+    int target_;
     int saved_;
 };
 
-/// Everything left on standard input.
-std::string rest_of_stdin() {
+/// Puts @p fd on standard input (descriptor 0) for a scope.
+class StdinFrom : public Redirect {
+  public:
+    explicit StdinFrom(int fd) : Redirect{0, fd} {}
+};
+
+/// Everything left on descriptor @p fd, standard input by default.
+std::string rest_of_stdin(int fd = 0) {
     std::string rest;
     char        buf[256];
-    for (long long n = 0; (n = fd_read(0, buf, sizeof buf)) > 0;) rest.append(buf, static_cast<std::size_t>(n));
+    for (long long n = 0; (n = fd_read(fd, buf, sizeof buf)) > 0;) rest.append(buf, static_cast<std::size_t>(n));
     return rest;
 }
 
@@ -448,6 +461,149 @@ TEST_CASE("a file redirected to standard input is recognised by its name",
     fd_close(fds[0]);
     fd_close(fds[1]);
 }
+
+#ifndef _WIN32
+TEST_CASE("--hsm-pass-file - on a terminal prompts and reads with echo off",
+          "[cli][passphrase][tty]") {
+    // It used to read the terminal as it was: no prompt, and every typed
+    // character echoed to the screen (Review CLI-3).
+    const int master = ::posix_openpt(O_RDWR | O_NOCTTY);
+    if (master < 0) SKIP("no pseudo-terminal: " << std::strerror(errno));
+    REQUIRE(::grantpt(master) == 0);
+    REQUIRE(::unlockpt(master) == 0);
+    const int slave = ::open(::ptsname(master), O_RDWR | O_NOCTTY);
+    REQUIRE(slave >= 0);
+    termios before{};
+    REQUIRE(::tcgetattr(slave, &before) == 0);
+    REQUIRE((before.c_lflag & ECHO) != 0);
+    int err[2] = {-1, -1};
+    REQUIRE(fd_pipe(err) == 0);
+
+    std::string       passphrase;
+    std::atomic<bool> echo_was_off{false};
+    {
+        const StdinFrom stdin_from{slave};
+        const Redirect  stderr_to{2, err[1]};
+        // Types the line once echo is off (or after 5 s, so a failure ends).
+        const std::jthread typist{[&] {
+            for (int i = 0; i < 500 && !echo_was_off; ++i) {
+                termios t{};
+                if (::tcgetattr(slave, &t) == 0 && (t.c_lflag & ECHO) == 0) echo_was_off = true;
+                else std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+            (void)fd_write(master, "s3cret\n");
+        }};
+        passphrase = std::string{SecretPassphrase::read_from_file("-").view()};
+    }
+    fd_close(err[1]);
+    const std::string prompt = rest_of_stdin(err[0]);
+    fd_close(err[0]);
+    termios after{};
+    REQUIRE(::tcgetattr(slave, &after) == 0);
+    REQUIRE(::fcntl(master, F_SETFL, O_NONBLOCK) == 0);
+    char       echoed[64];
+    const auto echoed_len = ::read(master, echoed, sizeof echoed);
+    fd_close(slave);
+    fd_close(master);
+
+    CHECK(passphrase == "s3cret");
+    CHECK(echo_was_off);
+    CHECK_THAT(prompt, ContainsSubstring("passphrase: "));
+    CHECK(after.c_lflag == before.c_lflag);  // Echo is back on.
+    CHECK(echoed_len <= 0);                  // Nothing was echoed.
+}
+#else
+namespace {
+/// Types @p text into the console input buffer as key presses.
+void type_into_console(HANDLE console, const std::wstring& text) {
+    std::vector<INPUT_RECORD> keys;
+    for (const wchar_t c : text) {
+        for (const BOOL down : {TRUE, FALSE}) {
+            INPUT_RECORD r{};
+            r.EventType                        = KEY_EVENT;
+            r.Event.KeyEvent.bKeyDown          = down;
+            r.Event.KeyEvent.wRepeatCount      = 1;
+            r.Event.KeyEvent.wVirtualKeyCode   = c == L'\r' ? VK_RETURN : 0;
+            r.Event.KeyEvent.uChar.UnicodeChar = c;
+            keys.push_back(r);
+        }
+    }
+    DWORD written = 0;
+    ::WriteConsoleInputW(console, keys.data(), static_cast<DWORD>(keys.size()), &written);
+}
+}  // namespace
+
+TEST_CASE("--hsm-pass-file - on a console reads with echo off and returns UTF-8",
+          "[cli][passphrase][tty]") {
+    // It used to read the console as it was: no prompt, echo on, and the
+    // bytes in the console code page instead of UTF-8 (Review CLI-3, CLI-4).
+    const auto open_console_input = [] {
+        return ::CreateFileW(L"CONIN$", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                             nullptr, OPEN_EXISTING, 0, nullptr);
+    };
+    // The test's own console (possibly windowless), or a new one.
+    HANDLE console   = open_console_input();
+    bool   allocated = false;
+    if (console == INVALID_HANDLE_VALUE) {
+        if (!::AllocConsole()) SKIP("no console");
+        allocated = true;
+        console   = open_console_input();
+    }
+    struct ConsoleRelease {
+        bool allocated;
+        ~ConsoleRelease() {
+            if (allocated) ::FreeConsole();
+        }
+    } const release{allocated};
+    if (console == INVALID_HANDLE_VALUE) SKIP("cannot open the console input");
+    const int fd = ::_open_osfhandle(reinterpret_cast<intptr_t>(console), _O_RDONLY | _O_BINARY);
+    REQUIRE(fd >= 0);  // fd owns the handle from here on.
+    DWORD before = 0;
+    REQUIRE(::GetConsoleMode(console, &before));
+    ::FlushConsoleInputBuffer(console);
+    int err[2] = {-1, -1};
+    REQUIRE(fd_pipe(err) == 0);
+
+    // U+015F (s with cedilla) is 0x9F in code page 857, C5 9F in UTF-8.
+    const std::wstring typed = std::wstring(1, wchar_t{0x015F}) + L"ifre\r";
+    std::string        passphrase;
+    std::atomic<bool>  echo_was_off{false};
+    std::atomic<bool>  done{false};
+    {
+        const StdinFrom stdin_from{fd};
+        const Redirect  stderr_to{2, err[1]};
+        const std::jthread typist{[&] {
+            for (int i = 0; i < 500 && !echo_was_off; ++i) {
+                DWORD mode = 0;
+                if (::GetConsoleMode(console, &mode) && (mode & ENABLE_ECHO_INPUT) == 0) echo_was_off = true;
+                else std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+            type_into_console(console, typed);
+            // Should the read miss that line, an Enter still ends it.
+            for (int i = 0; i < 500 && !done; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            if (!done) type_into_console(console, L"\r");
+        }};
+        try {
+            passphrase = std::string{SecretPassphrase::read_from_file("-").view()};
+        } catch (...) {
+            done = true;
+            throw;
+        }
+        done = true;
+    }
+    fd_close(err[1]);
+    const std::string prompt = rest_of_stdin(err[0]);
+    fd_close(err[0]);
+    DWORD after = 0;
+    REQUIRE(::GetConsoleMode(console, &after));
+    fd_close(fd);
+
+    CHECK(passphrase == "\xC5\x9F" "ifre");
+    CHECK(echo_was_off);
+    CHECK_THAT(prompt, ContainsSubstring("passphrase: "));
+    CHECK(after == before);
+}
+#endif
 
 TEST_CASE("a passphrase taken from argv is wiped there", "[cli][passphrase]") {
     Argv args{"nocturne-kx", "hunter2"};
