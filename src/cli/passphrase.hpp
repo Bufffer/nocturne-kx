@@ -129,7 +129,8 @@ class SecretPassphrase {
         }
         const std::string name = from_stdin ? std::string{"standard input"} : "'" + p.string() + "'";
 #ifdef _WIN32
-        const int fd = from_stdin ? 0 : ::_wopen(p.c_str(), _O_RDONLY | _O_BINARY);
+        // Not inherited by child processes, as O_CLOEXEC below (Review XC-9).
+        const int fd = from_stdin ? 0 : ::_wopen(p.c_str(), _O_RDONLY | _O_BINARY | _O_NOINHERIT);
 #else
         const int fd = from_stdin ? STDIN_FILENO : ::open(p.c_str(), O_RDONLY | O_CLOEXEC);
 #endif
