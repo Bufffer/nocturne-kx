@@ -882,6 +882,12 @@ int main(int argc, char** argv) {
                 auto pkt = read_all(in, MAX_PACKET_FILE_SIZE);
                 static_assert(MAX_PACKET_FILE_SIZE <= TcpTlsTransport::kMaxPayload,
                               "every packet the CLI accepts must fit in one TLS frame");
+                // Checked before make_data(), which uses up a sequence
+                // number (Review TLS-4), and before connecting.
+                if (!TcpTlsTransport::fits(0, pkt.size())) {
+                    throw std::runtime_error("packet of " + std::to_string(pkt.size()) +
+                                             " bytes does not fit in one TLS frame");
+                }
 
                 Session sess(1, FeatureSet{});
                 TcpTlsTransport t(sess, host, port, cfg);

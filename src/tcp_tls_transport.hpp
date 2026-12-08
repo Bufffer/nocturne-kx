@@ -1039,7 +1039,8 @@ public:
     static constexpr std::size_t kMaxFrameSize = kMaxPayload + kDataFrameOverhead;
 
     /// True if a DATA frame with @p aad_size bytes of AAD and @p ct_size
-    /// bytes of ciphertext fits in one frame.
+    /// bytes of ciphertext fits in one frame. Check it before
+    /// Session::make_data(), which uses up a sequence number (see send()).
     static constexpr bool fits(std::size_t aad_size, std::size_t ct_size) noexcept {
         return aad_size <= kMaxPayload && ct_size <= kMaxPayload - aad_size;
     }
@@ -1063,7 +1064,11 @@ public:
      *
      * @throws std::length_error for a DATA payload over kMaxPayload (see
      *         fits()), before anything is serialized or written (the peer
-     *         would refuse the frame).
+     *         would refuse the frame). The transport is closed as well:
+     *         make_data() has already used up the frame's sequence number,
+     *         and the peer's Session would NAK every later frame (Review
+     *         TLS-4). Check fits() before make_data() to keep the
+     *         connection.
      */
     void send(const Frame& f) {
         if (!is_open()) throw std::runtime_error("TLS send on closed transport");
@@ -1072,10 +1077,14 @@ public:
         // also wrap past 4 GiB (Review TLS-10).
         if (static_cast<FrameType>(f.header.type) == FrameType::DATA && f.data &&
             !fits(f.data->aad.size(), f.data->ciphertext.size())) {
-            throw std::length_error(
-                "TLS frame payload of " +
-                std::to_string(f.data->aad.size() + f.data->ciphertext.size()) +
-                " bytes exceeds the " + std::to_string(kMaxPayload) + "-byte cap");
+            const std::size_t payload = f.data->aad.size() + f.data->ciphertext.size();
+            // Nothing is written, so the stream itself is intact; but a
+            // connection that went on would only carry frames the peer
+            // must NAK. End it cleanly instead.
+            close();
+            throw std::length_error("TLS frame payload of " + std::to_string(payload) +
+                                    " bytes exceeds the " + std::to_string(kMaxPayload) +
+                                    "-byte cap; the transport is closed");
         }
         Bytes wire = serialize_frame(f, kLengthPrefix);
         const std::size_t n = wire.size() - kLengthPrefix;  // at most kMaxFrameSize

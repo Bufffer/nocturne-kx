@@ -1215,32 +1215,81 @@ TEST_CASE("TcpTlsTransport disables Nagle on both ends", "[transport][tls]") {
     CHECK(server_nodelay.get() == 1);
 }
 
-TEST_CASE("TcpTlsTransport::send refuses a frame over the cap before writing it",
+TEST_CASE("an oversized DATA frame never leaves the two Sessions out of step",
           "[transport][tls]") {
+    // make_data() uses up a sequence number. send() used to refuse an
+    // oversized frame and keep the connection open: the receiver's Session
+    // then NAKed every later frame, and nothing was ACKed again (Review
+    // TLS-4). Callers check fits() before make_data(); a frame refused
+    // anyway now ends the connection.
+    CHECK(TcpTlsTransport::fits(0, TcpTlsTransport::kMaxPayload));
+    CHECK(TcpTlsTransport::fits(16, TcpTlsTransport::kMaxPayload - 16));
+    CHECK_FALSE(TcpTlsTransport::fits(0, TcpTlsTransport::kMaxPayload + 1));
+    CHECK_FALSE(TcpTlsTransport::fits(1, TcpTlsTransport::kMaxPayload));
+    CHECK_FALSE(TcpTlsTransport::fits(SIZE_MAX, 2));  // no wrap-around
+
     EphemeralCert ec;
     TlsAcceptor acceptor("127.0.0.1", 0, server_config(ec));
     const uint16_t port = acceptor.local_port();
 
-    std::future<Bytes> server;
+    struct Seen {
+        std::vector<uint64_t> data_seqs;
+        std::vector<FrameType> feedback;
+        bool clean_close = false;
+        std::string error;
+    };
+    std::future<Seen> server;
     AcceptUnblocker unblock(port);
+    // A receiver driven by its Session, the way tls-recv is.
     server = std::async(std::launch::async, [&acceptor] {
+        Seen r;
         Session sess(1, FeatureSet{});
         TcpTlsTransport srv = acceptor.accept(sess);
-        auto f = srv.receive_blocking();
-        if (!f || !f->data) throw std::runtime_error("no DATA frame arrived");
-        return std::move(f->data->ciphertext);
+        try {
+            while (auto f = srv.receive_blocking()) {
+                if (static_cast<FrameType>(f->header.type) == FrameType::DATA) {
+                    r.data_seqs.push_back(f->header.seq);
+                }
+                if (auto fb = sess.on_receive(*f)) {
+                    r.feedback.push_back(static_cast<FrameType>(fb->header.type));
+                    srv.send(*fb);
+                }
+            }
+            r.clean_close = true;
+        } catch (const std::exception& e) {
+            r.error = e.what();
+        }
+        return r;
     });
 
     Session sess(2, FeatureSet{});
     TcpTlsTransport client(sess, "127.0.0.1", port, client_config(ec));
-    Bytes huge(TcpTlsTransport::kMaxFrameSize, 0x11);  // plus the frame header: too big
-    CHECK_THROWS_AS(client.send(sess.make_data({}, std::move(huge))), std::length_error);
-    // Nothing reached the wire: the connection still carries the next frame.
-    REQUIRE(client.is_open());
-    client.send(sess.make_data({}, Bytes{1, 2}));
+    // tls-send's order: a packet that does not fit gets no frame at all...
+    Bytes too_big(TcpTlsTransport::kMaxPayload + 1, 0x11);
+    REQUIRE_FALSE(TcpTlsTransport::fits(0, too_big.size()));
+    // ... so the next packet is DATA seq 1, and the receiver ACKs it.
+    const Frame first = sess.make_data({}, Bytes{1, 2});
+    CHECK(first.header.seq == 1);
+    client.send(first);
+    auto ack = client.receive_blocking();
+    REQUIRE(ack.has_value());
+    REQUIRE(static_cast<FrameType>(ack->header.type) == FrameType::ACK);
+    CHECK(ack->ack->ack_seq == 1);
+
+    // Refused after make_data() has used seq 2: the connection ends cleanly
+    // instead of carrying frames that the receiver can only NAK.
+    CHECK_THROWS_AS(client.send(sess.make_data({}, std::move(too_big))), std::length_error);
+    CHECK_FALSE(client.is_open());
+    CHECK_THROWS(client.send(sess.make_data({}, Bytes{3})));
+    client.close();  // a no-op unless the refusal left the connection open
+
     REQUIRE(server.wait_for(10s) == std::future_status::ready);
     unblock.dismiss();
-    CHECK(server.get() == Bytes{1, 2});
+    const Seen r = server.get();
+    INFO(r.error);
+    CHECK(r.clean_close);
+    CHECK(r.data_seqs == std::vector<uint64_t>{1});
+    CHECK(r.feedback == std::vector<FrameType>{FrameType::ACK});  // and no NAK
 }
 
 TEST_CASE("TlsAcceptor on every interface accepts IPv4 and IPv6 clients",
