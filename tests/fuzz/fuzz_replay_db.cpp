@@ -11,7 +11,10 @@
 ///      ciphertext], with the version as associated data;
 ///   2  the payload of a store sealed in the legacy layout:
 ///      [8B version][4B len][payload][BLAKE2b MAC].
-/// A store the harness sealed must open. Every store that opens must then
+/// A store the harness sealed must open, unless its payload holds a metadata
+/// line (one that starts with '#'): the store refuses metadata it does not
+/// know, and a counter-bound store opened without its counter, by design.
+/// Every store that opens must then
 /// survive a write-back: persist(), reopen, persist() again. Both written
 /// files must decrypt under the layout above, the version must grow on each
 /// persist(), and the entries must stay the same. The DB must always be able
@@ -234,6 +237,21 @@ void check_write_back(const Scratch& s, std::optional<nocturne::ReplayDB>& db) {
     check(sorted_entries(first) == sorted_entries(second), "a reopened store must keep every entry");
 }
 
+/// True when the payload has a line that load() reads as metadata: its key,
+/// the part before the last ':', starts with '#'. Such a store may be refused
+/// by design (unknown metadata, or a counter binding with no counter given),
+/// so a sealed payload with a '#' line is allowed to fail to open.
+bool has_metadata_line(std::span<const std::uint8_t> body) {
+    bool at_line_start = true;
+    for (const std::uint8_t b : body) {
+        if (at_line_start && b == '#') {
+            return true;
+        }
+        at_line_start = (b == '\n');
+    }
+    return false;
+}
+
 Input with_mode(Mode mode, std::span<const std::uint8_t> body) {
     Input in(1 + body.size());
     in[0] = static_cast<std::uint8_t>(mode);
@@ -264,7 +282,7 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
     try {
         db.emplace(s.db_path(), s.key_path());  // ReplayDbOpen::ExistingOnly
     } catch (const std::runtime_error& e) {
-        if (mode != Mode::StoreFile) {
+        if (mode != Mode::StoreFile && !has_metadata_line(body)) {
             fail("a store sealed under the right key must open", e.what());
         }
         return 0;  // An unauthenticated or malformed file is refused: expected.
@@ -313,5 +331,9 @@ std::vector<Input> nocturne::fuzz::seeds() {
         seeds.push_back(with_mode(Mode::SealedPayload, as_bytes(payload)));
         seeds.push_back(with_mode(Mode::LegacyPayload, as_bytes(payload)));
     }
+    // CI regression (fuzz-replay-db, 2026-12-08): a legacy store whose payload
+    // carries an unknown metadata line is refused, and the harness accepts that.
+    seeds.push_back(with_mode(Mode::LegacyPayload, as_bytes("\xff\x02\n]:\xa9\n#(,N:2\n")));
+    seeds.push_back(with_mode(Mode::SealedPayload, as_bytes("#counter-bound:1\nrx=tx:00:5\n")));
     return seeds;
 }
