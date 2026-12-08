@@ -1168,31 +1168,40 @@ int main(int argc, char** argv) {
                 "sender_ed25519_sk.bin"
             };
             
+            // std::filesystem cannot see ACLs on Windows and reports every
+            // readable file as world-readable, so this asks the OS for the
+            // owner-only form gen-receiver/gen-signer create (Review CLI-9).
             for (const auto& key_file : key_files) {
-                if (std::filesystem::exists(key_file)) {
-                    const auto perms = std::filesystem::status(key_file).permissions();
-                    if ((perms & std::filesystem::perms::others_read) == std::filesystem::perms::none &&
-                        (perms & std::filesystem::perms::group_read) == std::filesystem::perms::none) {
-                        std::cout << "    ✓ " << key_file << " has secure permissions\n";
-                    } else {
-                        std::cout << "    ⚠ Warning: " << key_file << " has insecure permissions\n";
-                    }
-                } else {
+                if (!std::filesystem::exists(key_file)) {
                     std::cout << "    ℹ " << key_file << " not found here (not checked)\n";
+                    continue;
+                }
+                try {
+                    if (nocturne::is_owner_only(key_file)) {
+                        std::cout << "    ✓ " << key_file << " can be read by its owner only\n";
+                    } else {
+                        std::cout << "    ⚠ Warning: " << key_file
+                                  << " is not owner-only: other accounts can access it\n";
+                    }
+                } catch (const std::exception& e) {
+                    std::cout << "    ⚠ Warning: cannot check " << key_file << ": " << e.what() << "\n";
                 }
             }
 
-            // Check environment variables
+            // Check the secrets the CLI reads from the environment. Every
+            // child process inherits them (Review CLI-9).
             std::cout << "  Checking environment variables...\n";
-            // The variables nocturne-kx actually reads (PKCS#11 adapter, FileHSM).
-            const char* sensitive_vars[] = {"PKCS11_LIB", "NOCTURNE_HSM_PIN",
-                                            "NOCTURNE_HSM_PASSPHRASE", "NOCTURNE_HSM_FIPS"};
-            for (const auto& var : sensitive_vars) {
-                if (std::getenv(var)) {
-                    std::cout << "    ℹ " << var << " is set\n";
-                } else {
-                    std::cout << "    ℹ " << var << " is not set (may be optional)\n";
-                }
+            if (std::getenv("NOCTURNE_HSM_PASSPHRASE")) {
+                std::cout << "    ⚠ Warning: NOCTURNE_HSM_PASSPHRASE is set: child processes inherit "
+                             "it; prefer --hsm-pass-file\n";
+            } else {
+                std::cout << "    ✓ NOCTURNE_HSM_PASSPHRASE is not set\n";
+            }
+            if (std::getenv("NOCTURNE_HSM_PIN")) {
+                std::cout << "    ℹ NOCTURNE_HSM_PIN is set (the PKCS#11 PIN for hsm:// signers; "
+                             "child processes inherit it)\n";
+            } else {
+                std::cout << "    ℹ NOCTURNE_HSM_PIN is not set (needed only for hsm:// signers)\n";
             }
             
             std::cout << "Security check completed!\n";

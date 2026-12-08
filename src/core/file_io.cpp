@@ -27,6 +27,7 @@
 #    define NOMINMAX
 #  endif
 #  include <windows.h>
+#  include <aclapi.h>
 #else
 #  include <fcntl.h>
 #  include <sys/stat.h>
@@ -110,26 +111,30 @@ struct HandleCloser {
 };
 using UniqueHandle = std::unique_ptr<void, HandleCloser>;
 
+/// The TOKEN_USER of this process, which holds the SID of its user.
+std::vector<std::byte> current_token_user() {
+    HANDLE raw_token = nullptr;
+    if (!::OpenProcessToken(::GetCurrentProcess(), TOKEN_QUERY, &raw_token)) {
+        throw_os_error("OpenProcessToken", last_os_error());
+    }
+    const UniqueHandle token{raw_token};
+
+    DWORD len = 0;
+    ::GetTokenInformation(token.get(), TokenUser, nullptr, 0, &len);  // Sizes the buffer.
+    std::vector<std::byte> user(len);
+    if (len == 0 || !::GetTokenInformation(token.get(), TokenUser, user.data(), len, &len)) {
+        throw_os_error("GetTokenInformation", last_os_error());
+    }
+    return user;
+}
+
 /// Security attributes for a file that only the current user may open: a
 /// protected DACL (nothing is inherited from the directory) that holds one
 /// ACE granting the process' user full control. This is the closest Windows
 /// equivalent of mode 0600.
 class OwnerOnlySecurity {
   public:
-    OwnerOnlySecurity() {
-        HANDLE raw_token = nullptr;
-        if (!::OpenProcessToken(::GetCurrentProcess(), TOKEN_QUERY, &raw_token)) {
-            throw_os_error("OpenProcessToken", last_os_error());
-        }
-        const UniqueHandle token{raw_token};
-
-        DWORD len = 0;
-        ::GetTokenInformation(token.get(), TokenUser, nullptr, 0, &len);  // Sizes the buffer.
-        user_.resize(len);
-        if (len == 0 ||
-            !::GetTokenInformation(token.get(), TokenUser, user_.data(), len, &len)) {
-            throw_os_error("GetTokenInformation", last_os_error());
-        }
+    OwnerOnlySecurity() : user_{current_token_user()} {
         const PSID sid = reinterpret_cast<const TOKEN_USER*>(user_.data())->User.Sid;
 
         // One ACCESS_ALLOWED_ACE; the SID overlays its SidStart member.
@@ -506,6 +511,40 @@ class StagedFile {
 void write_secret_file(const std::filesystem::path& p, BytesView data) {
     StagedFile file{p, Access::OwnerOnly, data};
     file.commit();
+}
+
+bool is_owner_only(const std::filesystem::path& p) {
+#ifdef _WIN32
+    // The form OwnerOnlySecurity gives a file: a protected DACL whose only
+    // entry allows the current user.
+    PACL                 dacl = nullptr;
+    PSECURITY_DESCRIPTOR sd   = nullptr;
+    const DWORD rc = ::GetNamedSecurityInfoW(p.c_str(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr,
+                                             nullptr, &dacl, nullptr, &sd);
+    if (rc != ERROR_SUCCESS) {
+        throw_os_error("inspect", p, std::error_code{static_cast<int>(rc), std::system_category()});
+    }
+    struct LocalFreer {
+        void operator()(void* mem) const noexcept { ::LocalFree(mem); }
+    };
+    const std::unique_ptr<void, LocalFreer> owned_sd{sd};
+
+    SECURITY_DESCRIPTOR_CONTROL control  = 0;
+    DWORD                       revision = 0;
+    if (!::GetSecurityDescriptorControl(sd, &control, &revision)) throw_os_error("inspect", p, last_os_error());
+    // A NULL DACL lets everyone in.
+    if ((control & SE_DACL_PROTECTED) == 0 || dacl == nullptr || dacl->AceCount != 1) return false;
+    void* ace = nullptr;
+    if (!::GetAce(dacl, 0, &ace)) throw_os_error("inspect", p, last_os_error());
+    auto* const allowed = static_cast<ACCESS_ALLOWED_ACE*>(ace);
+    if (allowed->Header.AceType != ACCESS_ALLOWED_ACE_TYPE) return false;
+    auto user = current_token_user();
+    return ::EqualSid(&allowed->SidStart, reinterpret_cast<TOKEN_USER*>(user.data())->User.Sid) != FALSE;
+#else
+    struct stat st{};
+    if (::stat(p.c_str(), &st) != 0) throw_os_error("stat", p, last_os_error());
+    return (st.st_mode & (S_IRWXG | S_IRWXO)) == 0;
+#endif
 }
 
 void write_key_pair(const std::filesystem::path& pk_path, BytesView pk,

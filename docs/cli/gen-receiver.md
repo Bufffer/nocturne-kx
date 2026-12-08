@@ -54,9 +54,9 @@ nocturne-kx gen-receiver ./keys --kem mlkem
   then renamed into place, replacing any older pair, so a failure while
   writing (a full disk, a directory that refuses new files) leaves the old
   pair as it was. File systems without permissions (FAT, exFAT, some
-  network shares) cannot enforce either. `security-check` looks only at
-  `./receiver_x25519_sk.bin` and warns when the group or others can read
-  it.
+  network shares) cannot enforce either. `security-check`, run in the key
+  directory, warns about a secret key file that is not owner-only (on
+  Windows it reads the file's ACL).
 - Generate the keypair on the eventual receiver box and never transfer
   the secret key.
 - Receiver keys are always raw files. The passphrase-protected `NCHSM2`

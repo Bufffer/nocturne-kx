@@ -261,6 +261,25 @@ TEST_CASE("write_key_pair changes neither file when either cannot be written",
     CHECK(entries_of(dir.path()) == std::vector<std::string>{"pk.bin", "sk.bin"});
 }
 
+TEST_CASE("is_owner_only tells an owner-only key file from a readable one",
+          "[file_io][secrets]") {
+    // security-check judged Windows files by std::filesystem's permission
+    // bits, which copy the owner's bits to group and others there, so every
+    // key looked world-readable, owner-only ones included (Review CLI-9).
+    ScratchDir     dir;
+    const fs::path secret = dir.path() / "receiver_x25519_sk.bin";
+    const fs::path plain  = dir.path() / "receiver_x25519_pk.bin";
+    nocturne::write_secret_file(secret, Bytes(32, 0x11));
+    write_plain_file(plain, Bytes(32, 0x22));
+#ifndef _WIN32
+    REQUIRE(::chmod(plain.c_str(), 0644) == 0);
+#endif
+
+    CHECK(nocturne::is_owner_only(secret));
+    CHECK_FALSE(nocturne::is_owner_only(plain));
+    CHECK_THROWS_AS(nocturne::is_owner_only(dir.path() / "absent.bin"), nocturne::IOError);
+}
+
 TEST_CASE("write_secret_file fails without leaving anything behind",
           "[file_io][secrets]") {
     ScratchDir     dir;

@@ -131,4 +131,14 @@ void write_secret_file(const std::filesystem::path& p, BytesView data);
 void write_key_pair(const std::filesystem::path& pk_path, BytesView pk,
                     const std::filesystem::path& sk_path, BytesView sk);
 
+/// @brief Whether only the current user can access @p p: the form
+///        @ref write_secret_file gives a file.
+///
+/// POSIX: neither the group nor others hold any permission bit. Windows: a
+/// protected DACL (nothing inherited) whose only entry allows the current
+/// user. std::filesystem cannot answer this on Windows: it reports the
+/// owner's bits for group and others too (Review CLI-9).
+/// @par Exception safety: Throws @ref IOError when @p p cannot be inspected.
+[[nodiscard]] bool is_owner_only(const std::filesystem::path& p);
+
 }  // namespace nocturne

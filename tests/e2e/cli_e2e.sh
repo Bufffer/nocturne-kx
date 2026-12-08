@@ -132,6 +132,24 @@ owner_only perm/receiver_x25519_sk.bin || fail "regenerated secret key is readab
 [ "$(ls perm | wc -l)" -eq 4 ] || fail "unexpected files in perm/: $(ls perm)"
 pass "regenerating a key replaces a world-readable secret key file"
 
+# security-check reads the real permissions: owner-only keys pass on every
+# platform (on Windows it used to flag them all), a readable copy does not,
+# and it reports the environment variables the CLI actually reads
+# (Review CLI-9).
+check_out="$(cd perm && NOCTURNE_HSM_PASSPHRASE=x "$BIN" security-check 2>&1)" || fail "security-check exit code"
+for f in receiver_x25519_sk.bin sender_ed25519_sk.bin; do
+    grep -q "$f can be read by its owner only" <<<"$check_out" \
+        || { echo "$check_out" >&2; fail "security-check flags the owner-only $f"; }
+done
+grep -q "NOCTURNE_HSM_PASSPHRASE is set" <<<"$check_out" \
+    || { echo "$check_out" >&2; fail "security-check ignores NOCTURNE_HSM_PASSPHRASE"; }
+! grep -qE "HSM_SO_PIN|NOCTURNE_SECRET_KEY" <<<"$check_out" || fail "security-check reports variables nothing reads"
+mkdir -p loose && cp perm/sender_ed25519_sk.bin loose/ && chmod 644 loose/sender_ed25519_sk.bin
+check_out="$(cd loose && "$BIN" security-check 2>&1)" || fail "security-check exit code (loose)"
+grep -q "sender_ed25519_sk.bin is not owner-only" <<<"$check_out" \
+    || { echo "$check_out" >&2; fail "security-check misses a readable key file"; }
+pass "security-check reports real permissions and the variables the CLI reads"
+
 # A directory that refuses new entries while its key files stay writable:
 # regenerating fails before either file changes, so the old pair still
 # works. It used to rewrite the public key in place first (Review CLI-7).
