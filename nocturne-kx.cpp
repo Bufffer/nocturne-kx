@@ -417,12 +417,12 @@ int main(int argc, char** argv) {
 
         if (cmd == "gen-receiver") {
             if (args.size() < 2) { usage(); return 1; }
-            std::filesystem::path outdir = args[1];
+            const std::filesystem::path outdir{std::move(args[1])};
             std::string kem_str = "x25519";
             for (size_t i = 2; i < args.size(); ++i) {
                 if (args[i] == "--kem") {
                     if (i + 1 >= args.size()) throw std::runtime_error("missing value for --kem");
-                    kem_str = args[++i];
+                    kem_str = std::move(args[++i]);
                 } else {
                     throw std::runtime_error("unknown argument: " + args[i]);
                 }
