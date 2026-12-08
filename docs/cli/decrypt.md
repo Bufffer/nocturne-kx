@@ -40,7 +40,7 @@ decapsulation.
 | Flag                    | Effect |
 |-------------------------|--------|
 | `--expect-signer`       | Pin an Ed25519 public key. Missing or wrong-signer packets fail. |
-| `--min-rotation`        | Reject packets with `rotation_id` below this floor. |
+| `--min-rotation`        | Reject packets with `rotation_id` below this floor: a whole number from 0 to 4294967295 (a sign, trailing characters or a larger value are a usage error, exit 1). |
 | `--expect-pqc-signer`   | Pin a PQ signer PK. Pairs with `--pqc-sig-type`. |
 | `--pqc-sig-type`        | Required when `--expect-pqc-signer` is set. |
 | `--replay-db`           | Reject packets whose counter ≤ last seen for `(receiver, signer)`. Needs a pinned signer (`--expect-signer` or `--expect-pqc-signer`), else `ReplaySenderUnauthenticated`. The DB must exist: create it once with `replay-db-init`. A missing DB is refused, so deleting it cannot reset the counters; restoring an older copy is caught only with `--tpm-counter`. See [replay protection](../guide/replay). |

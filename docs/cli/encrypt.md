@@ -40,7 +40,7 @@ nocturne-kx encrypt \
 | `--kem`               | `x25519`| KEM algorithm. See [KEM modes](../pqc/kem). |
 | `--sign-hsm-uri`      | unset   | URI selecting an Ed25519 signer. `file://` reads a raw or `NCHSM2` SK file (an `NCHSM2` file takes its passphrase from `--hsm-pass-file` or `NOCTURNE_HSM_PASSPHRASE`); `hsm://` drives `PKCS11HSM`. |
 | `--aad`               | empty   | Associated authenticated data, covered by the AEAD tag. |
-| `--rotation-id`       | `0`     | Sender-chosen epoch number, authenticated with the packet. The receiver can floor it with `--min-rotation`. It does not identify a key. |
+| `--rotation-id`       | `0`     | Sender-chosen epoch number, a whole number from 0 to 4294967295 (anything else is a usage error, exit 1), authenticated with the packet. The receiver can floor it with `--min-rotation`. It does not identify a key. |
 | `--ratchet`           | off     | X25519 mode only (ignored with a warning for `--kem hybrid` / `mlkem`). Mixes a second ephemeral DH share into the AEAD key. It gives **no forward secrecy**: that DH is with the receiver's same long-term key, so whoever gets the receiver's secret key can still decrypt every recorded packet (NKX-AUD-007). Adds 32 B and extra X25519 work per packet. |
 | `--pqc-sign-key`      | unset   | Path to a PQ signer SK file (matches `--pqc-sig-type`'s SK size). |
 | `--pqc-sign-pk`       | unset   | Matching PQ signer PK file. Required with `--pqc-sign-key`; its key id is bound into the packet, and a PK that does not match the SK is refused (`SignerBindingMismatch`). |
