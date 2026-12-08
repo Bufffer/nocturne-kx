@@ -100,6 +100,13 @@ void write_all_raw(const std::filesystem::path& p,
 ///     current user full control and nobody else. No access control entry
 ///     is inherited from the directory.
 ///
+/// Durability: the file's data is flushed before the rename. On Windows the
+/// rename itself is written through (`MOVEFILE_WRITE_THROUGH`); on POSIX the
+/// containing directory is synced after the rename, so the new name survives
+/// a crash on file systems that honour fsync() on a directory. That sync is
+/// best effort: the file is already in place when it runs, so a file system
+/// that refuses it is not reported as an error.
+///
 /// What is not enforced: file systems without permissions or ACLs (FAT,
 /// exFAT, some network shares) ignore both. root, administrators and
 /// processes holding the backup privilege can still read the file. The

@@ -467,9 +467,35 @@ class StagedFile {
         }
 #endif
         guard_.disarm();
+#ifndef _WIN32
+        sync_parent_directory();
+#endif
     }
 
   private:
+#ifndef _WIN32
+    /// fsync() the directory that holds the target, so that the rename
+    /// survives a crash too (Review CLI-12 / XC-11); on Windows the rename
+    /// is written through instead. Best effort: the file is in place by
+    /// now, and a file system that cannot sync a directory is no reason to
+    /// report a failure.
+    void sync_parent_directory() const noexcept {
+        try {
+            std::filesystem::path dir = target_.parent_path();
+            if (dir.empty()) dir = ".";
+            int fd = -1;
+            do {
+                fd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+            } while (fd < 0 && errno == EINTR);
+            if (fd < 0) return;
+            const UniqueFd owned{fd};
+            (void)::fsync(owned.get());
+        } catch (...) {
+            // Only parent_path() can throw (bad_alloc); the sync is skipped.
+        }
+    }
+#endif
+
     const std::filesystem::path& target_;  // The caller's: StagedFile is only ever a local.
     std::filesystem::path        tmp_;
     TempFileGuard                guard_{tmp_};  // After tmp_, which it refers to.
