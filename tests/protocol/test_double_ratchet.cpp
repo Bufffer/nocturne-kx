@@ -5,18 +5,24 @@
 // implementation promises transactional decryption.
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/matchers/catch_matchers_string.hpp>
 
 #include "double_ratchet.hpp"
+#include "core/file_io.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstring>
 #include <deque>
 #include <filesystem>
+#include <optional>
 #include <random>
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <system_error>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -26,6 +32,8 @@
 using nocturne::DoubleRatchet;
 using nocturne::RatchetMessage;
 using nocturne::RatchetSessionManager;
+using nocturne::SessionFileStatus;
+using Catch::Matchers::ContainsSubstring;
 namespace dr = nocturne::dr;
 
 namespace {
@@ -767,43 +775,245 @@ TEST_CASE("DR: sessions keep working while a std::vector reallocates them", "[dr
     }
 }
 
-TEST_CASE("DR: session manager persists and restores live sessions", "[dr][e2e]") {
+TEST_CASE("DR: session managers exchange messages in memory", "[dr][e2e]") {
+    // Managers keep sessions in memory only (NKX-AUD-010). The conversation
+    // that used to cross a save and a restart now stays in memory, with a
+    // late message and its replay.
     init_sodium();
-    std::array<std::uint8_t, 8> tag{};
-    randombytes_buf(tag.data(), tag.size());
-    std::string suffix;
-    for (auto b : tag) suffix += "0123456789abcdef"[b & 0x0F];
-    const auto dir = std::filesystem::temp_directory_path() / ("nocturne-dr-test-" + suffix);
-    const auto dir_a = dir / "alice";
-    const auto dir_b = dir / "bob";
-
     const auto secret = random_secret();
     auto bob_kp = DoubleRatchet::generate_keypair();
     const Bytes ad = text("ad");
-    std::string id_a, id_b;
-    RatchetMessage pending{};
-    {
-        RatchetSessionManager ma(dir_a.string());
-        RatchetSessionManager mb(dir_b.string());
-        id_a = ma.create_session(secret, bob_kp.pk);
-        id_b = mb.create_responder_session(secret, std::move(bob_kp));
-        REQUIRE(mb.decrypt_message(id_b, ma.encrypt_message(id_a, text("one"), ad), ad) == text("one"));
-        REQUIRE(ma.decrypt_message(id_a, mb.encrypt_message(id_b, text("two"), ad), ad) == text("two"));
-        pending = ma.encrypt_message(id_a, text("in flight across restart"), ad);
-        REQUIRE(ma.save_session(id_a));
-        REQUIRE(mb.save_session(id_b));
+    RatchetSessionManager ma;
+    RatchetSessionManager mb;
+    const auto id_a = ma.create_session(secret, bob_kp.pk);
+    const auto id_b = mb.create_responder_session(secret, std::move(bob_kp));
+    REQUIRE(mb.decrypt_message(id_b, ma.encrypt_message(id_a, text("one"), ad), ad) == text("one"));
+    REQUIRE(ma.decrypt_message(id_a, mb.encrypt_message(id_b, text("two"), ad), ad) == text("two"));
+    const RatchetMessage late = ma.encrypt_message(id_a, text("delivered late"), ad);
+    REQUIRE(mb.decrypt_message(id_b, ma.encrypt_message(id_a, text("three"), ad), ad) == text("three"));
+    REQUIRE(mb.decrypt_message(id_b, late, ad) == text("delivered late"));
+    REQUIRE_THROWS_AS(mb.decrypt_message(id_b, late, ad), std::runtime_error);  // replay
+    REQUIRE(ma.decrypt_message(id_a, mb.encrypt_message(id_b, text("four"), ad), ad) == text("four"));
+    ma.remove_session(id_a);
+    CHECK_FALSE(ma.has_session(id_a));
+    CHECK_THROWS_AS(ma.encrypt_message(id_a, text("gone")), std::runtime_error);
+}
+
+// ---------------------------------------------------------------------------
+// Session storage (NKX-AUD-010). A manager given a storage path wrote every
+// session, private keys included, to "<id>.dr" in plaintext with default
+// permissions, also from its destructor, and loaded such files back without
+// an integrity check, with one nullopt for every kind of failure.
+// Persistence is disabled until sealed storage lands.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+/// A fresh path under the system temp directory, not created here. The
+/// destructor removes whatever ends up there.
+struct TempPath {
+    std::filesystem::path path;
+
+    TempPath() {
+        std::array<std::uint8_t, 8> tag{};
+        randombytes_buf(tag.data(), tag.size());
+        std::string suffix;
+        for (auto b : tag) {
+            suffix += "0123456789abcdef"[b >> 4];
+            suffix += "0123456789abcdef"[b & 0x0F];
+        }
+        path = std::filesystem::temp_directory_path() / ("nocturne-dr-test-" + suffix);
     }
-    {
-        RatchetSessionManager ma(dir_a.string());
-        RatchetSessionManager mb(dir_b.string());
-        ma.load_all_sessions();
-        mb.load_all_sessions();
-        REQUIRE(ma.has_session(id_a));
-        REQUIRE(mb.has_session(id_b));
-        REQUIRE(mb.decrypt_message(id_b, pending, ad) == text("in flight across restart"));
-        REQUIRE(ma.decrypt_message(id_a, mb.encrypt_message(id_b, text("three"), ad), ad) == text("three"));
-        REQUIRE_THROWS(mb.decrypt_message(id_b, pending, ad));  // replay after restart
+    TempPath(const TempPath&) = delete;
+    TempPath& operator=(const TempPath&) = delete;
+    ~TempPath() {
+        std::error_code ec;
+        std::filesystem::remove_all(path, ec);
     }
-    std::error_code ec;
-    std::filesystem::remove_all(dir, ec);
+};
+
+/// The names of the regular files under @p dir, recursively; none when it
+/// does not exist.
+std::vector<std::string> files_under(const std::filesystem::path& dir) {
+    std::vector<std::string> names;
+    if (!std::filesystem::exists(dir)) return names;
+    for (const auto& entry : std::filesystem::recursive_directory_iterator(dir)) {
+        if (entry.is_regular_file()) names.push_back(entry.path().filename().string());
+    }
+    return names;
+}
+
+/// A session file as RatchetSessionManager wrote it until NKX-AUD-010:
+/// "DRS2" | u32le length | the NDR2 state blob, all in plaintext. Key
+/// material, so it stays in a SecretBytes.
+nocturne::SecretBytes legacy_session_file(const DoubleRatchet& r) {
+    const nocturne::SecretBytes blob{r.serialize_state()};
+    const auto n = static_cast<std::uint32_t>(blob.size());
+    const std::array<std::uint8_t, 8> header{
+        'D', 'R', 'S', '2',
+        static_cast<std::uint8_t>(n), static_cast<std::uint8_t>(n >> 8),
+        static_cast<std::uint8_t>(n >> 16), static_cast<std::uint8_t>(n >> 24)};
+    nocturne::SecretBytes file(header.size() + blob.size());
+    std::memcpy(file.data(), header.data(), header.size());
+    std::memcpy(file.data() + header.size(), blob.data(), blob.size());
+    return file;
+}
+
+/// The first @p n bytes of @p bytes, padded with zero bytes when @p n is
+/// larger.
+nocturne::SecretBytes resized(const nocturne::SecretBytes& bytes, std::size_t n) {
+    nocturne::SecretBytes out(n);
+    if (n != 0 && !bytes.empty()) std::memcpy(out.data(), bytes.data(), std::min(n, bytes.size()));
+    return out;
+}
+
+/// Fixtures are written the way any remaining writer of session state must
+/// write: write_secret_file() creates an owner-only temporary file
+/// exclusively, flushes it and renames it into place, with no
+/// remove-then-rename fallback.
+void write_fixture(const std::filesystem::path& p, const nocturne::SecretBytes& bytes) {
+    nocturne::write_secret_file(p, nocturne::as_view(bytes));
+}
+
+/// Whether @p p still holds exactly @p expected, with the same modification
+/// time.
+bool unchanged(const std::filesystem::path& p, const nocturne::SecretBytes& expected,
+               std::filesystem::file_time_type mtime) {
+    const nocturne::SecretBytes now{nocturne::read_all(p)};
+    return now == expected && std::filesystem::last_write_time(p) == mtime;
+}
+
+}  // namespace
+
+TEST_CASE("DR: a storage path without a storage-key provider is refused", "[dr][security][storage]") {
+    // Sealed storage needs a storage-key provider, and there is none yet,
+    // so any storage path is refused, before anything is created on disk.
+    init_sodium();
+    const TempPath dir;
+    REQUIRE_THROWS_AS(RatchetSessionManager(dir.path.string()), std::invalid_argument);
+    REQUIRE_THROWS_WITH(RatchetSessionManager(dir.path.string()),
+                        ContainsSubstring("storage-key provider") && ContainsSubstring("NKX-AUD-010"));
+    CHECK_FALSE(std::filesystem::exists(dir.path));
+}
+
+TEST_CASE("DR: destroying a session manager writes no session state", "[dr][security][storage]") {
+    // The destructor saved every session to "<id>.dr" in plaintext: the DH
+    // ratchet private key, the root and chain keys and the skipped message
+    // keys. Whether or not a manager accepts the storage path (it must
+    // not), no state may reach the disk, while it lives or when it dies.
+    init_sodium();
+    const TempPath dir;
+    const auto secret = random_secret();
+    auto bob_kp = DoubleRatchet::generate_keypair();
+    {
+        std::optional<RatchetSessionManager> alice;
+        try {
+            alice.emplace(dir.path.string());
+        } catch (const std::invalid_argument&) {
+            // Refused, as the test above requires.
+        }
+        if (alice) {
+            RatchetSessionManager bob;
+            const auto id_a = alice->create_session(secret, bob_kp.pk);
+            const auto id_b = bob.create_responder_session(secret, std::move(bob_kp));
+            REQUIRE(bob.decrypt_message(id_b, alice->encrypt_message(id_a, text("m"))) == text("m"));
+            REQUIRE(alice->decrypt_message(id_a, bob.encrypt_message(id_b, text("r"))) == text("r"));
+        }
+    }
+    CHECK(files_under(dir.path).empty());
+}
+
+TEST_CASE("DR: a plaintext session file is refused explicitly and left untouched",
+          "[dr][security][storage]") {
+    init_sodium();
+    const TempPath dir;
+    std::filesystem::create_directories(dir.path);
+    auto [alice, bob] = make_peers();
+    // Mid-conversation, with a skipped message key stored.
+    const RatchetMessage skipped = alice.encrypt_message(text("skipped"));
+    REQUIRE(bob.decrypt_message(alice.encrypt_message(text("later"))) == text("later"));
+    REQUIRE(bob.get_skipped_message_count() == 1);
+    const nocturne::SecretBytes legacy = legacy_session_file(bob);
+    const auto file = dir.path / "00112233445566778899aabbccddeeff.dr";
+    write_fixture(file, legacy);
+    const auto mtime = std::filesystem::last_write_time(file);
+
+    const nocturne::SessionFileRefusal refusal = RatchetSessionManager::load_session_file(file);
+    CHECK(refusal.status == SessionFileStatus::PlaintextRefused);
+    const std::string message{refusal.message};
+    CHECK_THAT(message, ContainsSubstring("plaintext session files are no longer read"));
+    CHECK_THAT(message, ContainsSubstring("migration"));
+    CHECK_THAT(message, ContainsSubstring("NKX-AUD-010"));
+    CHECK(unchanged(file, legacy, mtime));
+    // Refusing the file does not touch the live session.
+    REQUIRE(bob.decrypt_message(skipped) == text("skipped"));
+}
+
+TEST_CASE("DR: missing, foreign, corrupt and plaintext session files are told apart",
+          "[dr][security][storage]") {
+    // The loader returned the same nullopt for all of them.
+    using namespace std::string_view_literals;
+    init_sodium();
+    const TempPath dir;
+    std::filesystem::create_directories(dir.path);
+    auto [alice, bob] = make_peers();
+    REQUIRE(bob.decrypt_message(alice.encrypt_message(text("m"))) == text("m"));
+    const nocturne::SecretBytes legacy = legacy_session_file(bob);
+    const std::size_t len = legacy.size();
+    const auto load = [](const std::filesystem::path& p) {
+        return RatchetSessionManager::load_session_file(p).status;
+    };
+    // Writes the fixture, examines it, and requires it to be left as it was.
+    const auto check = [&](const char* name, const nocturne::SecretBytes& bytes,
+                           SessionFileStatus expected) {
+        INFO("fixture: " << name);
+        const auto p = dir.path / name;
+        write_fixture(p, bytes);
+        const auto mtime = std::filesystem::last_write_time(p);
+        CHECK(load(p) == expected);
+        CHECK(unchanged(p, bytes, mtime));
+    };
+    const auto bytes_of = [](std::string_view s) {
+        nocturne::SecretBytes out(s.size());
+        if (!s.empty()) std::memcpy(out.data(), s.data(), s.size());
+        return out;
+    };
+    const auto edited = [&legacy](std::size_t offset, std::uint8_t value) {
+        nocturne::SecretBytes copy = legacy.clone();
+        copy.data()[offset] = value;
+        return copy;
+    };
+
+    SECTION("missing") {
+        CHECK(load(dir.path / "absent.dr") == SessionFileStatus::Missing);
+        CHECK(load(dir.path / "no-such-dir" / "absent.dr") == SessionFileStatus::Missing);
+    }
+    SECTION("foreign") {
+        check("text.dr", bytes_of("not a session file\n"), SessionFileStatus::Foreign);
+        const auto subdir = dir.path / "directory.dr";
+        std::filesystem::create_directory(subdir);
+        CHECK(load(subdir) == SessionFileStatus::Foreign);
+        CHECK(std::filesystem::is_directory(subdir));
+    }
+    SECTION("corrupt") {
+        check("empty.dr", nocturne::SecretBytes{}, SessionFileStatus::Corrupt);
+        check("short.dr", bytes_of("DR"), SessionFileStatus::Corrupt);
+        check("magic-only.dr", bytes_of("DRS2"), SessionFileStatus::Corrupt);
+        check("header-only.dr", resized(legacy, 8), SessionFileStatus::Corrupt);
+        check("truncated.dr", resized(legacy, len - 1), SessionFileStatus::Corrupt);
+        check("trailing-byte.dr", resized(legacy, len + 1), SessionFileStatus::Corrupt);
+        check("length.dr", edited(4, static_cast<std::uint8_t>(legacy.data()[4] + 1)),
+              SessionFileStatus::Corrupt);
+        check("state-magic.dr", edited(8, 'X'), SessionFileStatus::Corrupt);
+        check("unknown-flag.dr", edited(12, static_cast<std::uint8_t>(legacy.data()[12] | 0x10)),
+              SessionFileStatus::Corrupt);
+        // The skipped-key count (offset 8 + 209) disagrees with the length.
+        check("count.dr", edited(217, static_cast<std::uint8_t>(legacy.data()[217] + 1)),
+              SessionFileStatus::Corrupt);
+    }
+    SECTION("plaintext") {
+        check("legacy.dr", legacy, SessionFileStatus::PlaintextRefused);
+        // v1.0.0-alpha wrote "DRS1" | u32le length | state.
+        check("alpha.dr", bytes_of("DRS1\x03\x00\x00\x00" "abc"sv), SessionFileStatus::PlaintextRefused);
+    }
 }

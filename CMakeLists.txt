@@ -522,9 +522,12 @@ if(BUILD_TESTS)
         add_test(NAME protocol-integration-test COMMAND protocol-integration-test)
 
         # Double Ratchet (header-only) — functional, adversarial and
-        # randomized-network end-to-end tests.
+        # randomized-network end-to-end tests, and the refusal of session
+        # storage (NKX-AUD-010), whose legacy session-file fixtures
+        # file_io.cpp writes owner-only.
         add_executable(double-ratchet-test
             tests/protocol/test_double_ratchet.cpp
+            src/core/file_io.cpp
         )
         target_link_libraries(double-ratchet-test PRIVATE
             Catch2::Catch2WithMain

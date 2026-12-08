@@ -3,19 +3,20 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <queue>
 #include <string>
+#include <string_view>
 #include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 #include <chrono>
 #include <filesystem>
-#include <fstream>
 #include <stdexcept>
 #include <sodium.h>
 
@@ -68,11 +69,17 @@ namespace nocturne {
  *
  * Status: used only by tests and the dr-demo command. Nothing in this
  * repository keys it from the authenticated handshake (dr-demo uses an
- * unauthenticated crypto_kx exchange), RatchetSessionManager writes the
- * state in plaintext (NKX-AUD-010), there are no conformance vectors, and
+ * unauthenticated crypto_kx exchange), there are no conformance vectors, and
  * the code has not been reviewed. The algorithm is designed for forward
  * secrecy and post-compromise security; here they are design goals for the
  * Phase 3 authenticated session, not established properties.
+ *
+ * Persistence: EXPERIMENTAL, and disabled (fail closed) until sealed
+ * storage lands (NKX-AUD-010). RatchetSessionManager keeps sessions in
+ * memory only: it refuses a storage path, writes nothing to disk, and
+ * refuses the plaintext session files of earlier versions (see its class
+ * comment). serialize_state() still exports a session's state, for a caller
+ * that protects it at rest itself.
  *
  * Thread safety: a DoubleRatchet instance is NOT thread-safe; serialize
  * access externally (RatchetSessionManager does so).
@@ -820,10 +827,55 @@ inline std::optional<DoubleRatchet> DoubleRatchet::deserialize_state(const std::
     }
 }
 
+/// Why RatchetSessionManager::load_session_file() restored no session.
+/// Session persistence is disabled until sealed storage lands
+/// (NKX-AUD-010), so no outcome restores one. The loader used to return the
+/// same nullopt for a missing, a foreign and a corrupt file.
+enum class SessionFileStatus : std::uint8_t {
+    /// Nothing exists at the path.
+    Missing,
+    /// Something exists but could not be examined (permissions, I/O error).
+    Unreadable,
+    /// Not a session file: not a regular file, or its first four bytes are
+    /// not a session-file magic.
+    Foreign,
+    /// A damaged or incomplete session file: too short to hold a magic, or
+    /// a DRS1 / DRS2 header that does not match the file (a torn write,
+    /// truncation, trailing data, a malformed state header).
+    Corrupt,
+    /// A complete plaintext session file: DRS2, or DRS1 from v1.0.0-alpha.
+    /// Plaintext session files are no longer read.
+    PlaintextRefused,
+};
+
+/// The typed refusal RatchetSessionManager::load_session_file() returns.
+struct SessionFileRefusal {
+    SessionFileStatus status;
+    /// Fixed text for logs and users, in static storage. Never file
+    /// contents or key material.
+    std::string_view message;
+};
+
 /**
  * Ratchet Session Manager
- * 
- * Manages multiple ratchet sessions and provides high-level interface
+ *
+ * Holds several Double Ratchet sessions in memory, keyed by a random
+ * session id, behind one mutex.
+ *
+ * Persistence is EXPERIMENTAL and disabled (fail closed) until sealed
+ * storage lands (NKX-AUD-010). Earlier versions wrote each session of a
+ * manager given a storage_path, including the DH ratchet private key, the
+ * root and chain keys and the skipped message keys, to `<id>.dr` in
+ * plaintext with default permissions, also from the destructor, and loaded
+ * such files back without any integrity check. Now:
+ *   - a storage_path needs a storage-key provider for sealed storage, and
+ *     there is none yet, so a non-empty storage_path makes the constructor
+ *     throw; nothing is created on disk;
+ *   - nothing is ever written, and destruction saves nothing;
+ *   - load_session_file() examines an existing file and returns a typed
+ *     refusal: plaintext session files are refused, never loaded. No file
+ *     is ever modified or deleted. An opt-in migration that seals DRS2
+ *     files is planned with the sealed store.
  */
 class RatchetSessionManager {
 public:
@@ -834,10 +886,13 @@ public:
         uint64_t message_count;
         std::chrono::system_clock::time_point last_activity;
     };
-    
+
+    /// @throws std::invalid_argument when @p storage_path is not empty:
+    ///         persistence needs a storage-key provider, and there is none
+    ///         until sealed storage lands (NKX-AUD-010). Nothing is created
+    ///         on disk. Without a storage_path the sessions live in memory.
     explicit RatchetSessionManager(const std::string& storage_path = "");
-    ~RatchetSessionManager();
-    
+
     // Session management
     /// Create an initiator session targeting the peer's ratchet public key.
     std::string create_session(const std::array<uint8_t, crypto_kx_SESSIONKEYBYTES>& shared_secret,
@@ -861,26 +916,26 @@ public:
     std::vector<SessionInfo> list_sessions() const;
     std::optional<SessionInfo> get_session_info(const std::string& session_id) const;
     
-    // Persistence
-    bool save_session(const std::string& session_id);
-    bool load_session(const std::string& session_id);
-    void save_all_sessions();
-    void load_all_sessions();
-    
+    // Persistence (EXPERIMENTAL, disabled until sealed storage lands)
+    /// Examine the session file at @p file and say why it cannot be
+    /// loaded: this never restores a session (NKX-AUD-010). Plaintext
+    /// session files (DRS2, and DRS1 from v1.0.0-alpha) are refused with
+    /// SessionFileStatus::PlaintextRefused, whose message names the planned
+    /// migration. The file is opened read-only and unbuffered, and only
+    /// header fields are read: the magic, the length and, for DRS2, the
+    /// state magic, flags and skipped-key count. No key material is read,
+    /// and the file is never modified, renamed or deleted.
+    /// Failures are reported in the result (Unreadable), not thrown.
+    static SessionFileRefusal load_session_file(const std::filesystem::path& file) noexcept;
+
     // Cleanup
     void cleanup_inactive_sessions(std::chrono::hours max_inactive_time = std::chrono::hours(24));
 
 private:
     std::unordered_map<std::string, std::unique_ptr<DoubleRatchet>> sessions_;
-    std::string storage_path_;
     // Mutable so const accessors (has_session, list_sessions, get_session_info)
     // can take the lock without dropping their const-qualifier.
     mutable std::mutex sessions_mutex_;
-    
-    // Persistence helpers
-    std::string get_session_file_path(const std::string& session_id) const;
-    bool serialize_session(const std::string& session_id, const DoubleRatchet& ratchet);
-    std::optional<DoubleRatchet> deserialize_session(const std::string& session_id);
 };
 
 /**
@@ -973,15 +1028,27 @@ inline std::string dr_session_id_hex(const uint8_t* p, size_t n) {
     return s;
 }
 
-inline bool dr_safe_filename(const std::string& s) {
-    if (s.empty() || s.size() > 128) return false;
-    for (char c : s) {
-        bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-                  (c >= '0' && c <= '9') || c == '-' || c == '_';
-        if (!ok) return false;
-    }
-    return true;
-}
+/// Closes a std::FILE when it goes out of scope.
+struct DrFileCloser {
+    void operator()(std::FILE* f) const noexcept { std::fclose(f); }
+};
+
+inline constexpr SessionFileRefusal kDrFileMissing{
+    SessionFileStatus::Missing, "no session file at this path"};
+inline constexpr SessionFileRefusal kDrFileUnreadable{
+    SessionFileStatus::Unreadable, "the session file could not be opened or read"};
+inline constexpr SessionFileRefusal kDrFileForeign{
+    SessionFileStatus::Foreign, "not a Nocturne-KX session file"};
+inline constexpr SessionFileRefusal kDrFileCorrupt{
+    SessionFileStatus::Corrupt,
+    "damaged or incomplete session file (a torn write, truncation or trailing data); "
+    "re-establish the session"};
+inline constexpr SessionFileRefusal kDrFilePlaintext{
+    SessionFileStatus::PlaintextRefused,
+    "plaintext session file refused: plaintext session files are no longer read "
+    "(NKX-AUD-010), and the file was left unchanged. An opt-in migration that seals a "
+    "DRS2 file and keeps the original is planned with the sealed session store; until "
+    "then, re-establish the session. DRS1 files (v1.0.0-alpha) cannot be migrated"};
 
 } // namespace detail
 
@@ -993,18 +1060,12 @@ struct RatchetSessionMeta {
     std::chrono::system_clock::time_point last_activity{std::chrono::system_clock::now()};
 };
 
-inline RatchetSessionManager::RatchetSessionManager(const std::string& storage_path)
-    : storage_path_(storage_path) {
-    if (!storage_path_.empty()) {
-        std::error_code ec;
-        std::filesystem::create_directories(storage_path_, ec);
-    }
-}
-
-inline RatchetSessionManager::~RatchetSessionManager() {
-    // Best-effort: persist all sessions on shutdown if storage configured
-    if (!storage_path_.empty()) {
-        try { save_all_sessions(); } catch (...) { /* best-effort */ }
+inline RatchetSessionManager::RatchetSessionManager(const std::string& storage_path) {
+    if (!storage_path.empty()) {
+        throw std::invalid_argument(
+            "RatchetSessionManager: session persistence needs a storage-key provider, and "
+            "there is none until sealed session storage lands; plaintext persistence was "
+            "removed (NKX-AUD-010). Pass no storage_path to keep sessions in memory");
     }
 }
 
@@ -1047,10 +1108,6 @@ inline bool RatchetSessionManager::has_session(const std::string& session_id) co
 inline void RatchetSessionManager::remove_session(const std::string& session_id) {
     std::lock_guard<std::mutex> lock(sessions_mutex_);
     sessions_.erase(session_id);
-    if (!storage_path_.empty() && detail::dr_safe_filename(session_id)) {
-        std::error_code ec;
-        std::filesystem::remove(get_session_file_path(session_id), ec);
-    }
 }
 
 inline RatchetMessage RatchetSessionManager::encrypt_message(
@@ -1120,126 +1177,63 @@ RatchetSessionManager::get_session_info(const std::string& session_id) const {
     return info;
 }
 
-inline std::string RatchetSessionManager::get_session_file_path(const std::string& session_id) const {
-    std::filesystem::path p = storage_path_;
-    p /= (session_id + ".dr");
-    return p.string();
-}
-
-inline bool RatchetSessionManager::serialize_session(
-    const std::string& session_id, const DoubleRatchet& ratchet) {
-    if (storage_path_.empty()) return false;
-    if (!detail::dr_safe_filename(session_id)) return false;
-    try {
-        std::filesystem::create_directories(storage_path_);
-        auto path = get_session_file_path(session_id);
-        std::string tmp = path + ".tmp";
-        {
-            std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
-            if (!f) return false;
-            auto blob = ratchet.serialize_state();
-            struct BlobWiper {
-                std::vector<uint8_t>& b;
-                ~BlobWiper() { if (!b.empty()) sodium_memzero(b.data(), b.size()); }
-            } wiper{blob};
-            // Magic header + length + payload
-            const char magic[4] = {'D','R','S','2'};
-            f.write(magic, 4);
-            uint32_t n = static_cast<uint32_t>(blob.size());
-            uint8_t lenbuf[4] = {
-                static_cast<uint8_t>(n & 0xFF),
-                static_cast<uint8_t>((n >> 8) & 0xFF),
-                static_cast<uint8_t>((n >> 16) & 0xFF),
-                static_cast<uint8_t>((n >> 24) & 0xFF)
-            };
-            f.write(reinterpret_cast<const char*>(lenbuf), 4);
-            if (!blob.empty()) {
-                f.write(reinterpret_cast<const char*>(blob.data()),
-                        static_cast<std::streamsize>(blob.size()));
-            }
-            f.flush();
-            if (!f) return false;
-        }
-        std::error_code ec;
-        std::filesystem::rename(tmp, path, ec);
-        if (ec) {
-            std::filesystem::remove(path, ec);
-            std::filesystem::rename(tmp, path, ec);
-            if (ec) return false;
-        }
-        return true;
-    } catch (...) {
-        return false;
-    }
-}
-
-inline std::optional<DoubleRatchet>
-RatchetSessionManager::deserialize_session(const std::string& session_id) {
-    if (storage_path_.empty()) return std::nullopt;
-    if (!detail::dr_safe_filename(session_id)) return std::nullopt;
-    try {
-        auto path = get_session_file_path(session_id);
-        if (!std::filesystem::exists(path)) return std::nullopt;
-        std::ifstream f(path, std::ios::binary);
-        if (!f) return std::nullopt;
-        char magic[4];
-        f.read(magic, 4);
-        if (f.gcount() != 4 || std::memcmp(magic, "DRS2", 4) != 0) return std::nullopt;
-        uint8_t lenbuf[4];
-        f.read(reinterpret_cast<char*>(lenbuf), 4);
-        if (f.gcount() != 4) return std::nullopt;
-        uint32_t n = detail::dr_read_u32_le(lenbuf);
-        if (n > 1024u * 1024u) return std::nullopt; // sanity cap
-        std::vector<uint8_t> blob(n);
-        struct BlobWiper {
-            std::vector<uint8_t>& b;
-            ~BlobWiper() { if (!b.empty()) sodium_memzero(b.data(), b.size()); }
-        } wiper{blob};
-        if (n > 0) {
-            f.read(reinterpret_cast<char*>(blob.data()), static_cast<std::streamsize>(n));
-            if (static_cast<uint32_t>(f.gcount()) != n) return std::nullopt;
-        }
-        return DoubleRatchet::deserialize_state(blob);
-    } catch (...) {
-        return std::nullopt;
-    }
-}
-
-inline bool RatchetSessionManager::save_session(const std::string& session_id) {
-    std::lock_guard<std::mutex> lock(sessions_mutex_);
-    auto it = sessions_.find(session_id);
-    if (it == sessions_.end() || !it->second) return false;
-    return serialize_session(session_id, *it->second);
-}
-
-inline bool RatchetSessionManager::load_session(const std::string& session_id) {
-    auto dr = deserialize_session(session_id);
-    if (!dr.has_value()) return false;
-    std::lock_guard<std::mutex> lock(sessions_mutex_);
-    sessions_[session_id] = std::make_unique<DoubleRatchet>(std::move(*dr));
-    return true;
-}
-
-inline void RatchetSessionManager::save_all_sessions() {
-    std::lock_guard<std::mutex> lock(sessions_mutex_);
-    if (storage_path_.empty()) return;
-    for (const auto& [id, dr] : sessions_) {
-        if (dr) (void)serialize_session(id, *dr);
-    }
-}
-
-inline void RatchetSessionManager::load_all_sessions() {
-    if (storage_path_.empty() || !std::filesystem::exists(storage_path_)) return;
+inline SessionFileRefusal RatchetSessionManager::load_session_file(
+    const std::filesystem::path& file) noexcept {
+    namespace fs = std::filesystem;
     std::error_code ec;
-    for (const auto& entry : std::filesystem::directory_iterator(storage_path_, ec)) {
-        if (!entry.is_regular_file()) continue;
-        auto fname = entry.path().filename().string();
-        if (fname.size() <= 3) continue;
-        if (fname.substr(fname.size() - 3) != ".dr") continue;
-        std::string id = fname.substr(0, fname.size() - 3);
-        if (!detail::dr_safe_filename(id)) continue;
-        (void)load_session(id);
+    const fs::file_status st = fs::status(file, ec);
+    // libstdc++ sets ec for a missing file too, so test the type first.
+    if (st.type() == fs::file_type::not_found) return detail::kDrFileMissing;
+    if (ec) return detail::kDrFileUnreadable;
+    if (st.type() != fs::file_type::regular) return detail::kDrFileForeign;
+    const std::uintmax_t size = fs::file_size(file, ec);
+    if (ec) return detail::kDrFileUnreadable;
+    if (size < 4) return detail::kDrFileCorrupt;  // e.g. emptied by a torn write
+
+    // Read-only, and unbuffered: stdio then reads exactly the header bytes
+    // asked for, never the key material behind them into a buffer that
+    // fclose() would free unwiped.
+#if defined(_WIN32)
+    const std::unique_ptr<std::FILE, detail::DrFileCloser> f{::_wfopen(file.c_str(), L"rb")};
+#else
+    const std::unique_ptr<std::FILE, detail::DrFileCloser> f{std::fopen(file.c_str(), "rb")};
+#endif
+    if (!f || std::setvbuf(f.get(), nullptr, _IONBF, 0) != 0) return detail::kDrFileUnreadable;
+    const auto read_at = [&f](long offset, std::uint8_t* out, std::size_t n) noexcept {
+        return std::fseek(f.get(), offset, SEEK_SET) == 0 && std::fread(out, 1, n, f.get()) == n;
+    };
+
+    // Both formats: magic | u32le length | that many bytes of state.
+    std::array<std::uint8_t, 8> head{};
+    if (!read_at(0, head.data(), 4)) return detail::kDrFileUnreadable;
+    const bool drs1 = std::memcmp(head.data(), "DRS1", 4) == 0;
+    if (!drs1 && std::memcmp(head.data(), "DRS2", 4) != 0) return detail::kDrFileForeign;
+    if (size < head.size()) return detail::kDrFileCorrupt;
+    if (!read_at(4, head.data() + 4, 4)) return detail::kDrFileUnreadable;
+    const std::uint32_t n = dr::get_u32le(head.data() + 4);
+    if (size != head.size() + std::uintmax_t{n} || n == 0) return detail::kDrFileCorrupt;
+    if (drs1) return detail::kDrFilePlaintext;
+
+    // DRS2 holds an NDR2 blob (serialize_state()): "NDR2" | u8 flags | six
+    // 32-byte keys | Ns | Nr | PN | u32 count | count x (dh 32 | n 4 | mk 32).
+    constexpr std::size_t kFixed = 4 + 1 + 6 * 32 + 4 * 4;
+    constexpr std::size_t kEntry = 32 + 4 + 32;
+    if (n < kFixed || (n - kFixed) % kEntry != 0 || (n - kFixed) / kEntry > dr::MAX_SKIPPED_KEYS) {
+        return detail::kDrFileCorrupt;
     }
+    std::array<std::uint8_t, 5> state_head{};  // "NDR2" | flags
+    std::array<std::uint8_t, 4> count{};
+    if (!read_at(static_cast<long>(head.size()), state_head.data(), state_head.size()) ||
+        !read_at(static_cast<long>(head.size() + kFixed - count.size()), count.data(), count.size())) {
+        return detail::kDrFileUnreadable;
+    }
+    const unsigned flags = state_head[4];
+    if (std::memcmp(state_head.data(), dr::kStateMagic, 4) != 0 ||
+        (flags & ~0x0Fu) != 0 || (flags & 0x01u) == 0 ||  // unknown bits, or not initialized
+        dr::get_u32le(count.data()) != (n - kFixed) / kEntry) {
+        return detail::kDrFileCorrupt;
+    }
+    return detail::kDrFilePlaintext;
 }
 
 inline void RatchetSessionManager::cleanup_inactive_sessions(std::chrono::hours max_inactive_time) {
