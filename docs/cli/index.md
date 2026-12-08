@@ -62,6 +62,15 @@ The FileHSM passphrase is handed to FileHSM in-process and never placed
 in the environment. Without `--hsm-pass-file` or `--hsm-pass`, FileHSM
 reads `NOCTURNE_HSM_PASSPHRASE`.
 
+The passphrase is used byte for byte. A passphrase file is read as UTF-8:
+a leading byte order mark is dropped, and UTF-16 text (what Windows
+PowerShell 5.1's `>` writes) or a NUL byte is refused; save the file with
+`Set-Content -Encoding utf8`. On Windows, `--hsm-pass` and
+`NOCTURNE_HSM_PASSPHRASE` reach the program in the ANSI code page (for
+example Windows-1254), not in UTF-8, and characters outside that code page
+are replaced. A non-ASCII passphrase given that way therefore does not
+match the same passphrase in a UTF-8 file: use `--hsm-pass-file` there.
+
 ## Input limits
 
 A file larger than its use allows is refused before it is read into

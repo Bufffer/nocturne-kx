@@ -370,6 +370,38 @@ TEST_CASE("--hsm-pass-file reads the first line of a file or of standard input",
                       ContainsSubstring("cannot open"));
 }
 
+TEST_CASE("a passphrase file is taken as UTF-8: a byte order mark is dropped, UTF-16 refused",
+          "[cli][passphrase]") {
+    // Notepad and `Out-File -Encoding utf8` write a UTF-8 BOM, PowerShell
+    // 5.1's `>` writes UTF-16LE. Both used to become part of the passphrase,
+    // and the right passphrase was refused as 'decryption failed' (CLI-4).
+    ScratchDir     dir;
+    const fs::path f    = dir.path() / "hsm.pass";
+    const auto     read = [&](std::string_view content) {
+        write_text(f, content);
+        return std::string{SecretPassphrase::read_from_file(f).view()};
+    };
+    using namespace std::string_view_literals;
+
+    CHECK(read("\xEF\xBB\xBFs3cret\r\n"sv) == "s3cret");
+    CHECK(read("\xEF\xBB\xBF\xC5\x9F" "ifre\n"sv) == "\xC5\x9F" "ifre");  // UTF-8 "şifre"
+    CHECK_THROWS_WITH(read("\xEF\xBB\xBF\n"sv), ContainsSubstring("empty passphrase"));
+    CHECK_THROWS_WITH(read("\xFF\xFEs\0e\0c\0\r\0\n\0"sv), ContainsSubstring("UTF-16"));
+    CHECK_THROWS_WITH(read("\xFE\xFF\0s\0e\0c\0\r\0\n"sv), ContainsSubstring("UTF-16"));
+    CHECK_THROWS_WITH(read("s\0e\0c\0\r\0\n\0"sv), ContainsSubstring("NUL byte"));
+
+    // The same rules apply to standard input: PowerShell may put a BOM
+    // first when it pipes the passphrase in.
+    int fds[2] = {-1, -1};
+    REQUIRE(fd_pipe(fds) == 0);
+    REQUIRE(fd_write(fds[1], "\xEF\xBB\xBFpass\nrest"sv) == 12);
+    fd_close(fds[1]);
+    const StdinFrom stdin_from{fds[0]};
+    fd_close(fds[0]);
+    CHECK(SecretPassphrase::read_from_file("-").view() == "pass");
+    CHECK(rest_of_stdin() == "rest");
+}
+
 TEST_CASE("--hsm-pass-file - takes one line of standard input and leaves the rest",
           "[cli][passphrase]") {
     // It used to read up to 4097 bytes at once and drop what followed the

@@ -23,6 +23,11 @@ from `--hsm-pass-file <file>` (`-` reads stdin) and hands it to
 used. `--hsm-pass` still works but is deprecated: argv is visible to
 other local users. Nothing in the toolkit writes `NCHSM2` files.
 
+The passphrase file is read as UTF-8 (a byte order mark is dropped,
+UTF-16 is refused). On Windows, `--hsm-pass` and
+`NOCTURNE_HSM_PASSPHRASE` arrive in the ANSI code page rather than UTF-8,
+so a non-ASCII passphrase is only reliable from a file.
+
 ## SoftHSM2, local dev and CI
 
 The cheapest way to exercise the PKCS#11 code path is SoftHSM2. The

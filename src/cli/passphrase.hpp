@@ -13,6 +13,15 @@
 ///     startup, and the command stays in shell history. On Windows the wipe
 ///     does not reach the command line the OS keeps for the process.
 ///
+/// Encoding: the passphrase is its bytes as given, which Argon2id hashes.
+/// A file is taken as UTF-8: a leading byte order mark is dropped, UTF-16
+/// and NUL bytes are refused (Review CLI-4). On Windows, argv and the
+/// environment reach the CRT in the ANSI code page (e.g. Windows-1254), not
+/// UTF-8, and characters outside it are replaced, so a non-ASCII passphrase
+/// given by `--hsm-pass` or `NOCTURNE_HSM_PASSPHRASE` yields other bytes,
+/// and another key, than the same passphrase in a UTF-8 file. A file is the
+/// reliable source there.
+///
 /// @par Thread safety
 ///   A SecretPassphrase is not shared; the factories touch only their
 ///   arguments (take_from_arg() overwrites the argument it is given).
@@ -127,6 +136,7 @@ class SecretPassphrase {
         }
         std::size_t pass_len = eol != nullptr ? static_cast<std::size_t>(eol - buf) : len;
         if (pass_len > 0 && buf[pass_len - 1] == '\r') --pass_len;
+        pass_len = check_encoding(buf, pass_len, name);
         if (pass_len == 0) {
             throw std::runtime_error{"--hsm-pass-file: " + name + " holds an empty passphrase"};
         }
@@ -189,6 +199,29 @@ class SecretPassphrase {
         int old_;
     };
 #endif
+
+    /// The passphrase is the line's bytes as they are, UTF-8 in practice
+    /// (Review CLI-4). The UTF-8 byte order mark that Notepad and
+    /// PowerShell's `-Encoding utf8` put first is dropped. UTF-16 text (what
+    /// PowerShell 5.1's `>` writes) and any NUL byte are refused: they would
+    /// silently derive another key. @return the length without the mark.
+    static std::size_t check_encoding(char* buf, std::size_t len, const std::string& name) {
+        const auto* u = reinterpret_cast<const unsigned char*>(buf);
+        if (len >= 2 && ((u[0] == 0xFF && u[1] == 0xFE) || (u[0] == 0xFE && u[1] == 0xFF))) {
+            throw std::runtime_error{"--hsm-pass-file: " + name +
+                                     " is UTF-16 text; save it as UTF-8 "
+                                     "(PowerShell: Set-Content -Encoding utf8)"};
+        }
+        if (std::memchr(buf, '\0', len) != nullptr) {
+            throw std::runtime_error{"--hsm-pass-file: " + name +
+                                     " holds a NUL byte; save it as UTF-8 text"};
+        }
+        if (len >= 3 && u[0] == 0xEF && u[1] == 0xBB && u[2] == 0xBF) {
+            std::memmove(buf, buf + 3, len - 3);
+            return len - 3;
+        }
+        return len;
+    }
 
     static long long read_some(int fd, char* dst, std::size_t n) {
 #ifdef _WIN32
