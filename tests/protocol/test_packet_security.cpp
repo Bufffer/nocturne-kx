@@ -1676,6 +1676,32 @@ TEST_CASE("packet v4: hybrid KEM packet header tampering is detected", "[packet]
     REQUIRE_FALSE(decrypt_packet_kem(pk, sk, reserialize(p)).has_value());
 }
 
+TEST_CASE("packet v4: a hybrid KEM ciphertext of the retired version is rejected",
+          "[packet][security][pqc][regression]") {
+    // NKX-AUD-008: the hybrid KEM ciphertext version went from 4 (combiner
+    // that hashed neither ct_X nor pk_X) to 5. A packet whose KEM ciphertext
+    // still says 4 must fail decapsulation with a clear error.
+    init_once();
+    auto kem = pqc::KEMFactory{}.create(pqc::KEMType::HYBRID_X25519_MLKEM1024);
+    auto kp = kem->generate_keypair();
+
+    auto wire = encrypt_packet_kem(pqc::KEMType::HYBRID_X25519_MLKEM1024, kp.public_key, kPlain,
+                                   EncryptOptions{});
+    REQUIRE(wire.has_value());
+    auto ok = decrypt_packet_kem(kp.public_key, kp.secret_key, *wire);
+    REQUIRE(ok.has_value());
+    REQUIRE(*ok == kPlain);
+
+    Packet p = parse(*wire);
+    CHECK(p.pqc_kem_ct[0] == 5);
+    p.pqc_kem_ct[0] = 4;
+    auto r = decrypt_packet_kem(kp.public_key, kp.secret_key, reserialize(p));
+    REQUIRE_FALSE(r.has_value());
+    REQUIRE(r.error().code == ErrorCode::KemDecapsulateFailed);
+    REQUIRE_THAT(r.error().message,
+                 Catch::Matchers::ContainsSubstring("Unsupported hybrid KEM ciphertext version 4"));
+}
+
 TEST_CASE("packet v4: KEM path replay requires sender authentication and commits after auth", "[packet][replay][pqc]") {
     init_once();
     auto kem = pqc::KEMFactory{}.create(pqc::KEMType::HYBRID_X25519_MLKEM1024);

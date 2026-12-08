@@ -3,25 +3,30 @@
  * @brief Hybrid KEM combining X25519 (classical) and ML-KEM-1024 (post-quantum)
  *
  * Security model: the combined secret depends on both shared secrets, so
- * recovering it needs both X25519 and ML-KEM-1024 broken (if keyed BLAKE2b
- * behaves as a PRF).
+ * recovering it needs both X25519 and ML-KEM-1024 broken (modelling
+ * BLAKE2b-256 as a random oracle, as X-Wing's proof does for SHA3-256).
  *
- * Construction (project-specific; NOT the NIST SP 800-56C Rev. 2 KDF):
- * 1. Perform X25519 ECDH
- * 2. Perform ML-KEM-1024 encapsulation/decapsulation
- * 3. Combine secrets: BLAKE2b-256(key = "nocturne-hybrid-kem-v1",
- *    x25519_secret || mlkem_secret || u32be(version) || context)
+ * Combiner: X-Wing style (draft-connolly-cfrg-xwing-kem), with BLAKE2b-256
+ * in place of SHA3-256 and ML-KEM-1024 in place of ML-KEM-768:
  *
- * The combiner does not bind the ciphertexts or the public keys
- * (NKX-AUD-008): flipping the ignored top bit of the X25519 ephemeral key
- * (RFC 7748) gives a second ciphertext that decapsulates to the same
- * secret. The packet layer authenticates the whole KEM ciphertext in the
- * AEAD associated data, so packets are not affected; a caller that uses
- * this class as a stand-alone KEM must bind the ciphertext itself.
+ *   ss = BLAKE2b-256(ss_M || ss_X || ct_X || pk_X || "NOCTURNE-HYBRID-KEM-v2")
+ *
+ * ss_M is the ML-KEM-1024 shared secret, ss_X the X25519 shared secret,
+ * ct_X the sender's ephemeral X25519 public key as transmitted and pk_X the
+ * receiver's static X25519 public key. Hashing ct_X and pk_X binds the X25519
+ * half to its ciphertext and recipient: changing ct_X, even in bit 255 that
+ * X25519 itself ignores, changes the key. As in X-Wing, the ML-KEM ciphertext
+ * and public key are not hashed: X-Wing's argument relies on ML-KEM binding
+ * its own ciphertext instead. This is not X-Wing itself (other hash and
+ * parameter set, so X-Wing's test vectors do not apply) and not a NIST
+ * SP 800-56Cr2 KDF.
  *
  * Wire format (encapsulation):
- *   [1 byte version][32 bytes X25519 ephemeral pk][1568 bytes ML-KEM ciphertext]
+ *   [1 byte version = 5][32 bytes X25519 ephemeral pk][1568 bytes ML-KEM ciphertext]
  *   Total overhead: 1,601 bytes per key exchange
+ *
+ * Version 4 ciphertexts came from the retired combiner, which hashed neither
+ * ct_X nor pk_X. They, and every other version, are rejected: no fallback.
  *
  * @note This is the RECOMMENDED default for production use.
  * @version 4.0.0
@@ -37,11 +42,13 @@
 
 #ifdef NOCTURNE_ENABLE_PQC
 #include <sodium.h>
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstring>
 #include <iostream>
 #include <span>
+#include <string_view>
 
 namespace nocturne {
 namespace pqc {
@@ -85,77 +92,62 @@ private:
         ~WipedArray() { side_channel::secure_zero_memory(bytes.data(), bytes.size()); }
     };
 
+public:
+    /// First byte of every hybrid ciphertext; it versions the ciphertext
+    /// layout and the combiner together. decapsulate() accepts only this
+    /// value: version 4 (the retired combiner) and any other byte are
+    /// rejected, with no fallback. Independent of pqc::PROTOCOL_VERSION and
+    /// of the outer packet version.
+    static constexpr uint8_t CIPHERTEXT_VERSION = 5;
+
+    /// Domain-separation label; combine() hashes it after the fixed-size inputs.
+    static constexpr std::string_view COMBINER_LABEL = "NOCTURNE-HYBRID-KEM-v2";
+
     /**
-     * @brief Combine two shared secrets using domain-separated KDF
+     * @brief X-Wing-style combiner (see the file comment)
      *
-     * Uses BLAKE2b-256 with the following structure:
-     *   combined = BLAKE2b-256(
-     *       key = "nocturne-hybrid-kem-v1",
-     *       data = x25519_secret || mlkem_secret || version || context
-     *   )
+     *   ss = BLAKE2b-256(ss_m || ss_x || ct_x || pk_x || COMBINER_LABEL)
      *
-     * Domain separation prevents cross-protocol attacks.
+     * Unkeyed BLAKE2b-256 (libsodium crypto_generichash). Every input before
+     * the label is exactly 32 bytes, so the encoding is unambiguous without
+     * length prefixes. Public for known-answer tests; encapsulate() and
+     * decapsulate() are its only production callers.
      *
-     * @param x25519_secret X25519 DH shared secret (32 bytes)
-     * @param mlkem_secret ML-KEM-1024 shared secret (32 bytes)
-     * @param version Protocol version (4 bytes, big-endian)
-     * @param context Optional context string for binding
-     * @return Combined 32-byte shared secret
+     * @param ss_m ML-KEM-1024 shared secret
+     * @param ss_x X25519 shared secret
+     * @param ct_x Sender's ephemeral X25519 public key, as transmitted
+     * @param pk_x Receiver's static X25519 public key
+     * @return The 32-byte hybrid shared secret
+     * @throws std::runtime_error if BLAKE2b fails
      */
-    std::array<uint8_t, 32> combine_secrets(
-        const std::array<uint8_t, 32>& x25519_secret,
-        const std::array<uint8_t, 32>& mlkem_secret,
-        uint32_t version,
-        const std::string& context = "") {
+    [[nodiscard]] static KEMSharedSecret combine(
+        std::span<const uint8_t, MLKEMWrapper::SHARED_SECRET_BYTES> ss_m,
+        std::span<const uint8_t, crypto_scalarmult_BYTES> ss_x,
+        std::span<const uint8_t, X25519_PK_SIZE> ct_x,
+        std::span<const uint8_t, X25519_PK_SIZE> pk_x) {
+        constexpr std::size_t input_size = MLKEMWrapper::SHARED_SECRET_BYTES +
+            crypto_scalarmult_BYTES + 2 * X25519_PK_SIZE + COMBINER_LABEL.size();
+        static_assert(input_size == 4 * 32 + 22, "combiner input: 4 x 32 bytes, then the label");
 
-        std::array<uint8_t, 32> combined;
+        // The input holds both secrets; WipedArray wipes it on every exit.
+        WipedArray<input_size> input;
+        uint8_t* out = input.bytes.data();
+        out = std::ranges::copy(ss_m, out).out;
+        out = std::ranges::copy(ss_x, out).out;
+        out = std::ranges::copy(ct_x, out).out;
+        out = std::ranges::copy(pk_x, out).out;
+        std::memcpy(out, COMBINER_LABEL.data(), COMBINER_LABEL.size());
 
-        // Domain separation key (prevents cross-protocol attacks)
-        const char* domain = "nocturne-hybrid-kem-v1";
-
-        // Build input: x25519_secret || mlkem_secret || version || context
-        std::vector<uint8_t> input;
-        input.reserve(64 + 4 + context.size());
-
-        // Append X25519 secret
-        input.insert(input.end(), x25519_secret.begin(), x25519_secret.end());
-
-        // Append ML-KEM secret
-        input.insert(input.end(), mlkem_secret.begin(), mlkem_secret.end());
-
-        // Append version (big-endian, 4 bytes)
-        input.push_back(static_cast<uint8_t>((version >> 24) & 0xFF));
-        input.push_back(static_cast<uint8_t>((version >> 16) & 0xFF));
-        input.push_back(static_cast<uint8_t>((version >> 8) & 0xFF));
-        input.push_back(static_cast<uint8_t>(version & 0xFF));
-
-        // Append optional context
-        if (!context.empty()) {
-            input.insert(input.end(), context.begin(), context.end());
+        KEMSharedSecret ss;
+        ss.type = KEMType::HYBRID_X25519_MLKEM1024;
+        if (crypto_generichash(ss.secret.data(), ss.secret.size(),
+                               input.bytes.data(), input.bytes.size(),
+                               nullptr, 0) != 0) {
+            throw std::runtime_error("Hybrid KEM combiner (BLAKE2b-256) failed");
         }
-
-        // KDF: BLAKE2b with keyed hashing
-        if (crypto_generichash(
-                combined.data(), combined.size(),
-                input.data(), input.size(),
-                reinterpret_cast<const uint8_t*>(domain), std::strlen(domain)) != 0) {
-            // Secure cleanup before throwing
-            side_channel::secure_zero_memory(input.data(), input.size());
-            throw std::runtime_error("Hybrid KDF (BLAKE2b) failed");
-        }
-
-        // Secure cleanup of intermediate values
-        side_channel::secure_zero_memory(input.data(), input.size());
-
-        if (Config::instance().verbose_logging) {
-            std::cerr << "[PQC] Hybrid KDF: combined " << x25519_secret.size()
-                      << "B + " << mlkem_secret.size() << "B -> 32B" << std::endl;
-        }
-
-        return combined;
+        return ss;
     }
 
-public:
     /**
      * @brief Constructor
      */
@@ -231,10 +223,10 @@ public:
         // written straight into it.
         KEMCiphertext hybrid_ct;
         hybrid_ct.type = KEMType::HYBRID_X25519_MLKEM1024;
-        hybrid_ct.version = PROTOCOL_VERSION;
+        hybrid_ct.version = CIPHERTEXT_VERSION;
         hybrid_ct.ciphertext.resize(HYBRID_CT_SIZE);
         const std::span<uint8_t, HYBRID_CT_SIZE> ct{hybrid_ct.ciphertext};
-        ct[0] = static_cast<uint8_t>(PROTOCOL_VERSION);
+        ct[0] = CIPHERTEXT_VERSION;
         const auto x25519_eph_pk = ct.subspan<1, X25519_PK_SIZE>();
         const auto mlkem_ct = ct.subspan<1 + X25519_PK_SIZE>();
 
@@ -246,6 +238,7 @@ public:
             throw std::runtime_error("X25519 ephemeral keypair generation failed");
         }
 
+        // libsodium rejects an all-zero shared secret (low-order peer key).
         if (crypto_scalarmult(x25519_shared.bytes.data(),
                              x25519_eph_sk.bytes.data(),
                              x25519_peer_pk.data()) != 0) {
@@ -256,15 +249,9 @@ public:
         WipedArray<MLKEMWrapper::SHARED_SECRET_BYTES> mlkem_shared;
         mlkem_.encapsulate_into(mlkem_pk, mlkem_ct, mlkem_shared.bytes);
 
-        // 3. Combine secrets
-        auto combined_secret = combine_secrets(
-            x25519_shared.bytes, mlkem_shared.bytes, PROTOCOL_VERSION, "encapsulation");
-
-        // 4. Build shared secret
-        KEMSharedSecret hybrid_ss;
-        hybrid_ss.type = KEMType::HYBRID_X25519_MLKEM1024;
-        std::memcpy(hybrid_ss.secret.data(), combined_secret.data(), 32);
-        side_channel::secure_zero_memory(combined_secret.data(), 32);
+        // 3. Combine over ct_X exactly as transmitted and the receiver's pk_X.
+        auto hybrid_ss = combine(mlkem_shared.bytes, x25519_shared.bytes,
+                                 x25519_eph_pk, x25519_peer_pk);
 
         if (Config::instance().verbose_logging) {
             std::cerr << "[PQC] Hybrid encaps: ct=" << hybrid_ct.ciphertext.size()
@@ -280,7 +267,8 @@ public:
      * @param ciphertext Hybrid ciphertext (1,601 bytes)
      * @param secret_key Receiver's hybrid secret key (3,200 bytes)
      * @return KEMSharedSecret (32 bytes)
-     * @throws std::invalid_argument if inputs are malformed
+     * @throws std::invalid_argument if inputs are malformed or the version
+     *         byte is not CIPHERTEXT_VERSION
      * @throws std::runtime_error if decapsulation fails
      */
     KEMSharedSecret decapsulate(
@@ -312,13 +300,12 @@ public:
         const std::span<const uint8_t, HYBRID_SK_SIZE> sk{secret_key};
         const std::span<const uint8_t, HYBRID_CT_SIZE> ct{ciphertext.ciphertext};
 
-        // Parse hybrid ciphertext
-        uint8_t version = ct[0];
-        if (version != PROTOCOL_VERSION) {
-            throw std::runtime_error(
-                "Protocol version mismatch: expected " +
-                std::to_string(PROTOCOL_VERSION) + ", got " +
-                std::to_string(version));
+        // The in-band version byte decides; KEMCiphertext::version is not read.
+        if (ct[0] != CIPHERTEXT_VERSION) {
+            throw std::invalid_argument(
+                "Unsupported hybrid KEM ciphertext version " + std::to_string(ct[0]) +
+                " (this build accepts only version " +
+                std::to_string(CIPHERTEXT_VERSION) + "; older versions are rejected)");
         }
 
         const auto x25519_sk = sk.first<X25519_SK_SIZE>();
@@ -326,7 +313,15 @@ public:
         const auto x25519_eph_pk = ct.subspan<1, X25519_PK_SIZE>();
         const auto mlkem_ct = ct.subspan<1 + X25519_PK_SIZE>();
 
-        // 1. X25519: Compute DH
+        // pk_X for the combiner is the receiver's own static key. The hybrid
+        // secret key stores only sk_X, so derive it, as X-Wing does.
+        std::array<uint8_t, X25519_PK_SIZE> x25519_pk;
+        if (crypto_scalarmult_base(x25519_pk.data(), x25519_sk.data()) != 0) {
+            throw std::runtime_error("X25519 public key derivation failed");
+        }
+
+        // 1. X25519: Compute DH. libsodium rejects an all-zero shared secret
+        //    (low-order ephemeral key).
         WipedArray<crypto_scalarmult_BYTES> x25519_shared;
         if (crypto_scalarmult(x25519_shared.bytes.data(),
                              x25519_sk.data(),
@@ -338,21 +333,12 @@ public:
         WipedArray<MLKEMWrapper::SHARED_SECRET_BYTES> mlkem_shared;
         mlkem_.decapsulate_into(mlkem_ct, mlkem_sk, mlkem_shared.bytes);
 
-        // 3. Combine secrets
-        auto combined_secret = combine_secrets(
-            x25519_shared.bytes, mlkem_shared.bytes, ciphertext.version, "encapsulation");
-
-        // 4. Build shared secret
-        KEMSharedSecret hybrid_ss;
-        hybrid_ss.type = KEMType::HYBRID_X25519_MLKEM1024;
-        std::memcpy(hybrid_ss.secret.data(), combined_secret.data(), 32);
-        side_channel::secure_zero_memory(combined_secret.data(), 32);
-
         if (Config::instance().verbose_logging) {
             std::cerr << "[PQC] Hybrid decaps: ss=32B" << std::endl;
         }
 
-        return hybrid_ss;
+        // 3. Combine over ct_X exactly as received and the receiver's own pk_X.
+        return combine(mlkem_shared.bytes, x25519_shared.bytes, x25519_eph_pk, x25519_pk);
     }
 
     // Metadata methods
