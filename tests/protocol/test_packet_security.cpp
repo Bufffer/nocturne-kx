@@ -906,7 +906,7 @@ TEST_CASE("packet v4: a tracking receiver prints nothing for clock counters",
         CAPTURE(i);
         auto wire = encrypt_packet(rx.pk, kPlain, EncryptOptions{.signer = &signer});
         REQUIRE(wire.has_value());
-        REQUIRE(decrypt_packet(rx.pk, rx.sk, *wire, dec).has_value());
+        REQUIRE(decrypt_packet(rx.pk, rx.sk.bytes(), *wire, dec).has_value());
         std::this_thread::sleep_for(std::chrono::milliseconds{2});  // A gap of over 1000 µs.
     }
     REQUIRE(cerr.text().empty());

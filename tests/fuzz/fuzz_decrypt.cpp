@@ -158,7 +158,7 @@ class Fixture {
 
     [[nodiscard]] Result<Bytes> decrypt_x25519(const Bytes& wire, std::uint8_t options) const noexcept {
         try {
-            return nocturne::decrypt_packet(rx_.pk, rx_.sk, wire, decrypt_options(options));
+            return nocturne::decrypt_packet(rx_.pk, rx_.sk.bytes(), wire, decrypt_options(options));
         } catch (...) {
             nocturne::fuzz::fail_on_exception("decrypt_packet threw instead of returning an error");
         }
@@ -205,10 +205,7 @@ class Fixture {
         nocturne::PqcSignerConfig pqc_signer{pqc::SigType::CLASSIC_ED25519,
                                              Bytes(signer_.sk.begin(), signer_.sk.end()),
                                              Bytes(signer_.pk.begin(), signer_.pk.end())};
-        struct Wipe {
-            Bytes& bytes;
-            ~Wipe() { sodium_memzero(bytes.data(), bytes.size()); }
-        } const wipe{pqc_signer.secret_key};
+        // secret_key is a SecretBytes: it wipes itself.
 
         // Unsigned X25519 packet; a receiver with default options.
         add(false, 0, false, nocturne::encrypt_packet(rx_.pk, plaintext_));
