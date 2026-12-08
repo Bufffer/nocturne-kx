@@ -47,6 +47,18 @@ namespace {
 constexpr char             kMetaPrefix      = '#';
 constexpr std::string_view kCounterBoundKey = "#counter-bound";
 
+/// The external counter file: one little-endian u64, nothing else.
+constexpr std::size_t kCounterBytes = 8;
+
+/// Decimal digits of @p v, as operator<< writes it.
+[[nodiscard]] constexpr std::size_t decimal_digits(std::uint64_t v) noexcept {
+    std::size_t n = 1;
+    for (; v >= 10; v /= 10) {
+        ++n;
+    }
+    return n;
+}
+
 /// How often the constructor retries a lock that another holder keeps.
 constexpr std::chrono::milliseconds kLockPoll{5};
 
@@ -546,8 +558,11 @@ ReplayDB::ReplayDB(std::filesystem::path                       p,
 
 std::optional<std::uint64_t> ReplayDB::read_external_counter() const {
     if (!tpm_counter_path_ || !std::filesystem::exists(*tpm_counter_path_)) return std::nullopt;
-    const auto cbuf = read_all(*tpm_counter_path_);
-    if (cbuf.size() < 8) {
+    // Capped: a longer file is refused unread, and a pipe or a device
+    // (/dev/zero) after kCounterBytes + 1 bytes instead of being read until
+    // memory runs out.
+    const auto cbuf = read_all(*tpm_counter_path_, kCounterBytes);
+    if (cbuf.size() != kCounterBytes) {
         // A truncated counter would silently switch the rollback check off.
         throw std::runtime_error{"external monotonic counter is corrupted"};
     }
@@ -566,7 +581,7 @@ void ReplayDB::write_external_counter(std::uint64_t value) const {
                                  std::to_string(*current) + " to " + std::to_string(value)};
     }
     Bytes cbuf;
-    cbuf.reserve(8);
+    cbuf.reserve(kCounterBytes);
     write_u64_le(cbuf, value);
     try {
         TempSibling tmp{*tpm_counter_path_};
@@ -605,7 +620,9 @@ void ReplayDB::load(ReplayDbOpen mode) {
                                  "(deleted, moved, or never initialised)"};
     }
 
-    const auto raw = read_all(path_);
+    // Capped like every write (seal_unlocked): a bigger file, or an endless
+    // device, is refused before it is read.
+    const auto raw = read_all(path_, kMaxFileBytes);
     if (raw.size() < 16) throw std::runtime_error{"db too small or corrupted"};
     const std::uint8_t* p = raw.data();
     const std::uint64_t file_version = read_u64_le(p);
@@ -777,6 +794,17 @@ void ReplayDB::create_unlocked() {
 }
 
 Bytes ReplayDB::seal_unlocked(std::uint64_t version) const {
+    // load() refuses a store larger than kMaxFileBytes, so writing one would
+    // lock the store out. Sized up front, before anything is built.
+    std::size_t file_bytes = 8 + crypto_aead_xchacha20poly1305_ietf_NPUBBYTES + 4 +
+                             crypto_aead_xchacha20poly1305_ietf_ABYTES;
+    if (counter_bound_) file_bytes += kCounterBoundKey.size() + 3;  // ":1\n"
+    for (const auto& [key, counter] : m_) file_bytes += key.size() + 1 + decimal_digits(counter) + 1;
+    if (file_bytes > kMaxFileBytes) {
+        throw std::runtime_error{"replay db would exceed its " + std::to_string(kMaxFileBytes) +
+                                 "-byte limit"};
+    }
+
     std::ostringstream oss;
     if (counter_bound_) oss << kCounterBoundKey << ":1\n";
     for (const auto& [key, counter] : m_) oss << key << ':' << counter << '\n';

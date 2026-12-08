@@ -15,7 +15,9 @@
 /// detected by an optional external monotonic counter the user
 /// supplies: a plain 8-byte file, replaced by rename on every write. It
 /// helps only on storage that such an attacker cannot write. Nothing here
-/// talks to a TPM.
+/// talks to a TPM. The store file is at most @ref ReplayDB::kMaxFileBytes
+/// long: a larger one is refused before it is read, and a write that would
+/// exceed it fails.
 ///
 /// **Counter binding.** A store written while an external counter is
 /// configured records that in its encrypted, authenticated content, as
@@ -123,6 +125,11 @@ enum class ReplayDbOpen {
 ///   nothing here talks to a TPM or an HSM.
 class ReplayDB {
   public:
+    /// Largest store file, in bytes, that the loader reads and a write may
+    /// produce: 64 MiB, roughly 350,000 scopes. A larger file is refused
+    /// before it is read.
+    static constexpr std::size_t kMaxFileBytes = std::size_t{64} * 1024 * 1024;
+
     /// How long the constructor waits for another holder of the store's
     /// lock file before it gives up (see "Processes" above).
     static constexpr std::chrono::seconds kLockWait{5};

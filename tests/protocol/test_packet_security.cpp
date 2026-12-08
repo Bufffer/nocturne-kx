@@ -1128,6 +1128,50 @@ TEST_CASE("ReplayDB: the MAC key file must hold exactly the key", "[replay][secu
     REQUIRE_NOTHROW(ReplayDB(t.path, other));
 }
 
+TEST_CASE("ReplayDB: oversized store and counter files are refused before they are read",
+          "[replay][security][regression]") {
+    // CLI-5 / XC-6: the store and the counter file went through the
+    // uncapped read_all(), which reads a huge file whole and a pipe or a
+    // device until memory runs out. A counter file holds exactly 8 bytes,
+    // and a store never more than its documented 64 MiB, which no write may
+    // exceed either.
+    init_once();
+    using Catch::Matchers::ContainsSubstring;
+    constexpr std::uintmax_t kStoreCap = std::uintmax_t{64} * 1024 * 1024;  // ReplayDB::kMaxFileBytes
+    TempReplayDB t;
+    t.db.reset();
+    std::filesystem::remove(t.path);
+    const std::filesystem::path ctr = t.path.string() + ".ctr";
+    const RemoveOnExit          cleanup{{ctr}};
+    { const ReplayDB created(t.path, t.key, ctr, ReplayDbOpen::CreateNew); }
+    const Bytes store = read_all(t.path);
+
+    SECTION("a counter file longer than 8 bytes") {
+        Bytes longer = read_all(ctr);
+        longer.push_back(0);
+        write_all(ctr, longer);
+        REQUIRE_THROWS_WITH(ReplayDB(t.path, t.key, ctr), ContainsSubstring("8-byte limit"));
+    }
+    SECTION("a counter file shorter than 8 bytes") {
+        write_all(ctr, Bytes(7, 0));
+        REQUIRE_THROWS_WITH(ReplayDB(t.path, t.key, ctr), ContainsSubstring("corrupted"));
+    }
+    SECTION("a store file over the cap") {
+        std::filesystem::resize_file(t.path, kStoreCap + 1);
+        REQUIRE_THROWS_WITH(ReplayDB(t.path, t.key, ctr), ContainsSubstring("limit"));
+        write_all(t.path, store);
+        REQUIRE_NOTHROW(ReplayDB(t.path, t.key, ctr));
+    }
+    SECTION("a write that would take the store over the cap") {
+        ReplayDB          db(t.path, t.key, ctr);
+        const std::string huge(static_cast<std::size_t>(kStoreCap), 'a');
+        REQUIRE_THROWS_WITH(db.advance_scoped("rx", std::string("snd"), huge, 1),
+                            ContainsSubstring("limit"));
+        CHECK(read_all(t.path) == store);
+        REQUIRE(db.advance_scoped("rx", std::string("snd"), std::nullopt, 1));
+    }
+}
+
 TEST_CASE("ReplayDB: a refused open leaves no copy of the MAC or encryption key behind",
           "[replay][security][regression]") {
     // Review RC-3 / XC-4: the keys were plain std::array members that only
