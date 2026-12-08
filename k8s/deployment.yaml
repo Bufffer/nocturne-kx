@@ -1,14 +1,23 @@
 ---
 # =============================================================================
-# Nocturne-KX Kubernetes Deployment
+# Nocturne-KX Kubernetes manifest: a TEMPLATE, NOT A WORKING DEPLOYMENT
 # =============================================================================
-# Security Features:
+# nocturne-kx is a one-shot CLI. It has no daemon mode, no network listener
+# (apart from `tls-recv`, which serves one connection and exits), no metrics
+# endpoint and no health-check command, and the only environment variables
+# it reads are PKCS11_LIB, NOCTURNE_HSM_PIN, NOCTURNE_HSM_PASSPHRASE and
+# NOCTURNE_HSM_FIPS. The image's default command (`--help`) prints usage and
+# exits 1, so the Deployment below ends in CrashLoopBackOff; the image built
+# by the current Dockerfile is not expected to start at all (NKX-AUD-025).
+# To run the CLI on Kubernetes, run each command as a Job (sketch at the end
+# of this file).
+#
+# The pod and container security settings are sound and can be reused:
 # - Non-root user (uid 65532)
 # - Read-only root filesystem
 # - No privilege escalation
 # - Dropped all capabilities
 # - Resource limits
-# - Security context constraints
 # - Pod Security Standards: Restricted
 # =============================================================================
 
@@ -34,22 +43,10 @@ metadata:
 automountServiceAccountToken: false  # Security: Don't mount token unless needed
 
 ---
-# ConfigMap for application configuration
-apiVersion: v1
-kind: ConfigMap
-metadata:
-  name: nocturne-kx-config
-  namespace: nocturne-kx
-data:
-  # Audit logging configuration
-  audit-log-path: "/state/audit.jsonl"
-  audit-log-level: "INFO"
-
-  # Key rotation configuration
-  key-rotation-max-lifetime-days: "30"
-  key-rotation-max-operations: "1000000"
-
----
+# (No ConfigMap: nocturne-kx has no configuration file and reads no
+# audit-log or key-rotation settings from the environment. Pass options on
+# the command line, e.g. --audit-log /state/audit.jsonl.)
+#
 # Secret for sensitive configuration (base64 encoded)
 apiVersion: v1
 kind: Secret
@@ -104,7 +101,7 @@ metadata:
     app: nocturne-kx
     version: v3.0.0
 spec:
-  replicas: 1  # Scale as needed
+  replicas: 1  # Do not scale: nothing locks the replay DB between processes
   strategy:
     type: RollingUpdate
     rollingUpdate:
@@ -119,11 +116,7 @@ spec:
         app: nocturne-kx
         version: v3.0.0
       annotations:
-        # Prometheus metrics scraping
-        prometheus.io/scrape: "true"
-        prometheus.io/port: "9090"
-        prometheus.io/path: "/metrics"
-        # Security scanning
+        # No Prometheus annotations: nocturne-kx exposes no metrics endpoint.
         container.apparmor.security.beta.kubernetes.io/nocturne-kx: runtime/default
     spec:
       serviceAccountName: nocturne-kx
@@ -165,23 +158,13 @@ spec:
               - ALL
           # No capabilities added
 
-        # Command and args (customize for your use case)
-        # command: ["/usr/local/bin/nocturne-kx"]
-        # args: ["--daemon", "--config", "/config/nocturne-kx.yaml"]
+        # No command/args: there is no daemon mode (no --daemon, no --config).
+        # Without args the image runs `--help`, which exits 1. See the Job
+        # sketch at the end of this file for running a real subcommand.
 
-        # Environment variables from ConfigMap
+        # Environment variables from Secret (the only ones nocturne-kx reads,
+        # with PKCS11_LIB and NOCTURNE_HSM_FIPS)
         env:
-        - name: NOCTURNE_AUDIT_LOG
-          valueFrom:
-            configMapKeyRef:
-              name: nocturne-kx-config
-              key: audit-log-path
-        - name: NOCTURNE_LOG_LEVEL
-          valueFrom:
-            configMapKeyRef:
-              name: nocturne-kx-config
-              key: audit-log-level
-        # Environment variables from Secret
         - name: NOCTURNE_HSM_PIN
           valueFrom:
             secretKeyRef:
@@ -216,27 +199,8 @@ spec:
             memory: "512Mi"
             cpu: "1000m"
 
-        # Liveness probe (customize for your daemon)
-        # livenessProbe:
-        #   exec:
-        #     command:
-        #     - /usr/local/bin/nocturne-kx
-        #     - --health-check
-        #   initialDelaySeconds: 30
-        #   periodSeconds: 10
-        #   timeoutSeconds: 5
-        #   failureThreshold: 3
-
-        # Readiness probe (customize for your daemon)
-        # readinessProbe:
-        #   exec:
-        #     command:
-        #     - /usr/local/bin/nocturne-kx
-        #     - --ready-check
-        #   initialDelaySeconds: 10
-        #   periodSeconds: 5
-        #   timeoutSeconds: 3
-        #   failureThreshold: 3
+        # No liveness/readiness probes: nocturne-kx has no long-running
+        # process to probe and no --health-check / --ready-check command.
 
       # Volumes
       volumes:
@@ -270,7 +234,8 @@ spec:
       #   effect: "NoSchedule"
 
 ---
-# Service (if exposing as network service)
+# Service: nothing listens on 8443. nocturne-kx has no server mode; only a
+# `tls-recv` run listens, for a single connection, and then exits.
 apiVersion: v1
 kind: Service
 metadata:
@@ -324,15 +289,11 @@ spec:
     ports:
     - protocol: UDP
       port: 53
-  # Allow egress to SIEM (customize as needed)
-  # - to:
-  #   - podSelector: {}
-  #   ports:
-  #   - protocol: TCP
-  #     port: 514  # Syslog
+  # No SIEM egress: nocturne-kx forwards nothing to a SIEM.
 
 ---
-# PodDisruptionBudget (for high availability)
+# PodDisruptionBudget: kept as a template only. A one-shot CLI has no
+# availability to protect.
 apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:
@@ -350,11 +311,11 @@ spec:
 # 1. Create namespace:
 #    kubectl apply -f k8s/deployment.yaml
 #
-# 2. Set secrets:
+# 2. Set secrets (step 1 already created an empty Secret, so apply over it):
 #    kubectl create secret generic nocturne-kx-secrets \
 #      --from-literal=hsm-pin='your-pin' \
 #      --from-literal=hsm-passphrase='your-passphrase' \
-#      -n nocturne-kx
+#      -n nocturne-kx --dry-run=client -o yaml | kubectl apply -f -
 #
 # 3. Deploy:
 #    kubectl apply -f k8s/deployment.yaml
@@ -365,9 +326,41 @@ spec:
 #
 # 5. Security audit:
 #    kubectl auth can-i --list -n nocturne-kx --as=system:serviceaccount:nocturne-kx:nocturne-kx
-#    kubectl get psp  # Check PodSecurityPolicy
+#    kubectl get ns nocturne-kx --show-labels  # Pod Security Admission labels
 #
 # 6. Access pod:
 #    kubectl exec -it -n nocturne-kx deployment/nocturne-kx -- /bin/sh  # Won't work with distroless
 #    kubectl debug -it -n nocturne-kx deployment/nocturne-kx --image=busybox
+#
+# Job sketch (how the CLI is meant to run: one command, then exit):
+#
+#   apiVersion: batch/v1
+#   kind: Job
+#   metadata:
+#     name: nocturne-kx-self-test
+#     namespace: nocturne-kx
+#   spec:
+#     backoffLimit: 0
+#     template:
+#       spec:
+#         restartPolicy: Never
+#         serviceAccountName: nocturne-kx
+#         automountServiceAccountToken: false
+#         securityContext:            # same pod settings as the Deployment above
+#           runAsNonRoot: true
+#           runAsUser: 65532
+#           seccompProfile: {type: RuntimeDefault}
+#         containers:
+#         - name: nocturne-kx
+#           image: nocturne-kx:3.0.0
+#           args: ["self-test"]       # or a decrypt/encrypt command line
+#           workingDir: /tmp          # self-test writes two scratch files to its CWD
+#           securityContext:
+#             allowPrivilegeEscalation: false
+#             readOnlyRootFilesystem: true
+#             capabilities: {drop: ["ALL"]}
+#           volumeMounts:
+#           - {name: tmp, mountPath: /tmp}
+#         volumes:
+#         - {name: tmp, emptyDir: {}}
 # =============================================================================

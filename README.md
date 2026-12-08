@@ -10,7 +10,7 @@
 
 Nocturne-KX is a C++23 cryptographic communication toolkit built around a hybrid post-quantum KEM. It combines classical X25519 ECDH with ML-KEM-1024 (CRYSTALS-Kyber, NIST FIPS 203); the two shared secrets are hashed together with keyed BLAKE2b, so recovering a packet key needs both. Packets can be signed with Ed25519, ML-DSA-87 (CRYSTALS-Dilithium, NIST FIPS 204) or both concatenated, in which case both signatures must verify. Every primitive comes from libsodium or liboqs. The constructions built on top of them (the KEM combiner, the packet key schedule and format) are this project's own; they are not NIST SP 800-56C constructions and have not had an independent review.
 
-The library ships as a single static binary with no runtime dependencies beyond libsodium.
+It ships as one command-line binary, dynamically linked against libsodium, OpenSSL (TLS builds), the C++ runtime and liboqs (statically when CMake builds liboqs itself). Each invocation does one job and exits: there is no daemon, server mode or configuration file. It is a research prototype without an independent security audit.
 
 
 ## What it provides

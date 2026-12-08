@@ -55,7 +55,7 @@ const features: Feature[] = [
   },
   {
     title: 'Single binary, no GC',
-    body: 'C++23, libsodium, optional liboqs. Static or dynamic. ENABLE_HARDENING for hardened Docker builds.',
+    body: 'C++23 on libsodium, plus liboqs and OpenSSL when enabled. One invocation per message, no daemon. ENABLE_HARDENING adds RELRO, PIE and stack-protector flags.',
     href: './guide/quickstart',
     iconPath:
       'M20 17l-8-4-8 4M20 17l-8 4-8-4M20 17V7l-8-4-8 4v10M12 13V3',

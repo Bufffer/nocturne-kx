@@ -1,9 +1,20 @@
 # =============================================================================
-# Nocturne-KX Production Dockerfile
+# Nocturne-KX Dockerfile (not production-ready: see the known issues below)
 # =============================================================================
-# Multi-stage build for minimal attack surface
-# Uses distroless for runtime (no shell, no package manager)
-# Security: Non-root user, read-only filesystem, minimal dependencies
+# Multi-stage build: Alpine builder, distroless runtime (no shell, no package
+# manager), running as the distroless non-root user. The root filesystem is
+# NOT made read-only here; use `docker run --read-only` or the Kubernetes
+# securityContext for that.
+#
+# Known issues (NKX-AUD-025). CI builds this image only to scan it (Trivy)
+# and never runs it:
+# - The builder links against musl (Alpine) but the runtime image uses glibc
+#   (distroless/cc-debian12), and the copied libsodium is the musl build.
+#   The binary is expected to fail to start (not confirmed by a run).
+# - ENABLE_PQC and ENABLE_TLS_TRANSPORT are off: no ML-KEM, no ML-DSA, no
+#   tls-send / tls-recv in this image.
+# - nocturne-kx is a one-shot CLI with no daemon mode, and the default
+#   command (`--help`) prints usage and exits 1.
 # =============================================================================
 
 # Base images are pinned by the digest of their multi-arch image index, so a
@@ -38,11 +49,10 @@ COPY src/ ./src/
 COPY nocturne-kx.cpp ./
 COPY .git/ ./.git/
 
-# Build with security hardening flags.
-# ENABLE_PQC and ENABLE_TLS_TRANSPORT are off here because Alpine doesn't
-# ship liboqs/OpenSSL packages compatible with the static, hardened build
-# Nocturne uses for distroless. Either feature can be enabled by adding the
-# corresponding -dev package and flipping the flag back on.
+# Build with security hardening flags (RELRO, PIE, stack protector, ...).
+# ENABLE_PQC and ENABLE_TLS_TRANSPORT are off, so this image has no ML-KEM /
+# ML-DSA and no tls-send / tls-recv. BUILD_SHARED_LIBS=OFF does not make the
+# executable static: it still loads musl, libstdc++ and libsodium at run time.
 RUN cmake -GNinja \
     -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_CXX_COMPILER=g++ \
@@ -55,7 +65,8 @@ RUN cmake -GNinja \
     ninja && \
     strip nocturne-kx
 
-# Verify binary (check for security features)
+# Print the binary's dynamic section. Informational only: `|| exit 0` means
+# this step never fails, whatever the flags are.
 RUN readelf -d nocturne-kx | grep -E 'RELRO|BIND_NOW|PIE' || exit 0
 
 # -----------------------------------------------------------------------------
@@ -78,32 +89,32 @@ LABEL maintainer="serdarogluibrahim@gmail.com" \
 # Copy binary from builder
 COPY --from=builder /build/nocturne-kx /usr/local/bin/nocturne-kx
 
-# Copy libsodium (required at runtime)
+# Copy libsodium (required at runtime; this is the musl build, see above)
 COPY --from=builder /usr/lib/libsodium.so.26 /usr/lib/libsodium.so.26
 
 # Create directories for runtime state (mounted as volumes)
 # Note: distroless doesn't have mkdir, so we rely on Kubernetes/Docker to create these
 # USER directive is already "nonroot" (uid 65532) in distroless:nonroot
 
-# Health check (if running as daemon)
-# HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
-#   CMD ["/usr/local/bin/nocturne-kx", "--health-check"]
+# No HEALTHCHECK: nocturne-kx has no daemon mode and no health-check command.
 
 # Default entrypoint
 ENTRYPOINT ["/usr/local/bin/nocturne-kx"]
 
-# Default command (show help)
+# Default command. `--help` is not a subcommand: nocturne-kx prints usage and
+# exits 1, so a container started without arguments exits with status 1.
+# Pass a subcommand instead, e.g. `docker run ... nocturne-kx:3.0.0 self-test`.
 CMD ["--help"]
 
 # =============================================================================
 # Build Instructions:
 # =============================================================================
 # docker build -t nocturne-kx:3.0.0 .
-# docker build -t nocturne-kx:3.0.0-alpine --target builder .  # Debug build
+# docker build -t nocturne-kx:3.0.0-alpine --target builder .  # Builder stage (toolchain + Release build tree)
 #
-# Run:
+# Run (one command per container; gen-receiver writes, so /keys is read-write):
 # docker run --rm -it \
-#   -v $(pwd)/keys:/keys:ro \
+#   -v $(pwd)/keys:/keys \
 #   -v $(pwd)/state:/state \
 #   nocturne-kx:3.0.0 gen-receiver /keys
 #
