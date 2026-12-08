@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <new>
 #include <optional>
 #include <queue>
@@ -77,12 +78,49 @@ inline constexpr std::size_t kFrameSeqOffset = 1 + 1 + 4;
 [[nodiscard]] inline Bytes serialize_features(const FeatureSet& f){ Bytes b; b.reserve(4); b.push_back((uint8_t)(f.version & 0xFF)); b.push_back((uint8_t)((f.version>>8)&0xFF)); b.push_back((uint8_t)f.supports_ratchet); b.push_back((uint8_t)f.supports_signatures); return b; }
 [[nodiscard]] inline FeatureSet parse_features(const Bytes& b){ if (b.size()!=4) throw std::runtime_error("feat size"); FeatureSet f{}; f.version = (uint16_t)(b[0] | (b[1]<<8)); f.supports_ratchet = b[2]!=0; f.supports_signatures = b[3]!=0; return f; }
 
+// The size of serialize_frame(f), headroom excluded, worked out without
+// serializing, so a transport can refuse an oversized frame before its
+// payload is copied. A DATA frame without its payload counts as empty
+// (serialize_frame refuses it); the sum saturates instead of wrapping.
+[[nodiscard]] inline std::size_t serialized_size(const Frame& f) noexcept {
+    switch ((FrameType)f.header.type) {
+        case FrameType::NEGOTIATE: return kFrameHeaderSize + 4 + 4;  // length field, 4 feature bytes
+        case FrameType::DATA: {
+            std::size_t n = kFrameHeaderSize + 4 + 4;                // two length fields
+            if (f.data) {
+                constexpr std::size_t kMax = std::numeric_limits<std::size_t>::max();
+                for (const std::size_t part : {f.data->aad.size(), f.data->ciphertext.size()}) {
+                    n = part > kMax - n ? kMax : n + part;
+                }
+            }
+            return n;
+        }
+        case FrameType::ACK:
+        case FrameType::NAK: return kFrameHeaderSize + 8;
+        default: return kFrameHeaderSize;  // CLOSE; serialize_frame refuses an unknown type
+    }
+}
+
+// @p n as the 32-bit length field that carries it on the wire.
+//
+// @throws std::length_error when 32 bits cannot hold @p n: a length cut to
+//         32 bits would not match the bytes that follow it.
+[[nodiscard]] inline uint32_t wire_length(std::size_t n) {
+    if (static_cast<uint64_t>(n) > std::numeric_limits<uint32_t>::max()) {
+        throw std::length_error("transport: a field of " + std::to_string(n) +
+                                " bytes does not fit a 32-bit length");
+    }
+    return static_cast<uint32_t>(n);
+}
+
 // @p headroom zero bytes come first, for a transport header the caller fills
 // in (TcpTlsTransport's length prefix), so the wire buffer is allocated and
 // the payload copied exactly once.
 //
 // @throws std::invalid_argument for a NEGOTIATE, DATA, ACK or NAK frame that
 //         lacks the payload its type requires.
+// @throws std::length_error, before anything is allocated, for a DATA field
+//         longer than its 32-bit length field can say.
 [[nodiscard]] inline Bytes serialize_frame(const Frame& f, std::size_t headroom = 0) {
     // A frame without the payload its type requires is a caller bug: refuse
     // it rather than read through an empty optional.
@@ -90,13 +128,17 @@ inline constexpr std::size_t kFrameSeqOffset = 1 + 1 + 4;
         if (!p) throw std::invalid_argument(std::string("serialize_frame: ") + type + " frame without its payload");
         return *p;
     };
+    // A DATA length used to be cast to 32 bits, so a field of 4 GiB or more
+    // went out with a length that did not match its bytes (NKX014-R5).
+    uint32_t aad_n = 0;
+    uint32_t ct_n = 0;
+    if ((FrameType)f.header.type == FrameType::DATA && f.data) {
+        aad_n = wire_length(f.data->aad.size());
+        ct_n = wire_length(f.data->ciphertext.size());
+    }
     // Reserve the exact size up front: a DATA frame carries up to a whole
     // packet, and growing from 32 bytes re-copied it on every reallocation.
-    std::size_t capacity = 1 + 1 + 4 + 8 + 16;
-    if ((FrameType)f.header.type == FrameType::DATA && f.data) {
-        capacity = 1 + 1 + 4 + 8 + 4 + 4 + f.data->aad.size() + f.data->ciphertext.size();
-    }
-    Bytes out; out.reserve(headroom + capacity); out.resize(headroom);
+    Bytes out; out.reserve(headroom + serialized_size(f)); out.resize(headroom);
     out.push_back(f.header.type); out.push_back(f.header.flags);
     write_u32(out, f.header.session_id); write_u64(out, f.header.seq);
     switch ((FrameType)f.header.type) {
@@ -107,8 +149,8 @@ inline constexpr std::size_t kFrameSeqOffset = 1 + 1 + 4;
         }
         case FrameType::DATA: {
             const auto& dp = payload(f.data, "DATA");
-            write_u32(out, (uint32_t)dp.aad.size());
-            write_u32(out, (uint32_t)dp.ciphertext.size());
+            write_u32(out, aad_n);
+            write_u32(out, ct_n);
             out.insert(out.end(), dp.aad.begin(), dp.aad.end());
             out.insert(out.end(), dp.ciphertext.begin(), dp.ciphertext.end());
             break;

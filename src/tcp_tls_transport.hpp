@@ -1345,6 +1345,13 @@ public:
                                     " bytes exceeds the " + std::to_string(kMaxPayload) +
                                     "-byte cap");
         }
+        // Any other frame is sized from its fields too, before it is copied
+        // (NKX014-R5).
+        if (const std::size_t size = serialized_size(f); size > kMaxFrameSize) {
+            throw std::length_error("TLS frame of " + std::to_string(size) +
+                                    " bytes exceeds the " + std::to_string(kMaxFrameSize) +
+                                    "-byte cap");
+        }
         Bytes wire = serialize_frame(f, kLengthPrefix);
         const std::size_t n = wire.size() - kLengthPrefix;  // at most kMaxFrameSize
         // Numbered here, not in Session::make_*: a number spent on a frame

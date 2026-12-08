@@ -4,7 +4,8 @@
 // in every build, TLS or not:
 //   1. parse_frame rejects every length that runs past the frame, with
 //      checks that cannot wrap a 32-bit size_t; serialize_frame refuses a
-//      frame without the payload its type requires.
+//      frame without the payload its type requires, or with a length that
+//      32 bits cannot carry, and serialized_size predicts its output.
 //   2. Delivery follows the sequence check: a duplicate or a frame that
 //      skips ahead is never delivered, and a NEGOTIATE does not rewind the
 //      peer's sequence. A frame takes its number when it is sent, and ACK
@@ -21,6 +22,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -38,6 +40,8 @@ using nocturne::transport::Session;
 using nocturne::transport::Verdict;
 using nocturne::transport::parse_frame;
 using nocturne::transport::serialize_frame;
+using nocturne::transport::serialized_size;
+using nocturne::transport::wire_length;
 using nocturne::transport::write_u32;
 using nocturne::transport::write_u64;
 using namespace std::chrono_literals;
@@ -187,6 +191,40 @@ TEST_CASE("serialize_frame refuses DATA, ACK and NAK frames without their payloa
     CHECK_THROWS_AS(serialize_frame(bare_frame(FrameType::NAK)), std::invalid_argument);
     // CLOSE has no payload: the header alone is the whole frame.
     CHECK(serialize_frame(bare_frame(FrameType::CLOSE)).size() == 14);
+}
+
+TEST_CASE("serialized_size is the size serialize_frame produces",
+          "[transport][codec]") {
+    // TcpTlsTransport::send refuses an oversized frame from this size,
+    // before serializing it (NKX014-R5).
+    Session s(1, FeatureSet{});
+    const Frame frames[] = {
+        s.make_negotiate(),
+        s.make_data({}, {}),
+        s.make_data(Bytes(3, 0xA1), Bytes(70000, 0xC7)),
+        s.make_ack(5),
+        s.make_nak(5),
+        s.make_close(),
+    };
+    for (const Frame& f : frames) {
+        CHECK(serialized_size(f) == serialize_frame(f).size());
+        const Bytes with_headroom = serialize_frame(f, 4);
+        CHECK(with_headroom.size() == serialized_size(f) + 4);
+        CHECK(with_headroom.capacity() == with_headroom.size());  // reserved exactly
+    }
+}
+
+TEST_CASE("wire_length refuses a length that 32 bits cannot hold",
+          "[transport][codec]") {
+    constexpr uint32_t kMax32 = std::numeric_limits<uint32_t>::max();
+    CHECK(wire_length(0) == 0);
+    CHECK(wire_length(kMax32) == kMax32);
+    if constexpr (sizeof(std::size_t) > sizeof(uint32_t)) {
+        // serialize_frame used to cut such a DATA length to 32 bits, so the
+        // length no longer matched the bytes after it. It now refuses the
+        // frame with this error before allocating anything.
+        CHECK_THROWS_AS(wire_length(std::size_t{kMax32} + 1), std::length_error);
+    }
 }
 
 TEST_CASE("Session accepts only the next frame in sequence",
