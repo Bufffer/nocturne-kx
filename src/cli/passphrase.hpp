@@ -38,8 +38,16 @@
 
 #include <fcntl.h>
 #ifdef _WIN32
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  ifndef NOMINMAX
+#    define NOMINMAX
+#  endif
+#  include <windows.h>
 #  include <io.h>
 #else
+#  include <sys/stat.h>
 #  include <unistd.h>
 #endif
 
@@ -74,7 +82,10 @@ class SecretPassphrase {
     /// The bytes go straight from the OS into the guarded buffer, so no
     /// stdio or iostream buffer keeps a copy. Reading stops at the first
     /// newline or one byte past @ref kMaxBytes, so an oversized input is
-    /// refused without being buffered.
+    /// refused without being buffered. Standard input is read one byte at a
+    /// time, so nothing after the passphrase line is consumed: whatever
+    /// reads it next (`encrypt --in /dev/stdin`, the rest of a pipeline)
+    /// still gets all of it (Review CLI-2 / XC-8).
     [[nodiscard]] static SecretPassphrase read_from_file(const std::filesystem::path& p) {
         const bool        from_stdin = p == "-";
         const std::string name = from_stdin ? std::string{"standard input"} : "'" + p.string() + "'";
@@ -89,13 +100,17 @@ class SecretPassphrase {
                                      std::strerror(err)};
         }
         const FdCloser closer{from_stdin ? -1 : fd};  // Standard input stays open.
+#ifdef _WIN32
+        // Text mode would translate CR LF and read ahead past a lone CR.
+        const BinaryMode binary{from_stdin ? fd : -1};
+#endif
 
         SecretPassphrase out;
         char* const      buf = out.buf_.get();
         std::size_t      len = 0;
         const char*      eol = nullptr;
         while (eol == nullptr && len <= kMaxBytes) {
-            const long long n = read_some(fd, buf + len, kMaxBytes + 1 - len);
+            const long long n = read_some(fd, buf + len, from_stdin ? 1 : kMaxBytes + 1 - len);
             if (n < 0) {
                 const int err = errno;
                 if (err == EINTR) continue;
@@ -158,6 +173,23 @@ class SecretPassphrase {
         }
     };
 
+#ifdef _WIN32
+    /// Puts a descriptor in binary mode for a scope, then restores its mode;
+    /// -1 changes nothing.
+    struct BinaryMode {
+        explicit BinaryMode(int fd) noexcept : fd_{fd}, old_{fd >= 0 ? ::_setmode(fd, _O_BINARY) : -1} {}
+        ~BinaryMode() {
+            if (old_ != -1) ::_setmode(fd_, old_);
+        }
+        BinaryMode(const BinaryMode&)            = delete;
+        BinaryMode& operator=(const BinaryMode&) = delete;
+
+      private:
+        int fd_;
+        int old_;
+    };
+#endif
+
     static long long read_some(int fd, char* dst, std::size_t n) {
 #ifdef _WIN32
         return ::_read(fd, dst, static_cast<unsigned>(n));
@@ -169,5 +201,39 @@ class SecretPassphrase {
     memory_protection::SecureMemory<char> buf_;
     std::size_t                           len_ = 0;
 };
+
+/// @brief Whether @p p names the regular file that standard input is
+///        redirected from (`< file`).
+///
+/// After `--hsm-pass-file -` has read the passphrase line from standard
+/// input, a pipe opened again by name (`/dev/stdin`) goes on after that
+/// line, but a regular file opened by name is read from its start: Linux
+/// reopens `/dev/stdin`, `/dev/fd/0` and `/proc/self/fd/0` that way, and so
+/// does any OS for the file's own name. Its first line, the passphrase, would
+/// then be read as input too (Review XC-8).
+[[nodiscard]] inline bool names_redirected_stdin_file(const std::filesystem::path& p) noexcept {
+#ifdef _WIN32
+    const auto in = reinterpret_cast<HANDLE>(::_get_osfhandle(0));
+    if (in == INVALID_HANDLE_VALUE || ::GetFileType(in) != FILE_TYPE_DISK) return false;
+    BY_HANDLE_FILE_INFORMATION stdin_info{};
+    BY_HANDLE_FILE_INFORMATION file_info{};
+    if (!::GetFileInformationByHandle(in, &stdin_info)) return false;
+    // No access rights asked for: this only identifies the file.
+    const HANDLE file = ::CreateFileW(p.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                      nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    const BOOL ok = ::GetFileInformationByHandle(file, &file_info);
+    ::CloseHandle(file);
+    return ok && file_info.dwVolumeSerialNumber == stdin_info.dwVolumeSerialNumber &&
+           file_info.nFileIndexHigh == stdin_info.nFileIndexHigh &&
+           file_info.nFileIndexLow == stdin_info.nFileIndexLow;
+#else
+    struct stat stdin_st{};
+    struct stat file_st{};
+    return ::fstat(STDIN_FILENO, &stdin_st) == 0 && S_ISREG(stdin_st.st_mode) &&
+           ::stat(p.c_str(), &file_st) == 0 && file_st.st_dev == stdin_st.st_dev &&
+           file_st.st_ino == stdin_st.st_ino;
+#endif
+}
 
 }  // namespace nocturne::cli

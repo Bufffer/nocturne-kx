@@ -538,7 +538,17 @@ int main(int argc, char** argv) {
                 if (!std::filesystem::exists(in)) {
                     throw std::runtime_error("input file does not exist: " + in.string());
                 }
-                
+                // A file redirected to standard input has already given the
+                // passphrase line; opened again by name it starts over, and
+                // the passphrase would be sealed into the packet (Review XC-8).
+                if (globals.hsm_pass_from_stdin && nocturne::cli::names_redirected_stdin_file(in)) {
+                    throw std::runtime_error(
+                        "--in reads the file that standard input is redirected from, which gave "
+                        "the passphrase (--hsm-pass-file -): its first line would be encrypted "
+                        "too. Pipe the passphrase and then the plaintext instead, or use "
+                        "--hsm-pass-file <file>");
+                }
+
             } catch (const std::runtime_error& e) {
                 std::cerr << "ERROR: " << e.what() << "\n";
                 std::cerr << "Use 'nocturne-kx help' for usage information.\n";

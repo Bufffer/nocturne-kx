@@ -27,6 +27,13 @@
 
 #include <sodium.h>
 
+#include <fcntl.h>
+#ifdef _WIN32
+#  include <io.h>
+#else
+#  include <unistd.h>
+#endif
+
 namespace fs = std::filesystem;
 using Catch::Matchers::ContainsSubstring;
 using nocturne::cli::SecretPassphrase;
@@ -129,6 +136,52 @@ class Argv {
     std::vector<std::vector<char>> storage_;
     std::vector<char*>             pointers_;
 };
+
+// Descriptor calls under one name on both platforms.
+#ifdef _WIN32
+int       fd_pipe(int (&fds)[2]) { return ::_pipe(fds, 64 * 1024, _O_BINARY); }
+int       fd_open_read(const fs::path& p) { return ::_wopen(p.c_str(), _O_RDONLY | _O_BINARY); }
+int       fd_dup(int fd) { return ::_dup(fd); }
+int       fd_dup2(int from, int to) { return ::_dup2(from, to) == 0 ? to : -1; }
+int       fd_close(int fd) { return ::_close(fd); }
+long long fd_write(int fd, std::string_view s) { return ::_write(fd, s.data(), static_cast<unsigned>(s.size())); }
+long long fd_read(int fd, char* buf, std::size_t n) { return ::_read(fd, buf, static_cast<unsigned>(n)); }
+#else
+int       fd_pipe(int (&fds)[2]) { return ::pipe(fds); }
+int       fd_open_read(const fs::path& p) { return ::open(p.c_str(), O_RDONLY | O_CLOEXEC); }
+int       fd_dup(int fd) { return ::dup(fd); }
+int       fd_dup2(int from, int to) { return ::dup2(from, to); }
+int       fd_close(int fd) { return ::close(fd); }
+long long fd_write(int fd, std::string_view s) { return ::write(fd, s.data(), s.size()); }
+long long fd_read(int fd, char* buf, std::size_t n) { return ::read(fd, buf, n); }
+#endif
+
+/// Puts @p fd on standard input (descriptor 0) for a scope, then restores
+/// what was there. The caller may close @p fd once this is built.
+class StdinFrom {
+  public:
+    explicit StdinFrom(int fd) : saved_{fd_dup(0)} {
+        REQUIRE(saved_ >= 0);
+        REQUIRE(fd_dup2(fd, 0) == 0);
+    }
+    ~StdinFrom() {
+        fd_dup2(saved_, 0);
+        fd_close(saved_);
+    }
+    StdinFrom(const StdinFrom&)            = delete;
+    StdinFrom& operator=(const StdinFrom&) = delete;
+
+  private:
+    int saved_;
+};
+
+/// Everything left on standard input.
+std::string rest_of_stdin() {
+    std::string rest;
+    char        buf[256];
+    for (long long n = 0; (n = fd_read(0, buf, sizeof buf)) > 0;) rest.append(buf, static_cast<std::size_t>(n));
+    return rest;
+}
 
 /// An `NCHSM2` envelope, the format filehsm_secure_storage decodes.
 std::vector<std::uint8_t> make_nchsm2(const std::array<std::uint8_t, crypto_sign_SECRETKEYBYTES>& sk,
@@ -315,6 +368,53 @@ TEST_CASE("--hsm-pass-file reads the first line of a file or of standard input",
     CHECK_THROWS_WITH(read("\n"), ContainsSubstring("empty passphrase"));
     CHECK_THROWS_WITH(SecretPassphrase::read_from_file(dir.path() / "absent.pass"),
                       ContainsSubstring("cannot open"));
+}
+
+TEST_CASE("--hsm-pass-file - takes one line of standard input and leaves the rest",
+          "[cli][passphrase]") {
+    // It used to read up to 4097 bytes at once and drop what followed the
+    // line: a plaintext piped after the passphrase was lost (Review CLI-2).
+    for (const std::string_view input : {std::string_view{"pass\nPAYLOAD"},
+                                         std::string_view{"pass\r\nPAYLOAD\nmore\n"}}) {
+        CAPTURE(input);
+        int fds[2] = {-1, -1};
+        REQUIRE(fd_pipe(fds) == 0);
+        REQUIRE(fd_write(fds[1], input) == static_cast<long long>(input.size()));
+        fd_close(fds[1]);
+        const StdinFrom stdin_from{fds[0]};
+        fd_close(fds[0]);
+
+        CHECK(SecretPassphrase::read_from_file("-").view() == "pass");
+        CHECK(rest_of_stdin() == input.substr(input.find('\n') + 1));
+    }
+}
+
+TEST_CASE("a file redirected to standard input is recognised by its name",
+          "[cli][passphrase]") {
+    ScratchDir     dir;
+    const fs::path redirected = dir.path() / "pass_and_msg";
+    const fs::path other      = dir.path() / "msg.txt";
+    write_text(redirected, "pass\nmessage\n");
+    write_text(other, "message\n");
+    {
+        const int fd = fd_open_read(redirected);
+        REQUIRE(fd >= 0);
+        const StdinFrom stdin_from{fd};
+        fd_close(fd);
+        CHECK(nocturne::cli::names_redirected_stdin_file(redirected));
+        CHECK_FALSE(nocturne::cli::names_redirected_stdin_file(other));
+#ifdef __linux__
+        CHECK(nocturne::cli::names_redirected_stdin_file("/dev/stdin"));
+#endif
+    }
+    int fds[2] = {-1, -1};
+    REQUIRE(fd_pipe(fds) == 0);
+    {
+        const StdinFrom stdin_from{fds[0]};
+        CHECK_FALSE(nocturne::cli::names_redirected_stdin_file(redirected));  // A pipe is no file.
+    }
+    fd_close(fds[0]);
+    fd_close(fds[1]);
 }
 
 TEST_CASE("a passphrase taken from argv is wiped there", "[cli][passphrase]") {

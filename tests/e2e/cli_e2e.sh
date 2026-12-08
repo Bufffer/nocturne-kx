@@ -271,6 +271,30 @@ expect_fail "an oversized passphrase file is refused" "4096-byte limit" \
 expect_fail "two passphrase sources are refused" "passphrase once" \
     sign_with_pass t.bin --hsm-pass-file hsm.pass --hsm-pass x
 
+# '-' takes only the passphrase line: a plaintext piped after it is encrypted
+# whole (Review CLI-2 / XC-8). A file redirected to standard input cannot be
+# read again by name without its first line, so that is refused.
+case "$(uname -s)" in
+    MINGW*|MSYS*|CYGWIN*) echo "  skip - a native Windows binary has no /dev/stdin" ;;
+    *)
+        sign_from_stdin() {   # sign_from_stdin <out>: passphrase, then plaintext, on stdin
+            "$BIN" encrypt --rx-pk keys/receiver_x25519_pk.bin \
+                --sign-hsm-uri "file://$WORK/keys/sender_ed25519_sk.bin" \
+                --hsm-pass-file - --in /dev/stdin --out "$1"
+        }
+        { cat hsm.pass; cat msg.txt; } | sign_from_stdin hp4.bin >/dev/null \
+            || fail "--hsm-pass-file - with --in /dev/stdin"
+        "$BIN" decrypt --rx-pk keys/receiver_x25519_pk.bin --rx-sk keys/receiver_x25519_sk.bin \
+            --expect-signer keys/sender_ed25519_pk.bin --in hp4.bin --out hp4.txt >/dev/null \
+            || fail "hp4.bin does not verify"
+        cmp -s msg.txt hp4.txt || fail "the plaintext piped after the passphrase was not encrypted whole"
+        pass "--hsm-pass-file - leaves the rest of standard input to --in /dev/stdin"
+        cat hsm.pass msg.txt >pass_and_msg
+        expect_fail "--in /dev/stdin is refused on a redirected file that gave the passphrase" \
+            "standard input is redirected" sign_from_stdin t.bin <pass_and_msg
+        ;;
+esac
+
 # ---------------------------------------------------------------- replay protection
 # A replay DB must be created explicitly (NKX-AUD-004): a missing one is refused.
 expect_fail "decrypt refuses a replay DB that was never initialised" "not found.*replay-db-init" \

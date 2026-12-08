@@ -38,6 +38,7 @@ struct GlobalOptions {
     std::optional<std::filesystem::path> audit_worm_dir;
     std::optional<std::filesystem::path> tpm_counter;     ///< External monotonic counter file.
     std::optional<SecretPassphrase>      hsm_pass;        ///< From --hsm-pass-file or --hsm-pass.
+    bool hsm_pass_from_stdin = false;  ///< `--hsm-pass-file -`: standard input gave the first line.
     std::vector<std::string>             args;            ///< The subcommand, then its own arguments.
 
     /// @brief The passphrase to hand to FileHSM, if an option gave one.
@@ -73,7 +74,9 @@ struct GlobalOptions {
                                          "--hsm-pass-file or --hsm-pass, not both or twice"};
             }
             if (a == "--hsm-pass-file") {
-                g.hsm_pass = SecretPassphrase::read_from_file(value(i, a));
+                const std::string_view source = value(i, a);
+                g.hsm_pass            = SecretPassphrase::read_from_file(source);
+                g.hsm_pass_from_stdin = source == "-";
             } else {
                 warn << "WARNING: --hsm-pass is deprecated: other local users can read the "
                         "passphrase in the process list, and it stays in shell history. "

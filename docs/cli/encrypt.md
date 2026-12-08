@@ -30,7 +30,7 @@ nocturne-kx encrypt \
 | Flag       | Description |
 |------------|-------------|
 | `--rx-pk`  | Receiver's KEM public key file. Size must match `--kem`. |
-| `--in`     | Plaintext file, at most 1 048 560 bytes (1 MiB minus the 16-byte tag). Use `/dev/stdin` to read from stdin. |
+| `--in`     | Plaintext file, at most 1 048 560 bytes (1 MiB minus the 16-byte tag). Use `/dev/stdin` to read from stdin. With `--hsm-pass-file -`, standard input gives the passphrase line first and the plaintext after it: pipe both (`{ cat pass.txt; cat note.txt; } \| nocturne-kx encrypt ... --hsm-pass-file - --in /dev/stdin`). A file redirected with `<` is refused there, because opened again by name it would be read from its first line, the passphrase. |
 | `--out`    | Destination for the serialised packet. |
 
 ## Optional flags

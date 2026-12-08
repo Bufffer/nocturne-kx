@@ -52,7 +52,7 @@ position.
 | `--audit-anchor <path>`    | Logs the file's bytes (e.g. a TSA token) once per run as an `ANCHOR` record. |
 | `--audit-worm-dir <dir>`   | Also writes each record to `<dir>/<ts>-<hash prefix>.json` and clears the owner-write bit. Not write-once: the owner can undo it. |
 | `--tpm-counter <path>`     | Plain file holding an 8-byte copy of the replay DB version, for rollback detection. Not a TPM: whoever can replace the DB can usually replace this file too. A DB written with it is bound to it. See [replay protection](../guide/replay). |
-| `--hsm-pass-file <file>`   | Passphrase for `NCHSM2`-encrypted FileHSM secret keys: the first line of the file; `-` reads stdin. |
+| `--hsm-pass-file <file>`   | Passphrase for `NCHSM2`-encrypted FileHSM secret keys: the first line of the file; `-` reads that one line from stdin and leaves the rest of it unread. |
 | `--hsm-pass <string>`      | Deprecated. The same passphrase from argv, which other local users can read; prints a warning. |
 
 The prescan also routes `--audit-worm-dir` into its own option slot
