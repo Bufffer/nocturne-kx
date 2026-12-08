@@ -77,6 +77,18 @@ struct KEMKeyPair {
 static_assert(!std::is_copy_constructible_v<KEMKeyPair>);
 static_assert(std::is_nothrow_move_constructible_v<KEMKeyPair>);
 static_assert(std::is_nothrow_move_assignable_v<KEMKeyPair>);
+// The moves are noexcept by declaration, so the asserts above hold whatever
+// the members are. They move the vectors and copy the other members: check
+// that none of those operations can throw (NKX-AUD-030-R8).
+static_assert(std::is_nothrow_move_constructible_v<decltype(KEMKeyPair::public_key)> &&
+              std::is_nothrow_move_assignable_v<decltype(KEMKeyPair::public_key)> &&
+              std::is_nothrow_move_constructible_v<decltype(KEMKeyPair::secret_key)> &&
+              std::is_nothrow_move_assignable_v<decltype(KEMKeyPair::secret_key)> &&
+              std::is_nothrow_copy_constructible_v<decltype(KEMKeyPair::created_at)> &&
+              std::is_nothrow_copy_assignable_v<decltype(KEMKeyPair::created_at)> &&
+              std::is_nothrow_copy_constructible_v<decltype(KEMKeyPair::hsm_key_id)> &&
+              std::is_nothrow_copy_assignable_v<decltype(KEMKeyPair::hsm_key_id)>,
+              "KEMKeyPair's noexcept moves rely on these member operations");
 
 /**
  * @brief KEM ciphertext structure

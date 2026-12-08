@@ -120,6 +120,19 @@ struct KeyWiper {
     KeyWiper& operator=(const KeyWiper&) = delete;
 };
 
+/// Swaps one member for RatchetState's moves. Those are noexcept by
+/// declaration: they default-construct every member and then swap it, so a
+/// member type whose default constructor or swap could throw would make them
+/// call std::terminate rather than fail the build. Each swapped member is
+/// therefore checked here (NKX-AUD-030-R8).
+template <typename T>
+void swap_member(T& a, T& b) noexcept {
+    static_assert(std::is_nothrow_default_constructible_v<T> && std::is_nothrow_swappable_v<T>,
+                  "a RatchetState member must default-construct and swap without throwing");
+    using std::swap;
+    swap(a, b);
+}
+
 /// X25519 with libsodium's all-zero (low-order point) rejection.
 inline void x25519(Key& out, const Secret<KEY_BYTES>& sk, const Pub& pk) {
     if (crypto_scalarmult(out.data(), sk.data(), pk.data()) != 0) {
@@ -319,10 +332,15 @@ public:
     explicit DoubleRatchet(RatchetState&& state) noexcept;
 
     // Move-only (see RatchetState). A moved-from session is uninitialized.
+    // The moves are defaulted without `noexcept`, so their exception
+    // specification is deduced from the members and the static_asserts
+    // below fail the build if a member's move can throw. A defaulted move
+    // declared noexcept keeps that specification regardless (P1286R2), and
+    // would call std::terminate instead (NKX-AUD-030-R8).
     DoubleRatchet(const DoubleRatchet&) = delete;
     DoubleRatchet& operator=(const DoubleRatchet&) = delete;
-    DoubleRatchet(DoubleRatchet&&) noexcept = default;
-    DoubleRatchet& operator=(DoubleRatchet&&) noexcept = default;
+    DoubleRatchet(DoubleRatchet&&) = default;
+    DoubleRatchet& operator=(DoubleRatchet&&) = default;
     ~DoubleRatchet() = default;  // RatchetState wipes itself
 
     /// Encrypt; @p associated_data must match on the receiving side.
@@ -399,20 +417,19 @@ inline RatchetState RatchetState::clone() const {
 }
 
 inline void RatchetState::swap_with(RatchetState& other) noexcept {
-    using std::swap;
-    swap(dh_private_key, other.dh_private_key);
-    swap(dh_public_key, other.dh_public_key);
-    swap(dh_remote_public_key, other.dh_remote_public_key);
-    swap(root_key, other.root_key);
-    swap(send_chain_key, other.send_chain_key);
-    swap(recv_chain_key, other.recv_chain_key);
-    swap(has_send_chain, other.has_send_chain);
-    swap(has_recv_chain, other.has_recv_chain);
-    swap(send_message_count, other.send_message_count);
-    swap(recv_message_count, other.recv_message_count);
-    swap(prev_send_count, other.prev_send_count);
-    swap(skipped_message_keys, other.skipped_message_keys);
-    swap(is_initialized, other.is_initialized);
+    dr::swap_member(dh_private_key, other.dh_private_key);
+    dr::swap_member(dh_public_key, other.dh_public_key);
+    dr::swap_member(dh_remote_public_key, other.dh_remote_public_key);
+    dr::swap_member(root_key, other.root_key);
+    dr::swap_member(send_chain_key, other.send_chain_key);
+    dr::swap_member(recv_chain_key, other.recv_chain_key);
+    dr::swap_member(has_send_chain, other.has_send_chain);
+    dr::swap_member(has_recv_chain, other.has_recv_chain);
+    dr::swap_member(send_message_count, other.send_message_count);
+    dr::swap_member(recv_message_count, other.recv_message_count);
+    dr::swap_member(prev_send_count, other.prev_send_count);
+    dr::swap_member(skipped_message_keys, other.skipped_message_keys);
+    dr::swap_member(is_initialized, other.is_initialized);
 }
 
 // ===== DoubleRatchet inline implementation =====
