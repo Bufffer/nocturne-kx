@@ -161,5 +161,11 @@ exit 2
 
 | Code | Meaning |
 |------|---------|
-| 0    | One packet sent / received cleanly.                    |
-| 2    | Any failure: usage errors (unknown flag, missing `--port`), unreadable files, `tls-send` connect, handshake or I/O errors (including a time limit), a listening socket that fails in `tls-recv`, a build without OpenSSL. |
+| 0    | One packet sent / received cleanly. |
+| 2    | Any failure, reported on stderr as `ERR: ...`: a usage error (a missing, unknown or malformed flag, such as `--port 0`), a file that cannot be read or written, or a build without the TLS transport. `tls-send`: a connect, handshake, verification or I/O error (including a time limit), or a receiver that refused the packet (NAK) or hung up before acknowledging it. `tls-recv`: the listening socket could not be set up (port taken, unreadable `--cert` / `--key`) or failed. |
+
+Neither subcommand exits with 1, not even for a usage error; treat any
+non-zero code as failure. (`nocturne-kx` itself prints the usage and
+exits with 1 when the subcommand is missing or unknown.) A client that
+misbehaves does not end `tls-recv`: it is reported with `WARN:` and the
+receiver keeps listening.
