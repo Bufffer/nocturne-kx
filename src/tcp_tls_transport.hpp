@@ -259,8 +259,10 @@ inline Deadline deadline_after(std::chrono::milliseconds limit) {
     if (limit <= std::chrono::milliseconds::zero()) return std::nullopt;
     const auto now = Clock::now();
     // A limit too large to add (milliseconds::max(), say) means no limit.
+    // (max)() is parenthesised: MSVC's <windows.h> defines a max(a, b)
+    // macro unless NOMINMAX is set, and this header must build either way.
     if (limit >= std::chrono::duration_cast<std::chrono::milliseconds>(
-                     Clock::time_point::max() - now)) {
+                     (Clock::time_point::max)() - now)) {
         return std::nullopt;
     }
     return now + limit;

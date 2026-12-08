@@ -20,38 +20,73 @@
 
 #include <catch2/catch_test_macros.hpp>
 
-#include "tcp_tls_transport.hpp"
 #include "transport.hpp"
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
+#include <climits>
+#include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <future>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <thread>
 #include <utility>
 #include <vector>
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
+#include <arpa/inet.h>
+#include <cerrno>
+#include <csignal>
+#include <fcntl.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <sys/types.h>
+#include <unistd.h>
+#endif
+
+#include <openssl/bio.h>
+#include <openssl/err.h>
 #include <openssl/evp.h>
 #include <openssl/pem.h>
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
 
-#ifndef _WIN32
-#include <arpa/inet.h>
-#include <fcntl.h>
-#include <netinet/in.h>
-#include <netinet/tcp.h>
-#include <poll.h>
-#include <sys/socket.h>
-#include <unistd.h>
+// The Windows SDK's <windows.h> defines function-like min and max macros
+// for C++ unless NOMINMAX is set. MinGW's headers and libstdc++ keep them
+// away, so no CI compiler would see a bare min()/max() call that breaks
+// MSVC (Review TLS-6). Everything tcp_tls_transport.hpp includes is
+// included above, so only the header's own code is compiled under them.
+#if !defined(min) && !defined(max)
+#define min(a, b) (((a) < (b)) ? (a) : (b))
+#define max(a, b) (((a) > (b)) ? (a) : (b))
+#define NOCTURNE_TEST_MINMAX_MACROS
+#endif
+#include "tcp_tls_transport.hpp"
+#ifdef NOCTURNE_TEST_MINMAX_MACROS
+#undef min
+#undef max
+#undef NOCTURNE_TEST_MINMAX_MACROS
 #endif
 
 using nocturne::transport::Bytes;
