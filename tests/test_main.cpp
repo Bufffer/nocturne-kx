@@ -210,13 +210,15 @@ TEST_CASE("ReplayDB functionality", "[replay]") {
             f.write(reinterpret_cast<const char*>(mac_key.data()), mac_key.size());
         }
         
-        ReplayDB db(test_db, test_key, std::nullopt, nocturne::ReplayDbOpen::CreateNew);
+        {
+            ReplayDB db(test_db, test_key, std::nullopt, nocturne::ReplayDbOpen::CreateNew);
 
-        // Test get/set
-        REQUIRE(db.get("test_key") == 0);
-        db.set("test_key", 42);
-        REQUIRE(db.get("test_key") == 42);
-        
+            // Test get/set
+            REQUIRE(db.get("test_key") == 0);
+            db.set("test_key", 42);
+            REQUIRE(db.get("test_key") == 42);
+        }  // An open store is locked against every other holder: close it first.
+
         // Test persistence
         ReplayDB db2(test_db, test_key);
         REQUIRE(db2.get("test_key") == 42);
@@ -224,6 +226,7 @@ TEST_CASE("ReplayDB functionality", "[replay]") {
     
     // Cleanup
     std::filesystem::remove(test_db);
+    std::filesystem::remove(ReplayDB::lock_file_path(test_db));
     std::filesystem::remove(test_key);
 }
 

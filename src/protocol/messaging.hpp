@@ -22,7 +22,8 @@
 ///   without a replay DB (see @c EncryptOptions::replay_db). Otherwise
 ///   thread safety is delegated to whatever @c ReplayDB / @c HSMInterface
 ///   instance the caller passes through @c EncryptOptions::replay_db /
-///   @c EncryptOptions::signer.
+///   @c EncryptOptions::signer. A ReplayDB is shared between threads, not
+///   between processes: it locks its store for as long as it exists.
 /// @par Error contract (P6.1b)
 ///   All four entry points return `Result<Bytes>`. Every adversarial or
 ///   recoverable failure is a typed @ref Error — AEAD auth failure,
@@ -84,7 +85,12 @@ struct EncryptOptions {
     /// When set, the sender takes the next value of one sequence per
     /// receiver key (1, 2, 3, ...; shared by all sessions and signers).
     /// The read, the increment and the write happen under the DB's lock,
-    /// so threads sharing the DB never send the same counter.
+    /// so threads sharing the DB never send the same counter. Processes
+    /// cannot share one DB file at the same time: a ReplayDB holds the
+    /// file's lock from construction to destruction, and another process
+    /// (or a second ReplayDB on the same file) waits up to
+    /// @c ReplayDB::kLockWait and then fails. Share one ReplayDB between
+    /// threads, or run the processes one after another.
     ///
     /// When null, the counter is the wall-clock time in microseconds
     /// since the Unix epoch (@c std::chrono::system_clock), raised to the
@@ -133,7 +139,9 @@ struct DecryptOptions {
     /// after the AEAD tag verifies. The signer binding is the packet's
     /// AEAD- and signature-covered signer identity, so independent
     /// senders have independent counters and a packet cannot be re-signed
-    /// into another signer's scope.
+    /// into another signer's scope. Concurrent receivers share one
+    /// ReplayDB object (threads); another process cannot open the same
+    /// file while one holds it (see @c EncryptOptions::replay_db).
     ReplayDB* replay_db{nullptr};
 
     /// Reject packets whose @c rotation_id is below this floor.

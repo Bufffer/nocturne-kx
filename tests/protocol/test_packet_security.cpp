@@ -4,7 +4,8 @@
 //   * replay tracking fails closed without an authenticated sender,
 //   * counters are scoped per pinned sender,
 //   * sender counters never repeat and strictly increase, with or without a DB,
-//   * ReplayDB creation is exclusive and a counter-bound store needs its counter.
+//   * ReplayDB creation is exclusive and a counter-bound store needs its counter,
+//   * a ReplayDB store has one holder at a time, and every write is crash-safe.
 //
 // These call the production entry points in src/protocol/messaging.cpp.
 
@@ -79,6 +80,11 @@ class MemSigner final : public HSMInterface {
     Ed25519KeyPair kp_{};
 };
 
+/// The lock file next to a store: "<db>.lock" (ReplayDB::lock_file_path).
+std::filesystem::path lock_path(const std::filesystem::path& db) {
+    return db.string() + ".lock";
+}
+
 /// Temporary ReplayDB backed by a unique file; removed on destruction.
 struct TempReplayDB {
     std::filesystem::path path;
@@ -103,8 +109,8 @@ struct TempReplayDB {
     ~TempReplayDB() {
         db.reset();
         std::error_code ec;
-        std::filesystem::remove(path, ec);
-        std::filesystem::remove(path.string() + ".tmp", ec);
+        std::filesystem::remove_all(path, ec);  // A test may have put a directory there.
+        std::filesystem::remove(lock_path(path), ec);
         std::filesystem::remove(key, ec);
     }
     ReplayDB* get() { return &*db; }
@@ -118,6 +124,37 @@ struct RemoveOnExit {
         for (const auto& p : paths) std::filesystem::remove(p, ec);
     }
 };
+
+/// Temporary files that writes of @p target left next to it ("<target>.tmp...").
+std::vector<std::filesystem::path> stray_temp_files(const std::filesystem::path& target) {
+    const std::string                  prefix = target.filename().string() + ".tmp";
+    std::vector<std::filesystem::path> found;
+    for (const auto& entry : std::filesystem::directory_iterator(target.parent_path())) {
+        if (entry.path().filename().string().starts_with(prefix)) found.push_back(entry.path());
+    }
+    return found;
+}
+
+/// Makes every write of the store at @p db fail: its path becomes a
+/// non-empty directory, which no rename replaces. The store's content is
+/// gone from disk until a write succeeds again.
+void block_store_path(const std::filesystem::path& db) {
+    std::filesystem::remove(db);
+    std::filesystem::create_directories(db / "blocker");
+}
+
+/// Writes @p value to an external-counter file in its on-disk format.
+void write_counter(const std::filesystem::path& ctr, std::uint64_t value) {
+    Bytes b;
+    write_u64_le(b, value);
+    write_all(ctr, b);
+}
+
+std::uint64_t read_counter(const std::filesystem::path& ctr) {
+    const Bytes b = read_all(ctr);
+    REQUIRE(b.size() == 8);
+    return read_u64_le(b.data());
+}
 
 /// True when every element is greater than the one before it.
 bool strictly_increasing(const std::vector<std::uint64_t>& v) {
@@ -837,16 +874,117 @@ TEST_CASE("ReplayDB: a failed persist rolls the counter back", "[replay]") {
     init_once();
     TempReplayDB t;
     REQUIRE(t.get()->advance_scoped("rx", std::nullopt, std::nullopt, 5));
-    // Make persist_unlocked() fail: its temp file path is now a directory.
-    const std::filesystem::path tmp = t.path.string() + ".tmp";
-    std::filesystem::create_directory(tmp);
+    block_store_path(t.path);
     REQUIRE_THROWS(t.get()->advance_scoped("rx", std::nullopt, std::nullopt, 9));
     REQUIRE(t.get()->get_scoped("rx", std::nullopt, std::nullopt) == 5);
     REQUIRE_THROWS(t.get()->advance_scoped("rx", std::string("new"), std::nullopt, 1));
     REQUIRE(t.get()->get_scoped("rx", std::string("new"), std::nullopt) == 0);
-    std::filesystem::remove(tmp);
+    REQUIRE(stray_temp_files(t.path).empty());  // The failed writes cleaned up after themselves.
+    std::filesystem::remove_all(t.path);
     REQUIRE(t.get()->advance_scoped("rx", std::nullopt, std::nullopt, 9));
     REQUIRE(t.get()->get_scoped("rx", std::nullopt, std::nullopt) == 9);
+    t.db.reset();
+    t.db.emplace(t.path, t.key);
+    REQUIRE(t.get()->get_scoped("rx", std::nullopt, std::nullopt) == 9);
+    REQUIRE(t.get()->get_scoped("rx", std::string("new"), std::nullopt) == 0);
+}
+
+TEST_CASE("ReplayDB: a second holder of the store waits, then is refused",
+          "[replay][security][regression]") {
+    // Review RC-1 / NKX-AUD-005: nothing kept two processes, or two objects,
+    // off one store. Both loaded the same counters, so both accepted the
+    // same packet, and each write discarded the other's updates. The lock
+    // belongs to the open file, so a second object in this process stands
+    // in for a second process.
+    init_once();
+    using Catch::Matchers::ContainsSubstring;
+    TempReplayDB t;
+    REQUIRE(t.get()->advance_scoped("rx", std::string("snd"), std::nullopt, 5));
+
+    const auto started = std::chrono::steady_clock::now();
+    REQUIRE_THROWS_WITH(ReplayDB(t.path, t.key), ContainsSubstring("in use by another process"));
+    CHECK(std::chrono::steady_clock::now() - started >= std::chrono::seconds{4});  // It waited.
+    CHECK(std::filesystem::exists(lock_path(t.path)));
+    // The holder is unaffected, and still the only writer.
+    REQUIRE(t.get()->advance_scoped("rx", std::string("snd"), std::nullopt, 6));
+
+    // A holder that lets go within the wait hands the store over.
+    t.db.reset();
+    std::atomic<bool> holder_failed{false};
+    std::latch        held{1};
+    std::jthread      holder{[&] {
+        std::optional<ReplayDB> mine;
+        try {
+            mine.emplace(t.path, t.key);
+        } catch (...) {
+            holder_failed = true;
+        }
+        held.count_down();
+        std::this_thread::sleep_for(std::chrono::milliseconds{300});
+    }};  // `mine`, and with it the lock, goes when the thread ends.
+    held.wait();
+    REQUIRE_FALSE(holder_failed.load());
+    const auto waited_from = std::chrono::steady_clock::now();
+    t.db.emplace(t.path, t.key);
+    CHECK(std::chrono::steady_clock::now() - waited_from >= std::chrono::milliseconds{150});
+    REQUIRE(t.get()->get_scoped("rx", std::string("snd"), std::nullopt) == 6);
+}
+
+TEST_CASE("ReplayDB: a foreign file at the old fixed temp path cannot hurt the store",
+          "[replay][security][regression]") {
+    // Review RC-1: every write went through the fixed "<db>.tmp". When the
+    // rename failed (on Windows whenever another handle had "<db>.tmp"
+    // open), a fallback deleted the live store and renamed again, so a
+    // second failure left no store at all. Each write now uses a file of its
+    // own and never touches "<db>.tmp".
+    init_once();
+    TempReplayDB t;
+    REQUIRE(t.get()->advance_scoped("rx", std::string("snd"), std::nullopt, 5));
+    const std::filesystem::path old_tmp = t.path.string() + ".tmp";
+    const RemoveOnExit          cleanup{{old_tmp}};
+    {
+        std::ofstream other{old_tmp, std::ios::binary};  // Held open by "another writer".
+        REQUIRE(other.good());
+        REQUIRE(t.get()->advance_scoped("rx", std::string("snd"), std::nullopt, 6));
+        REQUIRE(std::filesystem::exists(t.path));
+    }
+    t.db.reset();
+    t.db.emplace(t.path, t.key);
+    REQUIRE(t.get()->get_scoped("rx", std::string("snd"), std::nullopt) == 6);
+    const auto strays = stray_temp_files(t.path);  // Only the foreign file itself.
+    REQUIRE(strays.size() == 1);
+    REQUIRE(strays.front().filename() == old_tmp.filename());
+}
+
+TEST_CASE("ReplayDB: the external counter is never lowered", "[replay][security][regression]") {
+    // Review RC-1: interleaved writers lowered the counter (3 -> 2), so an
+    // older copy of the store passed the rollback check again. A counter
+    // ahead of the open store was raised by someone else; the write is
+    // refused before the store changes.
+    init_once();
+    using Catch::Matchers::ContainsSubstring;
+    TempReplayDB t;
+    t.db.reset();
+    std::filesystem::remove(t.path);
+    const std::filesystem::path ctr = t.path.string() + ".ctr";
+    const RemoveOnExit          cleanup{{ctr}};
+    {
+        ReplayDB db(t.path, t.key, ctr, ReplayDbOpen::CreateNew);
+        REQUIRE(db.advance_scoped("rx", std::string("snd"), std::nullopt, 1));
+        REQUIRE(db.advance_scoped("rx", std::string("snd"), std::nullopt, 2));
+    }
+    REQUIRE(read_counter(ctr) == 3);
+    const Bytes before = read_all(t.path);
+
+    ReplayDB db(t.path, t.key, ctr);
+    write_counter(ctr, 10);  // Raised behind the open store's back.
+    REQUIRE_THROWS_WITH(db.advance_scoped("rx", std::string("snd"), std::nullopt, 3),
+                        ContainsSubstring("ahead"));
+    CHECK(read_counter(ctr) == 10);
+    CHECK(read_all(t.path) == before);  // Refused before the store changed.
+    CHECK(db.get_scoped("rx", std::string("snd"), std::nullopt) == 2);
+    CHECK(stray_temp_files(t.path).empty());
+    CHECK(stray_temp_files(ctr).empty());
 }
 
 TEST_CASE("ReplayDB: advance_scoped is strictly monotonic and persistent", "[replay]") {
@@ -1009,12 +1147,10 @@ TEST_CASE("ReplayDB: next_scoped hands out each value once and rolls back on fai
     // written by the old get-then-set code continue their sequence.
     REQUIRE(db.get("tx") == 2);
 
-    // Make persist_unlocked() fail: its temp file path is now a directory.
-    const std::filesystem::path tmp = t.path.string() + ".tmp";
-    std::filesystem::create_directory(tmp);
+    block_store_path(t.path);
     REQUIRE_THROWS(db.next_scoped("tx", std::nullopt, std::nullopt));
     REQUIRE_THROWS(db.next_scoped("new", std::nullopt, std::nullopt));
-    std::filesystem::remove(tmp);
+    std::filesystem::remove_all(t.path);
     REQUIRE(db.get("tx") == 2);
     REQUIRE(db.get("new") == 0);
     REQUIRE(db.next_scoped("tx", std::nullopt, std::nullopt) == 3);

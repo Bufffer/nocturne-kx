@@ -9,20 +9,34 @@
 #include "../../protocol/packet.hpp"  // write_u64_le / write_u32_le / read_u64_le / read_u32_le
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
+#include <chrono>
+#include <cstdio>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 #include <system_error>
+#include <thread>
 #include <utility>
 
 #include <fcntl.h>
+// Platform headers after the project's: <windows.h> defines macros such as ERROR.
 #if defined(_WIN32)
-#include <io.h>
-#include <sys/stat.h>
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  ifndef NOMINMAX
+#    define NOMINMAX
+#  endif
+#  include <windows.h>
+#  include <io.h>
+#  include <sys/stat.h>
 #else
-#include <unistd.h>
+#  include <sys/file.h>
+#  include <unistd.h>
 #endif
 
 namespace nocturne {
@@ -33,6 +47,225 @@ namespace {
 /// starts with "rx=", and stores from before scoped keys used hex keys.
 constexpr char             kMetaPrefix      = '#';
 constexpr std::string_view kCounterBoundKey = "#counter-bound";
+
+/// How often the constructor retries a lock that another holder keeps.
+constexpr std::chrono::milliseconds kLockPoll{5};
+
+/// The error the last failed OS call reported. Call it straight after the
+/// failing call, before anything else can overwrite errno / GetLastError().
+std::error_code last_os_error() noexcept {
+#if defined(_WIN32)
+    return {static_cast<int>(::GetLastError()), std::system_category()};
+#else
+    return {errno, std::generic_category()};
+#endif
+}
+
+[[noreturn]] void throw_io(std::string_view what, const std::filesystem::path& p, std::error_code ec) {
+    throw IOError{std::string{what} + " " + p.string() + ": " + ec.message()};
+}
+
+/// Owns an open OS file: a Win32 HANDLE or a POSIX descriptor.
+class OsFile {
+  public:
+#if defined(_WIN32)
+    using native_type = HANDLE;
+#else
+    using native_type = int;
+#endif
+
+    OsFile() noexcept = default;
+    explicit OsFile(native_type f) noexcept : f_{f} {}
+    ~OsFile() { static_cast<void>(close()); }
+
+    OsFile(OsFile&& other) noexcept : f_{std::exchange(other.f_, invalid())} {}
+    OsFile& operator=(OsFile&& other) noexcept {
+        if (this != &other) {
+            static_cast<void>(close());
+            f_ = std::exchange(other.f_, invalid());
+        }
+        return *this;
+    }
+    OsFile(const OsFile&)            = delete;
+    OsFile& operator=(const OsFile&) = delete;
+
+    [[nodiscard]] bool        is_open() const noexcept { return f_ != invalid(); }
+    [[nodiscard]] native_type get() const noexcept { return f_; }
+
+    /// Close the file now. @return false if the OS reported an error, such
+    /// as a deferred write error (NFS, a full quota).
+    bool close() noexcept {
+        if (!is_open()) {
+            return true;
+        }
+        const native_type f = std::exchange(f_, invalid());
+#if defined(_WIN32)
+        return ::CloseHandle(f) != 0;
+#else
+        return ::close(f) == 0;
+#endif
+    }
+
+  private:
+    [[nodiscard]] static native_type invalid() noexcept {
+#if defined(_WIN32)
+        return INVALID_HANDLE_VALUE;
+#else
+        return -1;
+#endif
+    }
+
+    native_type f_{invalid()};
+};
+
+/// @p target plus ".tmp-" and 16 random hex digits: a sibling, so a rename
+/// never crosses file systems, under a name no other writer uses.
+std::filesystem::path temp_sibling_of(const std::filesystem::path& target) {
+    std::array<std::uint8_t, 8> rnd{};
+    randombytes_buf(rnd.data(), rnd.size());
+    static constexpr std::string_view kHex = "0123456789abcdef";
+    std::string suffix = ".tmp-";
+    for (const std::uint8_t b : rnd) {
+        suffix += kHex[b >> 4];
+        suffix += kHex[b & 0x0F];
+    }
+    std::filesystem::path tmp = target;
+    tmp += suffix;
+    return tmp;
+}
+
+/// A new file next to a target, under a random name of its own, that is
+/// filled, flushed to stable storage and then moved over the target. Every
+/// writer gets its own file: the old fixed "<db>.tmp" was shared by all
+/// writers, who then wrote into and renamed each other's file. Until it is
+/// moved, the destructor deletes it, so a failure leaves nothing behind and
+/// a crash at most a stray "<target>.tmp-<hex>".
+class TempSibling {
+  public:
+    /// Creates the file with exclusive-create semantics, so it is never a
+    /// file or a symlink that someone planted under that name.
+    /// @throws IOError
+    explicit TempSibling(const std::filesystem::path& target) : path_{temp_sibling_of(target)} {
+#if defined(_WIN32)
+        const HANDLE h = ::CreateFileW(path_.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+                                       FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h == INVALID_HANDLE_VALUE) {
+            throw_io("cannot create", path_, last_os_error());
+        }
+        file_ = OsFile{h};
+#else
+        // Mode 0666 as std::ofstream used: the umask applies.
+        const int fd = ::open(path_.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
+        if (fd < 0) {
+            throw_io("cannot create", path_, last_os_error());
+        }
+        file_ = OsFile{fd};
+#endif
+    }
+
+    TempSibling(const TempSibling&)            = delete;
+    TempSibling& operator=(const TempSibling&) = delete;
+
+    ~TempSibling() {
+        if (moved_) {
+            return;
+        }
+        static_cast<void>(file_.close());  // Windows cannot delete a file that is still open.
+        std::error_code ec;
+        std::filesystem::remove(path_, ec);  // Best effort: the original error is reported.
+    }
+
+    /// Write all of @p data, flush it to stable storage and close the file.
+    /// @throws IOError
+    void write_durably(BytesView data) {
+        for (std::size_t off = 0; off < data.size();) {
+#if defined(_WIN32)
+            const DWORD chunk =
+                static_cast<DWORD>(std::min<std::size_t>(data.size() - off, DWORD{1} << 30));
+            DWORD written = 0;
+            if (!::WriteFile(file_.get(), data.data() + off, chunk, &written, nullptr)) {
+                throw_io("cannot write", path_, last_os_error());
+            }
+            const std::size_t n = written;
+#else
+            const ::ssize_t rc = ::write(file_.get(), data.data() + off, data.size() - off);
+            if (rc < 0 && errno == EINTR) {
+                continue;
+            }
+            if (rc < 0) {
+                throw_io("cannot write", path_, last_os_error());
+            }
+            const auto n = static_cast<std::size_t>(rc);
+#endif
+            if (n == 0) {
+                throw IOError{"cannot write " + path_.string() + ": no progress"};
+            }
+            off += n;
+        }
+#if defined(_WIN32)
+        if (!::FlushFileBuffers(file_.get())) {
+            throw_io("cannot flush", path_, last_os_error());
+        }
+#else
+        if (::fsync(file_.get()) != 0) {
+            throw_io("cannot flush", path_, last_os_error());
+        }
+#endif
+        if (!file_.close()) {
+            throw_io("cannot close", path_, last_os_error());
+        }
+    }
+
+    /// Atomically replace @p target, which may or may not exist. There is
+    /// no fallback that deletes @p target first: rename(2) and
+    /// MOVEFILE_REPLACE_EXISTING already replace it in one step, and the old
+    /// remove-then-rename fallback deleted the live store whenever the first
+    /// rename failed, leaving none at all when the second one failed too.
+    /// @pre write_durably() succeeded.
+    /// @throws IOError; @p target is then unchanged.
+    void replace(const std::filesystem::path& target) {
+#if defined(_WIN32)
+        // WRITE_THROUGH: returns only once the rename is on disk.
+        if (!::MoveFileExW(path_.c_str(), target.c_str(),
+                           MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            throw_io("cannot replace", target, last_os_error());
+        }
+#else
+        if (std::rename(path_.c_str(), target.c_str()) != 0) {
+            throw_io("cannot replace", target, last_os_error());
+        }
+#endif
+        moved_ = true;
+    }
+
+  private:
+    std::filesystem::path path_;
+    OsFile                file_;
+    bool                  moved_{false};
+};
+
+/// Make a rename into the directory of @p file durable. On POSIX that takes
+/// an fsync of the directory; on Windows MOVEFILE_WRITE_THROUGH already did
+/// it. Without it a power cut could undo the store's rename after the
+/// external counter was raised, and the store would then be refused as a
+/// rollback.
+/// @throws IOError
+void sync_parent_directory([[maybe_unused]] const std::filesystem::path& file) {
+#if !defined(_WIN32)
+    std::filesystem::path dir = file.parent_path();
+    if (dir.empty()) {
+        dir = ".";
+    }
+    const OsFile d{::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC)};
+    if (!d.is_open()) {
+        throw_io("cannot open the directory of", file, last_os_error());
+    }
+    // EINVAL: this file system cannot sync a directory at all.
+    if (::fsync(d.get()) != 0 && errno != EINVAL) {
+        throw_io("cannot sync the directory of", file, last_os_error());
+    }
+#endif
+}
 
 /// A store file this process has just created with exclusive-create
 /// semantics (POSIX O_CREAT|O_EXCL; on Windows _O_EXCL, i.e. CreateFileW
@@ -120,12 +353,117 @@ class ExclusiveNewFile {
 
 }  // namespace
 
+class ReplayDB::ProcessLock {
+  public:
+    /// @throws std::runtime_error if another holder keeps the lock for
+    ///         longer than kLockWait; IOError on any other failure.
+    explicit ProcessLock(const std::filesystem::path& db);
+    ~ProcessLock();
+    ProcessLock(const ProcessLock&)            = delete;
+    ProcessLock& operator=(const ProcessLock&) = delete;
+
+  private:
+    OsFile file_;
+};
+
+ReplayDB::ProcessLock::ProcessLock(const std::filesystem::path& db) {
+    const std::filesystem::path lock     = lock_file_path(db);
+    const auto                  deadline = std::chrono::steady_clock::now() + kLockWait;
+    // Sleeps before the next attempt, or gives up once the wait is over.
+    const auto wait_or_give_up = [&] {
+        if (std::chrono::steady_clock::now() >= deadline) {
+            throw std::runtime_error{"replay db is in use by another process: " + db.string() +
+                                     " (" + lock.string() + " stayed locked for " +
+                                     std::to_string(kLockWait.count()) + " s)"};
+        }
+        std::this_thread::sleep_for(kLockPoll);
+    };
+#if defined(_WIN32)
+    for (;;) {
+        // GENERIC_READ is all LockFileEx needs. No FILE_SHARE_DELETE: nobody
+        // can delete or rename the lock file while it is open.
+        // OPEN_REPARSE_POINT: never create or lock what a planted link names.
+        const HANDLE h = ::CreateFileW(lock.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                       nullptr, OPEN_ALWAYS,
+                                       FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        if (h != INVALID_HANDLE_VALUE) {
+            file_ = OsFile{h};
+            break;
+        }
+        const std::error_code ec = last_os_error();
+        // A scanner or a backup tool may hold the file open, unshared, for a moment.
+        if (ec.value() != ERROR_SHARING_VIOLATION) {
+            throw_io("cannot open replay db lock file", lock, ec);
+        }
+        wait_or_give_up();
+    }
+    // A lock belongs to its handle: a second handle, even in this process, waits.
+    for (;;) {
+        OVERLAPPED first_byte{};
+        if (::LockFileEx(file_.get(), LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0,
+                         &first_byte)) {
+            break;
+        }
+        const std::error_code ec = last_os_error();
+        if (ec.value() != ERROR_LOCK_VIOLATION) {
+            throw_io("cannot lock replay db lock file", lock, ec);
+        }
+        wait_or_give_up();
+    }
+#else
+    // Mode 0666 like the store: whoever may use the store may lock it.
+    // O_NOFOLLOW: never create or lock what a planted symlink names.
+    int fd = ::open(lock.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0666);
+    if (fd < 0 && errno == EACCES) {
+        // Created by another user: flock() needs read access only.
+        fd = ::open(lock.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    }
+    if (fd < 0) {
+        throw_io("cannot open replay db lock file", lock, last_os_error());
+    }
+    file_ = OsFile{fd};
+    // flock() locks belong to the open file description, so a second
+    // ReplayDB object in this process waits exactly like another process.
+    for (;;) {
+        if (::flock(fd, LOCK_EX | LOCK_NB) == 0) {
+            break;
+        }
+        const int err = errno;
+        if (err == EINTR) {
+            continue;
+        }
+        if (err != EWOULDBLOCK) {
+            throw_io("cannot lock replay db lock file", lock, {err, std::generic_category()});
+        }
+        wait_or_give_up();
+    }
+#endif
+}
+
+ReplayDB::ProcessLock::~ProcessLock() {
+    // Closing the file releases the lock too, but not necessarily at once
+    // on Windows, nor for a forked child that shares the descriptor.
+#if defined(_WIN32)
+    OVERLAPPED first_byte{};
+    ::UnlockFileEx(file_.get(), 0, 1, 0, &first_byte);
+#else
+    ::flock(file_.get(), LOCK_UN);
+#endif
+}
+
+std::filesystem::path ReplayDB::lock_file_path(const std::filesystem::path& db) {
+    std::filesystem::path lock = db;
+    lock += ".lock";
+    return lock;
+}
+
 ReplayDB::ReplayDB(std::filesystem::path                       p,
                    const std::optional<std::filesystem::path>& keyfile,
                    const std::optional<std::filesystem::path>& tpm_counter_path,
                    ReplayDbOpen                                mode)
     : path_{std::move(p)}, tpm_counter_path_{tpm_counter_path}
 {
+    check_sodium();
     try {
         std::filesystem::create_directories(path_.parent_path());
     } catch (...) {
@@ -162,6 +500,11 @@ ReplayDB::ReplayDB(std::filesystem::path                       p,
         throw std::runtime_error{"enc key derivation failed"};
     }
 
+    // Before the store is read, until this object is gone: no other holder
+    // can write it meanwhile, so what load() reads stays true. Nothing kept
+    // two processes (or two objects) apart before: both accepted the same
+    // packet, and each write discarded the other's updates.
+    lock_ = std::make_unique<ProcessLock>(path_);
     load(mode);
 }
 
@@ -176,31 +519,28 @@ std::optional<std::uint64_t> ReplayDB::read_external_counter() const {
 }
 
 void ReplayDB::write_external_counter(std::uint64_t value) const {
-    const std::string ctmp = tpm_counter_path_->string() + ".tmp";
-    Bytes              cbuf;
+    // A monotonic counter never goes back. Two writers that interleaved used
+    // to lower it, and an older copy of their store then passed the rollback
+    // check again. A higher value was written by someone else: a second
+    // store sharing this counter file, or a hand edit.
+    if (const auto current = read_external_counter(); current && *current > value) {
+        audit_log::security("ReplayDB", "counter",
+                            "Refused to lower the external monotonic counter");
+        throw std::runtime_error{"refusing to lower the external monotonic counter from " +
+                                 std::to_string(*current) + " to " + std::to_string(value)};
+    }
+    Bytes cbuf;
     cbuf.reserve(8);
     write_u64_le(cbuf, value);
-    {
-        std::ofstream f{ctmp, std::ios::binary | std::ios::trunc};
-        f.write(reinterpret_cast<const char*>(cbuf.data()),
-                static_cast<std::streamsize>(cbuf.size()));
-        f.flush();
-        if (!f) {
-            audit_log::security("ReplayDB", "counter",
-                                "Failed to write external monotonic counter");
-            throw std::runtime_error{"external monotonic counter write failed"};
-        }
-    }
-    std::error_code ec2;
-    std::filesystem::rename(ctmp, *tpm_counter_path_, ec2);
-    if (ec2) {
-        std::filesystem::remove(*tpm_counter_path_, ec2);
-        std::filesystem::rename(ctmp, *tpm_counter_path_, ec2);
-        if (ec2) {
-            audit_log::security("ReplayDB", "counter",
-                                "Failed to replace external monotonic counter");
-            throw std::runtime_error{"external monotonic counter update failed: " + ec2.message()};
-        }
+    try {
+        TempSibling tmp{*tpm_counter_path_};
+        tmp.write_durably(cbuf);
+        tmp.replace(*tpm_counter_path_);
+        sync_parent_directory(*tpm_counter_path_);
+    } catch (const IOError& e) {
+        audit_log::security("ReplayDB", "counter",
+                            "Failed to write external monotonic counter");
+        throw IOError{std::string{"external monotonic counter update failed: "} + e.what()};
     }
 }
 
@@ -416,25 +756,26 @@ void ReplayDB::persist_unlocked() {
     // what is on disk (ensure_external_counter_unlocked relies on that).
     const std::uint64_t v      = version_ + 1;
     const Bytes         sealed = seal_unlocked(v);
+    if (const auto ctr = read_external_counter(); ctr && *ctr > version_) {
+        // While this object holds the lock only it writes the counter, and
+        // never past the store, so someone else raised it: a second store
+        // sharing the counter file, or a hand edit. This store fails its
+        // rollback check from now on anyway, and the counter is never
+        // lowered: refuse before the store changes.
+        audit_log::security("ReplayDB", "counter",
+                            "External monotonic counter is ahead of the open replay DB");
+        throw std::runtime_error{"external monotonic counter (" + std::to_string(*ctr) +
+                                 ") is ahead of the replay db (" + std::to_string(version_) +
+                                 "): is the counter file shared with another store?"};
+    }
     ensure_external_counter_unlocked();
-
-    const std::string tmp = db_temp_path(path_);
     {
-        std::ofstream f{tmp, std::ios::binary | std::ios::trunc};
-        if (!f) throw std::runtime_error{"open tmp db failed"};
-        f.write(reinterpret_cast<const char*>(sealed.data()),
-                static_cast<std::streamsize>(sealed.size()));
-        f.flush();
-        if (!f) throw std::runtime_error{"write tmp db failed"};
+        TempSibling tmp{path_};
+        tmp.write_durably(sealed);
+        tmp.replace(path_);
     }
-    std::error_code ec;
-    std::filesystem::rename(tmp, path_, ec);
-    if (ec) {
-        std::filesystem::remove(path_, ec);
-        std::filesystem::rename(tmp, path_, ec);
-        if (ec) throw std::runtime_error{"atomic rename failed: " + ec.message()};
-    }
-    version_ = v;
+    version_ = v;  // In place, durable or not: version v is never written twice.
+    sync_parent_directory(path_);
 
     // The DB is committed first: a counter left behind the DB still opens,
     // whereas a counter ahead of it would lock the store out. A failed

@@ -25,21 +25,34 @@
 /// ignored. A store without metadata (every store written before
 /// binding existed) opens exactly as before.
 ///
+/// **Processes.** The constructor takes an exclusive lock on the sibling
+/// file `<db>.lock` (flock() on POSIX, LockFileEx() on Windows) before it
+/// reads the store, and holds it until the object is destroyed. A second
+/// process, or a second ReplayDB object in the same process, therefore
+/// never loads the store while another one may still write it: it waits
+/// up to @ref ReplayDB::kLockWait and then fails with "replay db is in use
+/// by another process". The lock file is created once, with the
+/// permissions a new store gets (the umask applies), and never removed:
+/// deleting it while the store is in use would let a second holder in.
+/// Anyone who can open it can stall the store, so keep the directory
+/// private.
+///
 /// **Legacy format.** Older deployments may still hold an unencrypted
 /// `[version|json_len|json|MAC]` file. The loader auto-detects via the
 /// MSB of the version field; the encrypted format sets that bit.
 ///
 /// @par Thread safety
 ///   Every public method takes an internal mutex. Safe to share across
-///   threads.
+///   threads. Processes cannot share a store at the same time: the lock
+///   file admits one ReplayDB object at a time (see "Processes").
 /// @par Exception safety
-///   In-memory state changes commit only after persist_unlocked
-///   succeeds. The on-disk store is replaced via temp-file rename, but
-///   without fsync, and a failed rename falls back to remove + rename;
-///   a crash or power loss can therefore still leave a missing, empty
-///   or older file (NKX-AUD-005).
+///   Strong. Every write rewrites the whole store into a new, uniquely
+///   named temporary file, flushes it to stable storage and renames it
+///   over the store (then syncs the directory on POSIX), so a crash
+///   leaves either the previous or the new store intact, never a mix.
+///   In-memory state changes commit only after persist_unlocked succeeds.
 ///
-/// @version 1.0.0
+/// @version 1.1.0
 
 #pragma once
 
@@ -48,10 +61,12 @@
 #include "audit_logger.hpp"
 
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <sstream>
@@ -90,6 +105,10 @@ enum class ReplayDbOpen {
 ///   a remote witness.
 class ReplayDB {
   public:
+    /// How long the constructor waits for another holder of the store's
+    /// lock file before it gives up (see "Processes" above).
+    static constexpr std::chrono::seconds kLockWait{5};
+
     /// @brief Open (default) or explicitly create a ReplayDB at @p p.
     /// @param p                Path to the JSONL-like encrypted file.
     /// @param keyfile          Optional file holding the @c crypto_generichash_KEYBYTES
@@ -110,12 +129,17 @@ class ReplayDB {
     /// @par Exception safety: Strong. Throws @ref IOError /
     ///                        std::runtime_error on a missing or already
     ///                        existing file (per @p mode), corrupt files,
-    ///                        size mismatches, MAC failures, rollback, or a
-    ///                        counter-bound store opened without its counter.
+    ///                        size mismatches, MAC failures, rollback, a
+    ///                        counter-bound store opened without its
+    ///                        counter, or a store that another holder keeps
+    ///                        locked (see "Processes" above).
     ReplayDB(std::filesystem::path                       p,
              const std::optional<std::filesystem::path>& keyfile          = std::nullopt,
              const std::optional<std::filesystem::path>& tpm_counter_path = std::nullopt,
              ReplayDbOpen                                mode             = ReplayDbOpen::ExistingOnly);
+
+    /// @brief The lock file that guards the store at @p db: `<db>.lock`.
+    [[nodiscard]] static std::filesystem::path lock_file_path(const std::filesystem::path& db);
 
     /// @brief Look up the highest counter for the legacy (rx-only) key.
     [[nodiscard]] std::uint64_t get(const std::string& hexpk);
@@ -170,21 +194,23 @@ class ReplayDB {
     ~ReplayDB();
 
   private:
+    /// Exclusive inter-process lock on lock_file_path(path_), held from
+    /// construction to destruction. Defined in replay_db.cpp.
+    class ProcessLock;
+
     void persist_unlocked();
     void load(ReplayDbOpen mode);
     void create_unlocked();
     /// Serialize and encrypt the store as version @p version.
     [[nodiscard]] Bytes seal_unlocked(std::uint64_t version) const;
     [[nodiscard]] std::optional<std::uint64_t> read_external_counter() const;
+    /// Replace the counter file with @p value. Refuses to lower the value
+    /// already stored there.
     /// @pre tpm_counter_path_ is set.
     void write_external_counter(std::uint64_t value) const;
     /// Create the counter file at version_ if a counter path is set but
     /// the file does not exist yet.
     void ensure_external_counter_unlocked() const;
-
-    static std::string db_temp_path(const std::filesystem::path& p) {
-        return p.string() + ".tmp";
-    }
 
     static std::string make_scope_key(const std::string&                rx_hex,
                                       const std::optional<std::string>& sender_pk_hex,
@@ -210,6 +236,8 @@ class ReplayDB {
     /// Written into the store; set when it was loaded bound or a counter
     /// path is configured. Never cleared.
     bool                                                                              counter_bound_{false};
+    /// Taken by the constructor before the store is read.
+    std::unique_ptr<ProcessLock>                                                      lock_;
 };
 
 }  // namespace nocturne

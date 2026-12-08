@@ -965,16 +965,19 @@ int main(int argc, char** argv) {
             write_secret_file(test_key, mac_key);
 
             std::filesystem::remove(test_db);
-            ReplayDB test_rdb(test_db, test_key, std::nullopt, nocturne::ReplayDbOpen::CreateNew);
-            test_rdb.set("test_key", 42);
-            if (test_rdb.get("test_key") == 42) {
-                std::cout << "    ✓ Replay DB create/store/read (replay rejection is not tested here)\n";
-            } else {
-                throw std::runtime_error("replay protection failed");
-            }
-            
+            {
+                ReplayDB test_rdb(test_db, test_key, std::nullopt, nocturne::ReplayDbOpen::CreateNew);
+                test_rdb.set("test_key", 42);
+                if (test_rdb.get("test_key") == 42) {
+                    std::cout << "    ✓ Replay DB create/store/read (replay rejection is not tested here)\n";
+                } else {
+                    throw std::runtime_error("replay protection failed");
+                }
+            }  // Closing the store releases its lock file, so the cleanup can delete it.
+
             // Cleanup test files
             std::filesystem::remove(test_db);
+            std::filesystem::remove(ReplayDB::lock_file_path(test_db));
             std::filesystem::remove(test_key);
             
             std::cout << "All tests passed! ✓ (classical path only: ML-KEM, ML-DSA, HSMs and TLS are not exercised)\n";

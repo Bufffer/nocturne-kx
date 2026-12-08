@@ -85,11 +85,11 @@ different key prefixes and never share a counter.
   associated data, under `BLAKE2b-256(key = "replaydb-enc", mac_key)`.
   Without the MAC key nobody can forge or edit a DB.
 
-Writes go to `<path>.tmp`, which is then renamed over the DB. There
-is no `fsync`, and if the rename fails the old DB is deleted before a
-second rename, so a crash or power loss at the wrong moment can still
-leave a missing, empty or older DB (NKX-AUD-005). A missing DB is refused
-on the next run; an older one is caught only with `--tpm-counter`.
+Atomicity: every write goes to a new temporary file with a random name
+(`<path>.tmp-<hex>`), which is flushed to disk and then renamed over
+the live file; on POSIX the directory is synced as well. A crash leaves
+either the previous DB or the new one intact, at worst next to a stray
+temporary file.
 
 ## Rollback and the external counter file
 
@@ -105,7 +105,7 @@ packet accepted since that copy becomes acceptable again.
 ```
 
 Despite its name, the option takes a **plain file**: an 8-byte
-little-endian copy of the DB version, written (via `<file>.tmp` and
+little-endian copy of the DB version, written (via a uniquely named temporary file and
 a rename) after every DB write. Opening a DB whose version is below the
 file's value fails with "rollback detected"; `replay-db-init` refuses
 while the file shows earlier history. Nothing talks to a TPM. Whoever
@@ -143,11 +143,13 @@ greater, and persists before returning; if persisting throws, the
 in-memory value is rolled back. Every public method takes an internal
 mutex.
 
-::: warning One process per DB
-Nothing locks the file between processes. Two processes using the same
-DB each load it, and the last one to write wins: a counter one of them
-recorded can be lost, and the same packet can be accepted by both.
-Serialise access yourself (one process, or an external `flock`).
+::: warning One process at a time
+`ReplayDB` is thread-safe: share one object between threads. Processes
+cannot use one DB file at the same time, whatever they do with it (two
+decrypts, or an encrypt and a decrypt sharing the file): the first one
+holds `<path>.lock` until it is done, and another waits up to 5 seconds
+and then fails with `replay db is in use by another process`. Run them
+one after another, or put one daemon in front of the DB.
 :::
 
 ## CLI commands
