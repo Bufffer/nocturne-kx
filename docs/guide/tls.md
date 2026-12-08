@@ -23,7 +23,9 @@ asked for that). TLS adds:
 ## Requirements
 
 - Build with `-DENABLE_TLS_TRANSPORT=ON` (default).
-- OpenSSL ≥ 3.0 in the link line (libssl-dev on Debian / Ubuntu).
+- OpenSSL ≥ 3.0 in the link line (libssl-dev on Debian / Ubuntu). With
+  an older OpenSSL (1.1.1 on RHEL 8, Debian 11, Ubuntu 20.04) CMake says
+  so and builds without the TLS transport.
 
 ## Receiver
 

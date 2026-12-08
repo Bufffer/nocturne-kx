@@ -115,8 +115,9 @@ unless you pass `--ca` (and `--sni`).
 ## Build requirement
 
 `tls-send` / `tls-recv` only exist when the binary was built with
-`-DENABLE_TLS_TRANSPORT=ON` (the default) and CMake found OpenSSL.
-Without that, both subcommands print:
+`-DENABLE_TLS_TRANSPORT=ON` (the default) against OpenSSL 3.0 or later.
+CMake turns the transport off, with a status message, when it finds no
+OpenSSL or an older one. Without it, both subcommands print:
 
 ```
 ERR: this binary was built without the TLS transport (ENABLE_TLS_TRANSPORT=OFF or OpenSSL missing)

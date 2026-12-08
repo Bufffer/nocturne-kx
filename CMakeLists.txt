@@ -136,7 +136,16 @@ endif()
 # tls-send / tls-recv subcommands (so nocturne-kx links OpenSSL too).
 if(ENABLE_TLS_TRANSPORT)
     find_package(OpenSSL QUIET)
-    if(OpenSSL_FOUND)
+    # The transport needs OpenSSL 3.0 or later (SSL_get0_peer_certificate);
+    # an older one turns it off here instead of failing the build (Review
+    # TLS-7). The version is compared here rather than passed to
+    # find_package(): in config mode, OpenSSL's OpenSSLConfigVersion.cmake
+    # refuses a request below its own major version, so asking for 3.0
+    # would turn OpenSSL 4 away.
+    if(OpenSSL_FOUND AND OPENSSL_VERSION AND OPENSSL_VERSION VERSION_LESS 3.0)
+        message(STATUS "OpenSSL ${OPENSSL_VERSION} is older than 3.0; TLS transport adapter disabled.")
+        set(ENABLE_TLS_TRANSPORT OFF)
+    elseif(OpenSSL_FOUND)
         message(STATUS "Found OpenSSL: ${OPENSSL_VERSION} (${OPENSSL_SSL_LIBRARY})")
         add_compile_definitions(NOCTURNE_ENABLE_TLS_TRANSPORT)
     else()

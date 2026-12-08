@@ -81,6 +81,13 @@
 #include <openssl/ssl.h>
 #include <openssl/x509v3.h>
 
+// CMake turns the transport off for an OpenSSL older than 3.0; this stops a
+// build that includes the header some other way (Review TLS-7).
+// OPENSSL_VERSION_MAJOR itself first appeared in 3.0.
+#if !defined(OPENSSL_VERSION_MAJOR) || OPENSSL_VERSION_MAJOR < 3
+#error "tcp_tls_transport.hpp needs OpenSSL 3.0 or later (SSL_get0_peer_certificate)"
+#endif
+
 #ifndef _WIN32
 #include <csignal>
 #endif
