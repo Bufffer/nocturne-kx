@@ -947,6 +947,9 @@ int main(int argc, char** argv) {
                         auto fr = t.receive_blocking();
                         if (!fr) break; // peer closed
                         const auto r = sess.on_receive(*fr);
+                        // The reply ACKs a frame for arriving in sequence,
+                        // not for being stored: a further DATA frame below
+                        // is ACKed too, then ignored (NKX014-R3).
                         if (r.reply) t.send(*r.reply);
                         // Only the next frame in sequence counts: a duplicate
                         // or a frame that skipped ahead is never delivered.

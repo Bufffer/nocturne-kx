@@ -134,6 +134,11 @@ that ciphertext is independent of transport.
   just before writing it and returns that number, so a frame it refuses
   with `std::length_error` leaves no gap. A `Session` serves one
   connection; give each connection a fresh one (`tls-recv` does).
+- An `ACK` confirms that a frame arrived in sequence, not that it was
+  stored. `tls-recv` writes the first packet a client delivers; a further
+  `DATA` frame on that connection is ACKed like any frame in sequence but
+  not written, and only a `WARN` on the receiver's stderr says so. Send
+  one packet per connection, as `tls-send` does.
 - Certificates are loaded from disk per invocation; no global state
   is shared across runs.
 - Without `--ca`, OpenSSL's default store is the system trust store on
