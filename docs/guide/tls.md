@@ -126,7 +126,10 @@ that ciphertext is independent of transport.
 - Every network wait is bounded (see Defaults). `TlsAcceptor::accept`
   throws `TlsConnectionError` (`TlsTimeoutError` for a stall) when one
   client fails and stays usable; `tls-recv` logs the error and accepts
-  the next client.
+  the next client. When `accept()` itself runs out of descriptors or
+  buffers (`EMFILE`, `ENFILE`, `ENOBUFS`, `ENOMEM`), it pauses 100 ms and
+  throws `TlsAcceptorBusy`, also a `TlsConnectionError`: the client stays
+  queued, and `tls-recv` reports it and keeps listening.
 - The TLS code is exercised in CI on pushes and pull requests to `main`:
   `tests/protocol/test_tcp_tls_transport.cpp` covers TLS 1.3 loopback,
   mTLS, missing-cert rejection, graceful peer close, server verification

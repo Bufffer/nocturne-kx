@@ -59,6 +59,7 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <unistd.h>
@@ -97,6 +98,7 @@ using nocturne::transport::FrameType;
 using nocturne::transport::Session;
 using nocturne::transport::tls::TcpTlsTransport;
 using nocturne::transport::tls::TlsAcceptor;
+using nocturne::transport::tls::TlsAcceptorBusy;
 using nocturne::transport::tls::TlsConfig;
 using nocturne::transport::tls::TlsConnectionError;
 using nocturne::transport::tls::TlsTimeoutError;
@@ -453,6 +455,50 @@ bool can_listen_on_loopback(uint16_t port, bool reuse) {
     return ::bind(s.get(), reinterpret_cast<const sockaddr*>(&a), sizeof(a)) == 0 &&
            ::listen(s.get(), 1) == 0;
 }
+
+#ifndef _WIN32
+// Uses up every descriptor the process may open: lowers the soft
+// RLIMIT_NOFILE a little above the lowest free descriptor and fills the
+// rest with dup()s of @p fd. Restores both when destroyed, so a failed
+// check cannot leave the process unable to open files.
+class DescriptorExhaustion {
+public:
+    explicit DescriptorExhaustion(int fd) {
+        REQUIRE(::getrlimit(RLIMIT_NOFILE, &saved_) == 0);
+        const int lowest_free = ::dup(fd);
+        REQUIRE(lowest_free >= 0);
+        ::close(lowest_free);
+        rlimit low = saved_;
+        low.rlim_cur = static_cast<rlim_t>(lowest_free) + 16;
+        if (saved_.rlim_max != RLIM_INFINITY && low.rlim_cur > saved_.rlim_max) {
+            low.rlim_cur = saved_.rlim_max;
+        }
+        REQUIRE(::setrlimit(RLIMIT_NOFILE, &low) == 0);
+        fillers_.reserve(64);
+        for (int i = 0; i < 64; ++i) {  // at most 16 are needed
+            const int dup_fd = ::dup(fd);
+            if (dup_fd < 0) {
+                exhausted_ = errno == EMFILE;
+                break;
+            }
+            fillers_.push_back(dup_fd);
+        }
+    }
+    DescriptorExhaustion(const DescriptorExhaustion&) = delete;
+    DescriptorExhaustion& operator=(const DescriptorExhaustion&) = delete;
+    ~DescriptorExhaustion() {
+        for (const int f : fillers_) ::close(f);
+        (void)::setrlimit(RLIMIT_NOFILE, &saved_);
+    }
+
+    bool exhausted() const { return exhausted_; }
+
+private:
+    rlimit saved_{};
+    std::vector<int> fillers_;
+    bool exhausted_ = false;
+};
+#endif
 
 // A TLS client driven by OpenSSL directly, for byte streams TcpTlsTransport
 // never produces (a frame cut off half-way). It does not verify the server.
@@ -1212,6 +1258,78 @@ TEST_CASE("a TlsAcceptor on every interface reports a taken IPv6 wildcard port",
         CHECK(std::string(e.what()).find("[::]:" + std::to_string(port)) != std::string::npos);
     }
 }
+
+TEST_CASE("accept() tells a per-connection error from a shortage and from a fatal one",
+          "[transport][tls]") {
+    // A shortage of descriptors or buffers leaves the listening socket
+    // intact; it used to be reported as a failed listening socket, which
+    // the contract tells servers to stop on (Review TLS-9).
+    namespace detail = nocturne::transport::tls::detail;
+#ifdef _WIN32
+    for (const int e : {WSAEMFILE, WSAENOBUFS}) {
+        CHECK(detail::accept_error_is_exhaustion(e));
+        CHECK_FALSE(detail::accept_error_is_transient(e));
+    }
+    CHECK(detail::accept_error_is_transient(WSAECONNRESET));
+    CHECK_FALSE(detail::accept_error_is_transient(WSAENOTSOCK));
+    CHECK_FALSE(detail::accept_error_is_exhaustion(WSAENOTSOCK));
+#else
+    for (const int e : {EMFILE, ENFILE, ENOBUFS, ENOMEM}) {
+        CHECK(detail::accept_error_is_exhaustion(e));
+        CHECK_FALSE(detail::accept_error_is_transient(e));
+    }
+    // accept(2), "Error handling": network errors of the new connection.
+    for (const int e : {EINTR, ECONNABORTED, EPROTO, ENETDOWN, ENOPROTOOPT, EHOSTUNREACH,
+                        EOPNOTSUPP, ENETUNREACH}) {
+        CHECK(detail::accept_error_is_transient(e));
+    }
+    CHECK_FALSE(detail::accept_error_is_transient(EBADF));
+    CHECK_FALSE(detail::accept_error_is_exhaustion(EBADF));
+#endif
+}
+
+#ifndef _WIN32
+TEST_CASE("TlsAcceptor pauses and keeps listening when accept() runs out of descriptors",
+          "[transport][tls]") {
+    EphemeralCert ec;
+    TlsConfig server_cfg = server_config(ec);
+    server_cfg.handshake_timeout = 2s;  // bounds the hung-up client below
+    TlsAcceptor acceptor("127.0.0.1", 0, server_cfg);
+    // A client waits in the accept queue while the descriptors are gone.
+    RawSocket queued = RawSocket::connect_loopback(acceptor.local_port());
+
+    bool busy = false;
+    std::string error;
+    std::chrono::steady_clock::duration took{};
+    {
+        DescriptorExhaustion no_descriptors(queued.get());
+        if (!no_descriptors.exhausted()) SKIP("could not use up the descriptors");
+        Session sess(1, FeatureSet{});
+        const auto start = std::chrono::steady_clock::now();
+        try {
+            (void)acceptor.accept(sess);
+        } catch (const TlsAcceptorBusy& e) {
+            busy = true;
+            error = e.what();
+        } catch (const std::exception& e) {
+            error = e.what();
+        }
+        took = std::chrono::steady_clock::now() - start;
+    }  // the descriptors are back
+    INFO(error);
+    CHECK(busy);  // a TlsConnectionError: "log it and accept again"
+    CHECK(took >= TlsAcceptor::kBusyBackoff * 9 / 10);  // paused, so no busy loop
+
+    // The queued client was not lost: once it hangs up, accept() reports
+    // that one client, and the acceptor serves the next.
+    queued.close();
+    {
+        Session sess(1, FeatureSet{});
+        CHECK_THROWS_AS(acceptor.accept(sess), TlsConnectionError);
+    }
+    expect_acceptor_serves(acceptor, ec);
+}
+#endif
 
 TEST_CASE("TcpTlsTransport tries every address a name resolves to",
           "[transport][tls]") {

@@ -940,6 +940,10 @@ int main(int argc, char** argv) {
                     if (!received) {
                         std::cerr << "WARN: connection ended without a DATA frame; still listening\n";
                     }
+                } catch (const nocturne::transport::tls::TlsAcceptorBusy& e) {
+                    // Out of descriptors: accept() has paused, and the client
+                    // is still queued for the next try (Review TLS-9).
+                    std::cerr << "WARN: " << e.what() << "; still listening\n";
                 } catch (const nocturne::transport::tls::TlsConnectionError& e) {
                     // A packet that arrived before the connection broke is kept.
                     std::cerr << "WARN: dropped a connection: " << e.what()

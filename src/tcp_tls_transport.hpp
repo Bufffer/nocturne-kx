@@ -30,8 +30,9 @@
 //     Windows), so a silent or slow peer cannot hold a thread forever, and
 //     a timeout means the same thing on every platform (NKX-AUD-011).
 //   - Failures confined to one connection throw TlsConnectionError (or its
-//     TlsTimeoutError subclass). A TlsAcceptor that throws one is unharmed:
-//     servers log the error and accept the next client.
+//     TlsTimeoutError subclass); a brief shortage of descriptors in
+//     accept() throws its TlsAcceptorBusy subclass. A TlsAcceptor that
+//     throws one is unharmed: servers log the error and accept again.
 //
 // Out of scope (intentional): async I/O, ALPN, OCSP stapling, session
 // resumption, connection pooling, QUIC. The Session retry mechanism above
@@ -51,6 +52,7 @@
 #include <stdexcept>
 #include <string>
 #include <system_error>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -134,7 +136,8 @@ struct TlsConfig {
 /**
  * @brief A failure confined to one connection: refused or timed-out
  *        connect, failed or timed-out handshake, reset, truncated frame,
- *        I/O timeout. A TlsAcceptor that throws it stays usable.
+ *        I/O timeout; or TlsAcceptorBusy. A TlsAcceptor that throws it
+ *        stays usable.
  */
 class TlsConnectionError : public std::runtime_error {
 public:
@@ -143,6 +146,18 @@ public:
 
 /// A connect, handshake or I/O time limit from TlsConfig expired.
 class TlsTimeoutError : public TlsConnectionError {
+public:
+    using TlsConnectionError::TlsConnectionError;
+};
+
+/**
+ * @brief accept() found the process or host out of descriptors or buffers
+ *        (EMFILE, ENFILE, ENOBUFS, ENOMEM; WSAEMFILE, WSAENOBUFS). The
+ *        listening socket is fine and the client stays queued; the
+ *        acceptor has already paused for TlsAcceptor::kBusyBackoff. Like
+ *        any TlsConnectionError: report it and call accept() again.
+ */
+class TlsAcceptorBusy : public TlsConnectionError {
 public:
     using TlsConnectionError::TlsConnectionError;
 };
@@ -473,12 +488,44 @@ inline Socket tcp_connect(const std::string& host, uint16_t port,
 }
 
 /// accept() errors that concern only the connection being accepted; the
-/// listening socket is fine, so accepting again is right.
+/// listening socket is fine, so accepting again at once is right. On
+/// Linux, accept() also passes on network errors already pending on the
+/// new connection; accept(2) ("Error handling") lists them to retry.
 inline bool accept_error_is_transient(int err) noexcept {
 #ifdef _WIN32
     return err == WSAECONNRESET || err == WSAEINTR;
 #else
-    return err == EINTR || err == ECONNABORTED || err == EPROTO;
+    switch (err) {
+    case EINTR:
+    case ECONNABORTED:
+    case EPROTO:
+    case ENETDOWN:
+    case ENOPROTOOPT:
+    case EHOSTUNREACH:
+    case EOPNOTSUPP:
+    case ENETUNREACH:
+#ifdef EHOSTDOWN
+    case EHOSTDOWN:
+#endif
+#ifdef ENONET
+    case ENONET:
+#endif
+        return true;
+    default:
+        return false;
+    }
+#endif
+}
+
+/// accept() errors that mean the process or host is out of descriptors or
+/// buffers. The listening socket is fine and the condition passes once
+/// connections close, but the client stays queued, so accepting again at
+/// once would spin on it (Review TLS-9).
+inline bool accept_error_is_exhaustion(int err) noexcept {
+#ifdef _WIN32
+    return err == WSAEMFILE || err == WSAENOBUFS;
+#else
+    return err == EMFILE || err == ENFILE || err == ENOBUFS || err == ENOMEM;
 #endif
 }
 
@@ -875,6 +922,9 @@ public:
     /// interface (IPv4 clients included) or "127.0.0.1:4433".
     const std::string& local_address() const noexcept { return local_address_; }
 
+    /// How long accept() pauses before it throws TlsAcceptorBusy.
+    static constexpr std::chrono::milliseconds kBusyBackoff{100};
+
     /**
      * @brief Waits for the next client, then runs the TLS handshake with it
      *        within TlsConfig::handshake_timeout. Returns a transport bound
@@ -883,8 +933,14 @@ public:
      * @throws TlsConnectionError (TlsTimeoutError for a client that stalls)
      *         when this one client fails. The acceptor is unaffected and
      *         the client's socket is already closed: log it and call
-     *         accept() again. Any other exception means the listening
-     *         socket itself failed.
+     *         accept() again.
+     * @throws TlsAcceptorBusy, also a TlsConnectionError, when accept()
+     *         runs out of descriptors or buffers. accept() has paused for
+     *         kBusyBackoff first, so a caller that simply logs it and calls
+     *         accept() again does not spin; the condition passes once
+     *         connections close.
+     *
+     * Any other exception means the listening socket itself failed.
      */
     TcpTlsTransport accept(Session& sess);
 
@@ -1175,10 +1231,16 @@ inline TcpTlsTransport TlsAcceptor::accept(Session& sess) {
                               reinterpret_cast<struct sockaddr*>(&addr), &addr_len));
         if (client.valid()) break;
         const int err = detail::last_socket_error();
-        if (!detail::accept_error_is_transient(err)) {
-            throw std::runtime_error("TLS accept() failed: " +
-                                     detail::socket_error_text(err));
+        if (detail::accept_error_is_transient(err)) continue;
+        if (detail::accept_error_is_exhaustion(err)) {
+            // The listening socket is fine: pause rather than fail it, so a
+            // brief shortage does not end a server (Review TLS-9).
+            std::this_thread::sleep_for(kBusyBackoff);
+            throw TlsAcceptorBusy("TLS accept() is out of resources: " +
+                                  detail::socket_error_text(err) + "; paused " +
+                                  std::to_string(kBusyBackoff.count()) + " ms");
         }
+        throw std::runtime_error("TLS accept() failed: " + detail::socket_error_text(err));
     }
     const std::string peer =
         detail::endpoint_text(reinterpret_cast<const struct sockaddr*>(&addr), addr_len);
