@@ -7,7 +7,8 @@
 //      frame without the payload its type requires.
 //   2. Delivery follows the sequence check: a duplicate or a frame that
 //      skips ahead is never delivered, and a NEGOTIATE does not rewind the
-//      peer's sequence.
+//      peer's sequence. ACK and NAK frames stay outside the sequence and
+//      are never answered (NKX014-R1, NKX014-R2).
 //   3. The retry queue is bounded in frames, bytes and attempts, and the
 //      frames it lets go of without an ACK are counted.
 
@@ -213,6 +214,36 @@ TEST_CASE("Session accepts only the next frame in sequence",
     CHECK(rx.on_receive(bare_frame(FrameType::CLOSE, 4)).verdict == Verdict::Duplicate);
 }
 
+TEST_CASE("Session never answers an ACK or a NAK, and they leave the peer sequence alone",
+          "[transport][session]") {
+    Session rx(2, FeatureSet{});
+    // Whatever number they carry: 0 (what a Session sends now), the next
+    // one, one far ahead. ACK and NAK frames used to be sequenced, so most
+    // of these were refused and answered with an ACK or NAK of their own.
+    for (const uint64_t seq : {uint64_t{0}, uint64_t{1}, uint64_t{7}}) {
+        Frame ack = ack_frame(1);
+        ack.header.seq = seq;
+        Frame nak = nak_frame(1);
+        nak.header.seq = seq;
+        const auto a = rx.on_receive(ack);
+        CHECK(a.accepted());
+        CHECK_FALSE(a.reply.has_value());
+        const auto n = rx.on_receive(nak);
+        CHECK(n.accepted());
+        CHECK_FALSE(n.reply.has_value());
+    }
+    // None of them used up the peer's first number.
+    const auto first = rx.on_receive(data_frame(1, Bytes{0xD1}));
+    CHECK(first.accepted());
+    // The replies a Session sends take no number either.
+    REQUIRE(first.reply.has_value());
+    CHECK(first.reply->header.seq == 0);
+    const auto gap = rx.on_receive(data_frame(3, Bytes{0xD3}));
+    REQUIRE(gap.reply.has_value());
+    CHECK(static_cast<FrameType>(gap.reply->header.type) == FrameType::NAK);
+    CHECK(gap.reply->header.seq == 0);
+}
+
 TEST_CASE("A NEGOTIATE mid-session does not reset the peer sequence",
           "[transport][session]") {
     Session rx(2, FeatureSet{});
@@ -268,6 +299,44 @@ TEST_CASE("MemoryTransport: a NEGOTIATE mid-session does not reopen old sequence
     lb.tb.receive(first_wire);                             // replay of seq 2
     lb.ta.send(lb.sa.make_data({}, Bytes{0xD3}));          // seq 5
     CHECK(lb.delivered_to_b == std::vector<Bytes>{Bytes{0xD1}, Bytes{0xD2}, Bytes{0xD3}});
+}
+
+TEST_CASE("MemoryTransport delivers a frame built before a reply went out",
+          "[transport][session]") {
+    // NKX014-R1: b's ACK of A1 took the number after `early`'s. a refused
+    // that ACK as out of order, it could never be resent, and every later
+    // frame from b was refused behind the gap: a got B1, never B2.
+    Loopback lb;
+    std::vector<Bytes> delivered_to_a;
+    lb.ta.set_on_data([&](const DataPayload& d) { delivered_to_a.push_back(d.ciphertext); });
+
+    const Frame early = lb.sb.make_data({}, Bytes{0xB1});  // built now, sent below
+    lb.ta.send(lb.sa.make_data({}, Bytes{0xA1}));         // b ACKs it first
+    lb.tb.send(early);
+    lb.tb.send(lb.sb.make_data({}, Bytes{0xB2}));
+    lb.ta.send(lb.sa.make_data({}, Bytes{0xA2}));
+
+    CHECK(delivered_to_a == std::vector<Bytes>{Bytes{0xB1}, Bytes{0xB2}});
+    CHECK(lb.delivered_to_b == std::vector<Bytes>{Bytes{0xA1}, Bytes{0xA2}});
+    // Every ACK arrived and was applied: nothing waits, nothing was given up.
+    CHECK(lb.sa.pending_retries() == 0);
+    CHECK(lb.sb.pending_retries() == 0);
+    CHECK(lb.sa.dropped_retries() == 0);
+    CHECK(lb.sb.dropped_retries() == 0);
+}
+
+TEST_CASE("MemoryTransport: a gap on both sides no longer makes the sessions NAK each other forever",
+          "[transport][session]") {
+    // NKX014-R2. Built and never sent: each took a number, a gap in both
+    // directions. b NAKed a's next frame, a NAKed that NAK, b NAKed a's
+    // NAK, ... synchronously, until the stack overflowed.
+    Loopback lb;
+    const Frame never_a = lb.sa.make_data({}, Bytes{0xA1});
+    const Frame never_b = lb.sb.make_data({}, Bytes{0xB1});
+    (void)never_a;
+    (void)never_b;
+    lb.ta.send(lb.sa.make_data({}, Bytes{0xA2}));  // must return
+    SUCCEED("send() returned");
 }
 
 TEST_CASE("Loopback sessions ACK every frame, so nothing is left to retry",
@@ -375,6 +444,11 @@ TEST_CASE("An ACK clears the retry queue up to the acknowledged frame",
     CHECK(s.pending_retries() == 1);
     CHECK(s.pending_retry_bytes() == serialize_frame(f3).size());
     CHECK(s.dropped_retries() == 0);  // acknowledged, not dropped
+
+    // ACKs are applied whatever their own number now, so one for a number
+    // this side has not given yet must acknowledge nothing.
+    s.handle_feedback(ack_frame(f3.header.seq + 1));
+    CHECK(s.pending_retries() == 1);
 
     // ACK and NAK frames without their payload change nothing.
     s.handle_feedback(bare_frame(FrameType::ACK));

@@ -124,9 +124,11 @@ that ciphertext is independent of transport.
 
 - `tls-send` / `tls-recv` skip the `NEGOTIATE` frame and use
   `DATA(seq=1) + CLOSE(seq=2)` for a clean one-shot. `Session::on_receive`
-  sequences every frame, `NEGOTIATE` included, and never rewinds the
+  sequences `DATA`, `NEGOTIATE` and `CLOSE` frames and never rewinds the
   peer's sequence. Its verdict decides delivery: a duplicate or a frame
-  that skips ahead is never delivered.
+  that skips ahead is never delivered. `ACK` and `NAK` frames are
+  feedback outside the sequence: they carry `seq=0`, are applied whenever
+  they arrive, and are never answered.
 - Certificates are loaded from disk per invocation; no global state
   is shared across runs.
 - Without `--ca`, OpenSSL's default store is the system trust store on
