@@ -62,6 +62,15 @@ without sending a packet is reported on stderr
 (`WARN: dropped a connection: ...`) and the receiver waits for the next
 one, so a port scanner or a silent connection cannot end it.
 
+Clients are served one at a time, and each connection gets at most 8 s
+from the moment it is accepted, handshake included, and 4 frames
+(`tls-send` needs two: DATA, then CLOSE). A client that goes silent,
+trickles bytes or keeps sending other frames is dropped at that limit,
+which is shorter than `tls-send`'s 10 s handshake limit: a sender queued
+behind one such client still gets through. A client that keeps opening
+new connections can still keep senders waiting, since connections are
+not served in parallel.
+
 ## Examples
 
 ### Plain TLS 1.3 (server auth only)
@@ -107,8 +116,10 @@ nocturne-kx tls-send \
 - `SSL_MODE_AUTO_RETRY` (always on).
 - Compression (always off).
 - Time limits: 10 s per TCP connect attempt, 10 s for the whole TLS
-  handshake, 30 s without progress while a frame is sent or received.
-  Library callers set them in `TlsConfig`.
+  handshake, 30 s for the next frame to start and 30 s for a whole frame
+  to be sent or received; `tls-recv` also gives each connection 8 s and
+  4 frames in all. Each is a fixed deadline that bytes trickling in do
+  not move. Library callers set them in `TlsConfig`.
 
 These are intentional. Server verification, on the other hand, is off
 unless you pass `--ca` (and `--sni`).

@@ -87,7 +87,11 @@ mTLS client cert:
 | Connections per `tls-recv` | Until one delivers a packet; failing clients are skipped | No |
 | TCP connect limit | 10 s per address  | `TlsConfig::connect_timeout` (library) |
 | Handshake limit   | 10 s in total     | `TlsConfig::handshake_timeout` (library) |
-| I/O limit         | 30 s without progress | `TlsConfig::io_timeout` (library) |
+| Frame start limit | 30 s from the call | `TlsConfig::io_timeout` (library) |
+| Whole frame limit | 30 s per frame    | `TlsConfig::frame_timeout` (library) |
+| Connection limit  | none; `tls-recv`: 8 s and 4 frames | `TlsConfig::connection_timeout` (library) |
+
+Every limit is a fixed deadline: bytes that trickle in do not move it.
 
 The fixed protocol settings (version, ciphers, framing, compression)
 are intentional.
@@ -123,13 +127,21 @@ that ciphertext is independent of transport.
   uses `DATA(seq=1) + CLOSE(seq=2)` for a clean one-shot.
 - Certificates are loaded from disk per invocation; no global state
   is shared across runs.
-- Every network wait is bounded (see Defaults). `TlsAcceptor::accept`
-  throws `TlsConnectionError` (`TlsTimeoutError` for a stall) when one
-  client fails and stays usable; `tls-recv` logs the error and accepts
-  the next client. When `accept()` itself runs out of descriptors or
-  buffers (`EMFILE`, `ENFILE`, `ENOBUFS`, `ENOMEM`), it pauses 100 ms and
-  throws `TlsAcceptorBusy`, also a `TlsConnectionError`: the client stays
-  queued, and `tls-recv` reports it and keeps listening.
+- Every network wait runs against a fixed deadline (see Defaults). An
+  idle limit that each byte restarted let one peer hold `tls-recv`
+  forever with a byte every 29 s. `tls-recv` serves one client at a
+  time and gives each 8 s from accept to its last frame, under the 10 s
+  `tls-send` allows for its handshake, so a sender queued behind a
+  stalling client still gets through. Serving clients in parallel (with
+  a cap) would also stop a client that keeps reconnecting; that is not
+  done yet.
+- `TlsAcceptor::accept` throws `TlsConnectionError` (`TlsTimeoutError`
+  for a stall) when one client fails and stays usable; `tls-recv` logs
+  the error and accepts the next client. When `accept()` itself runs out
+  of descriptors or buffers (`EMFILE`, `ENFILE`, `ENOBUFS`, `ENOMEM`), it
+  pauses 100 ms and throws `TlsAcceptorBusy`, also a
+  `TlsConnectionError`: the client stays queued, and `tls-recv` reports
+  it and keeps listening.
 - The TLS code is exercised in CI on pushes and pull requests to `main`:
   `tests/protocol/test_tcp_tls_transport.cpp` covers TLS 1.3 loopback,
   mTLS, missing-cert rejection, graceful peer close, server verification

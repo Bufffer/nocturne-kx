@@ -274,6 +274,52 @@ else
     cmp -s c1.bin rx2.bin || fail "tls-recv wrote a different packet (second run)"
     grep -q "NOT verified" tls_send.out || fail "tls-send --insecure-skip-verify did not warn"
     pass "tls-send --insecure-skip-verify is the only way past verification"
+
+    # A client that completes the handshake and then holds the connection
+    # (silent, or sending valid frames that are not DATA) used to keep
+    # tls-recv for as long as it liked, so a sender queued behind it timed
+    # out after its 10 s handshake limit. Each connection now has 8 s in
+    # all and 4 frames (Review TLS-1 / XC-1).
+    cat >tls_hold.py <<'PY'
+import socket, ssl, struct, sys
+port, mode = int(sys.argv[1]), sys.argv[2]
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+ctx.check_hostname = False
+ctx.verify_mode = ssl.CERT_NONE
+with ctx.wrap_socket(socket.create_connection(("127.0.0.1", port))) as s:
+    print("connected", flush=True)
+    if mode == "chatty":  # six in-sequence ACK frames, each behind its length
+        for seq in range(1, 7):
+            s.sendall(struct.pack(">I", 22) + struct.pack("<BBIQQ", 3, 0, 7, seq, 0))
+    s.settimeout(40)
+    try:
+        while s.recv(4096):  # until tls-recv hangs up
+            pass
+    except OSError:
+        pass
+PY
+    for mode in silent chatty; do
+        start_tls_recv "rx_$mode.bin"
+        python3 tls_hold.py "$port" "$mode" >"hold_$mode.out" 2>&1 &
+        hold_pid=$!
+        for _ in $(seq 100); do
+            grep -q connected "hold_$mode.out" 2>/dev/null && break
+            sleep 0.1
+        done
+        grep -q connected "hold_$mode.out" || { cat "hold_$mode.out" >&2; fail "tls_hold.py $mode did not connect"; }
+        if ! "$BIN" tls-send --host 127.0.0.1 --port "$port" --ca tls_cert.pem --sni localhost \
+                --in c1.bin >"send_$mode.out" 2>&1; then
+            kill "$rx_pid" "$hold_pid" 2>/dev/null || true
+            cat "send_$mode.out" "rx_$mode.bin.err" >&2
+            fail "tls-send behind a $mode client"
+        fi
+        wait "$rx_pid" || { cat "rx_$mode.bin.err" >&2; fail "tls-recv exit code ($mode client)"; }
+        wait "$hold_pid" 2>/dev/null || true
+        cmp -s c1.bin "rx_$mode.bin" || fail "tls-recv wrote a different packet ($mode client)"
+    done
+    grep -q "connection time limit" rx_silent.bin.err || fail "tls-recv did not report the silent client"
+    grep -q "frames without a packet" rx_chatty.bin.err || fail "tls-recv did not report the chatty client"
+    pass "tls-recv limits each connection, so a sender behind a stalling client gets through"
 fi
 
 # ---------------------------------------------------------------- header authentication

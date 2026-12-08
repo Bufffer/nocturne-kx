@@ -285,10 +285,11 @@ Subcommands:
   tls-recv --port <n> --cert <pem> --key <pem> --out <pkt>
            [--bind <host>] [--ca <pem> --require-client-cert]
       Accepts TLS 1.3 connections until one delivers a Nocturne packet,
-      and writes it to --out (then use `decrypt`). A client that fails the
-      handshake, stalls (10 s handshake / 30 s I/O limits) or sends no
-      packet is reported on stderr and skipped. --require-client-cert
-      enforces mTLS against the --ca bundle.
+      and writes it to --out (then use `decrypt`). Clients are served one
+      at a time; each gets 8 s from connect to its last frame (handshake
+      included) and at most 4 frames. A client that fails the handshake,
+      runs past those limits or sends no packet is reported on stderr and
+      skipped. --require-client-cert enforces mTLS against the --ca bundle.
 
   self-test
       -> Quick check of the classical path: X25519/Ed25519 key generation,
@@ -920,21 +921,33 @@ int main(int argc, char** argv) {
             if (cert.empty() || key.empty() || out.empty()) {
                 throw std::runtime_error("tls-recv requires --cert, --key and --out");
             }
+            // Clients are served one at a time, and each is expected to carry
+            // one packet: DATA, then CLOSE. A connection that stalls,
+            // trickles or keeps sending other frames used to hold the
+            // receiver for as long as it liked (Review TLS-1 / XC-1). Each
+            // now gets kConnectionLimit from accept() to its last frame,
+            // handshake included, and kFrameBudget frames. The limit is
+            // below tls-send's 10 s handshake limit, so a sender queued
+            // behind one such client still gets through.
+            constexpr auto kConnectionLimit = std::chrono::seconds(8);
+            constexpr int kFrameBudget = 4;  // DATA and CLOSE, with room to spare
+            cfg.connection_timeout = kConnectionLimit;
             TlsAcceptor acc(bind_host, port, cfg);
             std::cout << "Listening on " << acc.local_address() << " (TLS 1.3"
                       << (require_client_cert ? ", mTLS required" : "") << ")...\n";
 
             // Serve clients until one delivers a packet. A client that fails
-            // the handshake, times out, drops the connection or sends no DATA
-            // frame is reported and skipped: one bad client must not end the
-            // receiver (NKX-AUD-011). Other errors (the listening socket
-            // itself) still end it.
+            // the handshake, runs out of time or frames, drops the connection
+            // or sends no DATA frame is reported and skipped: one bad client
+            // must not end the receiver (NKX-AUD-011). Other errors (the
+            // listening socket itself) still end it.
             std::optional<nocturne::Bytes> received;
             while (!received) {
                 try {
                     Session sess(1, FeatureSet{});
                     TcpTlsTransport t = acc.accept(sess);
-                    for (;;) {
+                    int frames = 0;
+                    for (; frames < kFrameBudget; ++frames) {
                         auto fr = t.receive_blocking();
                         if (!fr) break; // peer closed
                         if (auto fb = sess.on_receive(*fr)) t.send(*fb);
@@ -945,7 +958,10 @@ int main(int argc, char** argv) {
                         }
                     }
                     t.close();
-                    if (!received) {
+                    if (!received && frames == kFrameBudget) {
+                        std::cerr << "WARN: connection sent " << kFrameBudget
+                                  << " frames without a packet; still listening\n";
+                    } else if (!received) {
                         std::cerr << "WARN: connection ended without a DATA frame; still listening\n";
                     }
                 } catch (const nocturne::transport::tls::TlsAcceptorBusy& e) {
