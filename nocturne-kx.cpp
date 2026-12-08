@@ -507,11 +507,12 @@ int main(int argc, char** argv) {
                     else if (a=="--sign-hsm-uri") signer_uri = cli_next_arg(i, args, a);
                     else if (a=="--aad") aad_str = cli_next_arg(i, args, a);
                     else if (a=="--rotation-id") {
-                        try {
-                            rotation_id = static_cast<uint32_t>(std::stoul(cli_next_arg(i, args, a)));
-                        } catch (const std::exception&) {
-                            throw std::runtime_error("invalid rotation-id: must be a positive integer");
+                        const auto v = nocturne::cli::parse_u32(cli_next_arg(i, args, a));
+                        if (!v) {
+                            throw std::runtime_error(
+                                "invalid --rotation-id: must be an integer from 0 to 4294967295");
                         }
+                        rotation_id = *v;
                     }
                     else if (a=="--ratchet") use_ratchet = true;
                     else if (a=="--kem") kem_str = cli_next_arg(i, args, a);
@@ -728,8 +729,13 @@ int main(int argc, char** argv) {
                 if      (a=="--rx-pk") rxpk = cli_next_arg(i, args, a);
                 else if (a=="--rx-sk") rxsk = cli_next_arg(i, args, a);
                 else if (a=="--expect-signer") expectpk_path = cli_next_arg(i, args, a);
-                else if (a=="--min-rotation") min_rotation = static_cast<uint32_t>(
-                                                  std::stoul(cli_next_arg(i, args, a)));
+                else if (a=="--min-rotation") {
+                    min_rotation = nocturne::cli::parse_u32(cli_next_arg(i, args, a));
+                    if (!min_rotation) {  // A usage error, as for --rotation-id.
+                        std::cerr << "ERROR: invalid --min-rotation: must be an integer from 0 to 4294967295\n";
+                        return 1;
+                    }
+                }
                 else if (a=="--in") in = cli_next_arg(i, args, a);
                 else if (a=="--out") out = cli_next_arg(i, args, a);
                 else if (a=="--replay-db") replaydb_path = cli_next_arg(i, args, a);

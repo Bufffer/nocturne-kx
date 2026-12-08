@@ -618,6 +618,21 @@ TEST_CASE("a passphrase taken from argv is wiped there", "[cli][passphrase]") {
                       ContainsSubstring("empty"));
 }
 
+TEST_CASE("numeric options take a whole unsigned 32-bit number or nothing", "[cli][options]") {
+    using nocturne::cli::parse_u32;
+    CHECK(parse_u32("0") == 0U);
+    CHECK(parse_u32("7") == 7U);
+    CHECK(parse_u32("007") == 7U);
+    CHECK(parse_u32("4294967295") == 4294967295U);
+    // std::stoul + a cast took these: 4294967301 wrapped to 5 where long is
+    // 64-bit, "-1" became ULONG_MAX, "7x" became 7 (Review CLI-8).
+    for (const std::string_view bad : {"4294967296", "4294967301", "18446744073709551616", "-1", "-0", "+1",
+                                       "7x", " 7", "7 ", "", "abc", "0x10", "1e3"}) {
+        CAPTURE(bad);
+        CHECK_FALSE(parse_u32(bad));
+    }
+}
+
 TEST_CASE("global options are accepted before and after the subcommand",
           "[cli][options]") {
     std::ostringstream             warn;

@@ -37,6 +37,25 @@ expect_fail() {
     pass "$desc"
 }
 
+# expect_usage_error <description> <pattern> <command...>
+# Like expect_fail, but the exit code must be 1 (a usage error).
+expect_usage_error() {
+    local desc="$1" pattern="$2"; shift 2
+    local out rc
+    set +e
+    out="$("$@" 2>&1)"; rc=$?
+    set -e
+    if [ "$rc" -ne 1 ]; then
+        echo "$out" >&2
+        fail "$desc: exit code $rc, expected 1"
+    fi
+    if ! grep -qiE "$pattern" <<<"$out"; then
+        echo "$out" >&2
+        fail "$desc: output did not match /$pattern/"
+    fi
+    pass "$desc"
+}
+
 # flip_byte <file> <offset>: XOR one byte with 0x01 in place.
 flip_byte() {
     python3 - "$1" "$2" <<'PY'
@@ -257,6 +276,24 @@ expect_fail "tampered ciphertext tag is rejected" "auth|decrypt|fail" \
     --in t.bin --out t.txt
 [ ! -s t.txt ] || fail "plaintext written for a rejected packet"
 pass "no plaintext output on rejection"
+
+# ---------------------------------------------------------------- rotation ids
+# Rotation ids are whole unsigned 32-bit numbers; anything else is a usage
+# error. std::stoul took "-1" and "7x", and wrapped 4294967301 to 5 on LP64,
+# which silently lowered the --min-rotation floor (Review CLI-8).
+"$BIN" encrypt --rx-pk keys/receiver_x25519_pk.bin --rotation-id 7 --in msg.txt --out rot7.bin >/dev/null
+"$BIN" decrypt --rx-pk keys/receiver_x25519_pk.bin --rx-sk keys/receiver_x25519_sk.bin \
+    --min-rotation 7 --in rot7.bin --out rot7.txt >/dev/null || fail "--min-rotation 7 on a rotation-7 packet"
+expect_fail "a packet below --min-rotation is rejected" "RotationStale" \
+    "$BIN" decrypt --rx-pk keys/receiver_x25519_pk.bin --rx-sk keys/receiver_x25519_sk.bin \
+    --min-rotation 8 --in rot7.bin --out t.txt
+for bad in 4294967301 4294967296 -1 7x abc; do
+    expect_usage_error "--min-rotation $bad is refused" "invalid --min-rotation" \
+        "$BIN" decrypt --rx-pk keys/receiver_x25519_pk.bin --rx-sk keys/receiver_x25519_sk.bin \
+        --min-rotation "$bad" --in rot7.bin --out t.txt
+    expect_usage_error "--rotation-id $bad is refused" "invalid --rotation-id" \
+        "$BIN" encrypt --rx-pk keys/receiver_x25519_pk.bin --rotation-id "$bad" --in msg.txt --out t.bin
+done
 
 # Wrong receiver key
 "$BIN" gen-receiver other >/dev/null

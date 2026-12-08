@@ -19,16 +19,34 @@
 
 #include "passphrase.hpp"
 
+#include <charconv>
 #include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <optional>
 #include <ostream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <vector>
 
 namespace nocturne::cli {
+
+/// @brief Parse a decimal option value as a std::uint32_t: digits only, the
+///        whole token, no sign, nothing out of range (Review CLI-8).
+///
+/// `std::stoul` plus a cast accepted "-1" (as ULONG_MAX), "7x" (as 7) and,
+/// where long is 64-bit, wrapped 4294967301 to 5.
+/// @return The value, or std::nullopt when @p s is not such a number.
+[[nodiscard]] inline std::optional<std::uint32_t> parse_u32(std::string_view s) noexcept {
+    if (s.empty()) return std::nullopt;
+    std::uint32_t value = 0;
+    const char*   last  = s.data() + s.size();
+    const auto [end, ec] = std::from_chars(s.data(), last, value);
+    if (ec != std::errc{} || end != last) return std::nullopt;
+    return value;
+}
 
 /// @brief Options accepted before or after any subcommand.
 struct GlobalOptions {
