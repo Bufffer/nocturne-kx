@@ -656,9 +656,8 @@ int main(int argc, char** argv) {
                     return 1;
                 }
                 const auto st = sig_str_to_type(pqc_sig_str);
-                auto sk_bytes = read_all(pqc_sign_key_path, MAX_KEY_FILE_SIZE);
-                // Until it is moved into the config, which wipe_pqc_sk covers.
-                const ScopeExit wipe_sk_bytes{[&]() noexcept { wipe_secret(sk_bytes); }};
+                // Wiped on every path, including the early returns below.
+                nocturne::SecretBytes sk_bytes{read_all(pqc_sign_key_path, MAX_KEY_FILE_SIZE)};
                 auto scheme = nocturne::pqc::SignatureFactory{}.create(st);
                 if (sk_bytes.size() != scheme->secret_key_size()) {
                     std::cerr << "ERR: --pqc-sign-key size mismatch (expected "
@@ -747,8 +746,7 @@ int main(int argc, char** argv) {
             }
             if (rxpk.empty() || rxsk.empty() || in.empty() || out.empty()) throw std::runtime_error("missing required args");
             auto rxpk_b = read_all(rxpk, MAX_KEY_FILE_SIZE);
-            auto rxsk_b = read_all(rxsk, MAX_KEY_FILE_SIZE);
-            const ScopeExit wipe_rxsk_b{[&]() noexcept { wipe_secret(rxsk_b); }};
+            const nocturne::SecretBytes rxsk_b{read_all(rxsk, MAX_KEY_FILE_SIZE)};  // Wiped on every path.
 
             std::optional<std::array<uint8_t, crypto_sign_PUBLICKEYBYTES>> expectpk_arr = std::nullopt;
             if (!expectpk_path.empty()) {
@@ -806,8 +804,7 @@ int main(int argc, char** argv) {
                 if (rxpk_b.size()!=crypto_kx_PUBLICKEYBYTES) throw std::runtime_error("X25519 receiver pk size mismatch");
                 if (rxsk_b.size()!=crypto_kx_SECRETKEYBYTES) throw std::runtime_error("X25519 receiver sk size mismatch");
                 std::array<uint8_t, crypto_kx_PUBLICKEYBYTES> rxpk_arr{};
-                std::array<uint8_t, crypto_kx_SECRETKEYBYTES> rxsk_arr{};
-                const ScopeExit wipe_rxsk_arr{[&]() noexcept { wipe_secret(rxsk_arr); }};
+                nocturne::Secret<crypto_kx_SECRETKEYBYTES> rxsk_arr;
                 std::memcpy(rxpk_arr.data(), rxpk_b.data(), rxpk_arr.size());
                 std::memcpy(rxsk_arr.data(), rxsk_b.data(), rxsk_arr.size());
                 pt = cli_unwrap(nocturne::decrypt_packet(rxpk_arr, rxsk_arr, pkt, dec_opts));

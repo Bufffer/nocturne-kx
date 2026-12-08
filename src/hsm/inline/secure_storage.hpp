@@ -44,6 +44,8 @@
 
 #include <sodium.h>
 
+#include "../../core/secret.hpp"
+
 namespace filehsm_secure_storage {
 
 inline constexpr const char* MAGIC     = "NCHSM2";
