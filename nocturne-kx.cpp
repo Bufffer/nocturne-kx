@@ -287,8 +287,10 @@ Subcommands:
       box): it warns and prints "sender: UNAUTHENTICATED", still rejects an
       invalid, unverifiable or stripped signature, and cannot be combined
       with a pin or --replay-db.
-      The last lines name the verified signers (BLAKE2b-256 of each pinned
-      key file, as `b2sum -l 256` prints it).
+      The plaintext goes to a new owner-only file next to --out, which
+      replaces --out only once the replay counter is recorded; on failure
+      --out is left as it was. The last lines name the verified signers
+      (BLAKE2b-256 of each pinned key file, as `b2sum -l 256` prints it).
 
   tls-send --host <h> --port <n> --in <pkt>
            [--ca <pem>] [--sni <name>] [--cert <pem> --key <pem>]
@@ -303,7 +305,8 @@ Subcommands:
   tls-recv --port <n> --cert <pem> --key <pem> --out <pkt>
            [--bind <host>] [--ca <pem> --require-client-cert]
       Accepts TLS 1.3 connections until one delivers a Nocturne packet,
-      and writes it to --out (then use `decrypt`). Clients are served one
+      and writes it to --out (a new owner-only file renamed over --out;
+      then use `decrypt`). Clients are served one
       at a time; each gets 8 s from connect to its last frame (handshake
       included) and at most 4 frames. A client that fails the handshake,
       runs past those limits or sends no packet is reported on stderr and
@@ -419,6 +422,33 @@ class ScopeExit {
 };
 
 static void wipe_secret(std::span<std::uint8_t> s) noexcept { sodium_memzero(s.data(), s.size()); }
+
+// --out is written to a new sibling file that is then renamed over it
+// (NC-10). A directory or a device at --out cannot be replaced that way, and
+// replacing a device node would be worse than failing, so both are refused
+// before any work is done. A regular file, a symlink (replaced, not
+// followed) or a new name is fine.
+static bool output_path_replaceable(const std::filesystem::path& out) {
+    std::error_code ec;  // Any other error is reported when the file is written.
+    switch (std::filesystem::symlink_status(out, ec).type()) {
+        case std::filesystem::file_type::directory:
+        case std::filesystem::file_type::block:
+        case std::filesystem::file_type::character:
+        case std::filesystem::file_type::fifo:
+        case std::filesystem::file_type::socket:
+        case std::filesystem::file_type::unknown:
+            return false;
+        default:
+            return true;
+    }
+}
+
+// cli_unwrap() for a Status (a Result without a value).
+static void cli_check(const nocturne::Status& s) {
+    if (!s) {
+        throw std::runtime_error{std::string{s.error().name()} + ": " + s.error().message};
+    }
+}
 
 // The fingerprint decrypt prints for a verified signer: the BLAKE2b-256 hash
 // of the pinned public key file, as `b2sum -l 256 <file>` prints it.
@@ -814,6 +844,13 @@ int main(int argc, char** argv) {
                                    "are kept per pinned signer, so pin it instead of "
                                    "--allow-unauthenticated");
             }
+            // The plaintext replaces --out by a rename after the replay
+            // counter is recorded; a directory or device there would fail
+            // that rename and lose the message, so it is refused up front.
+            if (!output_path_replaceable(out)) {
+                return usage_error("--out must be a regular file or a new name, not a directory "
+                                   "or device: " + out.string());
+            }
             if (allow_unauthenticated) {
                 std::cerr << "WARN: --allow-unauthenticated: the sender is not authenticated; "
                              "anyone who has the receiver's public key can make a packet that "
@@ -873,6 +910,8 @@ int main(int argc, char** argv) {
                                                   : nocturne::SenderPolicy::RequirePinned,
                 .expected_signer_ed25519_pk = expectpk_arr,
                 .replay_db                  = rdbp,
+                // Recorded below, once the plaintext is on disk (NC-10).
+                .replay_commit              = nocturne::ReplayCommit::Deferred,
                 .min_rotation_id            = min_rotation,
                 .pqc_verifier               = pqc_vptr,
             };
@@ -891,7 +930,19 @@ int main(int argc, char** argv) {
                 dec.emplace(cli_unwrap(nocturne::decrypt_packet_kem(rxpk_b, rxsk_b.bytes(), pkt, dec_opts)));
             }
 
-            write_all(out, dec->plaintext.bytes());
+            // Output (NC-10): stage the plaintext in a new owner-only file
+            // next to --out (written, flushed, closed), record the replay
+            // counter only then, and rename the file over --out last. The
+            // ReplayDB holds its inter-process lock all the while, so no
+            // other process can accept this packet in between. Any failure
+            // removes the staged file, records nothing and leaves an existing
+            // --out as it was. A crash between the commit and the rename
+            // loses this one message (its counter is used up); it is never
+            // replayed.
+            nocturne::StagedFile staged{out, nocturne::FileAccess::OwnerOnly,
+                                        nocturne::BytesView{dec->plaintext.data(), dec->plaintext.size()}};
+            cli_check(dec->replay.commit());
+            staged.commit();
 
             // Success is reported last, with the sender: each pinned signer
             // that verified, or UNAUTHENTICATED.
@@ -1007,6 +1058,10 @@ int main(int argc, char** argv) {
             if (cert.empty() || key.empty() || out.empty()) {
                 throw std::runtime_error("tls-recv requires --cert, --key and --out");
             }
+            if (!output_path_replaceable(out)) {
+                throw std::runtime_error("--out must be a regular file or a new name, not a "
+                                         "directory or device: " + out.string());
+            }
             // Clients are served one at a time, and each is expected to carry
             // one packet: DATA, then CLOSE. A connection that stalls,
             // trickles or keeps sending other frames used to hold the
@@ -1075,7 +1130,11 @@ int main(int argc, char** argv) {
                 }
             }
             acc.close();
-            write_all(out, *received);
+            // Staged as decrypt stages its output: a new owner-only file,
+            // flushed, then renamed over --out, so --out is never seen
+            // half-written and a failure leaves an existing --out as it was.
+            nocturne::StagedFile staged{out, nocturne::FileAccess::OwnerOnly, *received};
+            staged.commit();
             std::cout << "Received " << received->size() << " byte packet -> " << out
                       << " (decrypt it with `nocturne-kx decrypt`)\n";
             return 0;

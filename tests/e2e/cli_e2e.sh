@@ -138,6 +138,7 @@ printf 'The quick brown fox jumps over the lazy dog\n' >msg.txt
 # ---------------------------------------------------------------- secret key files
 # Secret keys are owner-only from the moment they exist (NKX-AUD-017): mode
 # 0600 on POSIX, a protected DACL for the current user alone on Windows.
+# Decrypted plaintext is written the same way (NC-10, below).
 owner_only() {
     case "$(uname -s)" in
         MINGW*|MSYS*|CYGWIN*)
@@ -305,6 +306,9 @@ else
     cmp -s c1.bin rx1.bin || fail "tls-recv wrote a different packet"
     grep -q "dropped a connection" rx1.bin.err || fail "tls-recv did not report the bad client"
     pass "tls-recv survives a client that does not speak TLS"
+    # tls-recv stages --out like decrypt does: a new owner-only file (NC-10).
+    owner_only rx1.bin || fail "tls-recv output is readable by other users"
+    pass "tls-recv writes an owner-only output file"
 
     # The self-signed certificate is in no system trust store.
     start_tls_recv rx2.bin
@@ -547,6 +551,49 @@ expect_fail "a stripped signature is refused under the pin" "SignatureMissing" \
 cmp -s keep.orig keep.txt || fail "a rejected packet changed an existing output file"
 pass "invalid, stripped and unbound signatures are refused and leave --out untouched"
 
+# ---------------------------------------------------------------- plaintext output (NC-10)
+# The plaintext goes to a new owner-only file next to --out, which replaces
+# --out only once everything else succeeded. Nothing partial, no temporary
+# file and no consumed replay counter is left by a failure.
+no_temp_files() {   # no_temp_files <dir>: no staged "<name>.tmp-*" file was left
+    [ "$(ls -A "$1" | grep -c '\.tmp-' || true)" -eq 0 ]
+}
+(umask 022 && dec_x25519 --expect-signer keys/sender_ed25519_pk.bin --in s1.bin --out own.txt >/dev/null) \
+    || fail "decrypt under umask 022"
+owner_only own.txt || fail "decrypted plaintext is readable by other users"
+case "$(uname -s)" in
+    MINGW*|MSYS*|CYGWIN*) ;;
+    *) [ "$(stat -c %a own.txt 2>/dev/null || stat -f %Lp own.txt)" = "600" ] || fail "decrypted plaintext is not mode 0600" ;;
+esac
+printf 'readable\n' >loose.txt
+chmod 644 loose.txt
+dec_x25519 --expect-signer keys/sender_ed25519_pk.bin --in s1.bin --out loose.txt >/dev/null \
+    || fail "decrypt over an existing file"
+cmp -s msg.txt loose.txt || fail "decrypt over an existing file: plaintext mismatch"
+owner_only loose.txt || fail "decrypt wrote into a readable file instead of replacing it"
+no_temp_files . || fail "decrypt left a temporary file behind"
+pass "decrypted plaintext is owner-only, also when it replaces an existing file"
+
+case "$(uname -s)" in
+    MINGW*|MSYS*|CYGWIN*) echo "  skip - symlinks at --out are checked on POSIX only" ;;
+    *)
+        printf 'victim\n' >victim.txt
+        ln -sf victim.txt link.txt
+        dec_x25519 --expect-signer keys/sender_ed25519_pk.bin --in s1.bin --out link.txt >/dev/null \
+            || fail "decrypt to a symlink"
+        [ "$(cat victim.txt)" = "victim" ] || fail "decrypt wrote through a symlink at --out"
+        [ ! -L link.txt ] && cmp -s msg.txt link.txt || fail "decrypt did not replace the symlink at --out"
+        pass "a symlink at --out is replaced, not followed"
+        ;;
+esac
+
+expect_fail "decrypt to a missing directory fails" "missing-dir" \
+    dec_x25519 --expect-signer keys/sender_ed25519_pk.bin --in s1.bin --out missing-dir/p.txt
+[ ! -e missing-dir ] || fail "decrypt created the missing directory"
+no_temp_files . || fail "a failed decrypt left a temporary file behind"
+expect_fail "decrypt to a directory fails" "directory" \
+    dec_x25519 --expect-signer keys/sender_ed25519_pk.bin --in s1.bin --out keys
+pass "a decrypt whose output cannot be written fails and leaves nothing behind"
 
 # ---------------------------------------------------------------- FileHSM passphrase
 # The passphrase reaches FileHSM in-process, never through the environment
@@ -650,6 +697,33 @@ dec_replay r3.bin pr3.txt >/dev/null || fail "r3 must still be accepted after th
 pass "counter not advanced by the rejected packet"
 expect_fail "older counter rejected after a newer one" "replay" dec_replay r2.bin t.txt
 expect_fail "replay rejected after process restart (persisted DB)" "replay" dec_replay r3.bin t.txt
+
+# The counter is recorded only once the plaintext is safely on disk (NC-10):
+# a decrypt whose output cannot be written leaves the packet acceptable.
+for i in 4 5; do
+    "$BIN" encrypt --rx-pk keys/receiver_x25519_pk.bin \
+        --sign-hsm-uri "file://$WORK/keys/sender_ed25519_sk.bin" \
+        --replay-db tx.db --mac-key mac.key --in msg.txt --out "r$i.bin" >/dev/null
+done
+expect_fail "decrypt to a missing directory fails" "missing-dir" dec_replay r4.bin missing-dir/pr4.txt
+dec_replay r4.bin pr4.txt >/dev/null || fail "a failed write consumed the replay counter"
+cmp -s msg.txt pr4.txt || fail "replay-protected plaintext mismatch after a failed write"
+expect_fail "the packet is a replay once its plaintext was written" "replay" dec_replay r4.bin t.txt
+if [ "$(id -u)" -eq 0 ]; then
+    echo "  skip - root ignores directory permissions"
+else
+    mkdir -p ro
+    lock_dir ro on
+    set +e
+    ro_out="$(dec_replay r5.bin ro/pr5.txt 2>&1)"; ro_rc=$?
+    set -e
+    lock_dir ro off
+    [ "$ro_rc" -ne 0 ] || fail "decrypt into a directory that refuses new files succeeded"
+    [ -z "$(ls -A ro)" ] || { echo "$ro_out" >&2; fail "a failed decrypt left a file in ro/: $(ls -A ro)"; }
+    dec_replay r5.bin ro/pr5.txt >/dev/null || fail "a failed write into ro/ consumed the replay counter"
+    cmp -s msg.txt ro/pr5.txt || fail "replay-protected plaintext mismatch after a refused write"
+fi
+pass "an output write failure leaves no file and does not consume the replay counter"
 
 # Signer binding: a second signer writing to the same receiver DB has its own
 # counter (its counter-1 packet is accepted after the first signer reached 3),

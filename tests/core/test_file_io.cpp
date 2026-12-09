@@ -289,6 +289,98 @@ TEST_CASE("write_secret_file fails without leaving anything behind",
     CHECK(fs::is_empty(dir.path()));
 }
 
+TEST_CASE("StagedFile leaves the target alone until commit, then replaces it owner-only",
+          "[file_io][staged]") {
+    // decrypt stages its plaintext this way (NC-10): the replay counter is
+    // recorded between the constructor and commit().
+    ScratchDir     dir;
+    const fs::path target = dir.path() / "plain.txt";
+    write_plain_file(target, Bytes{'o', 'l', 'd'});
+#ifndef _WIN32
+    REQUIRE(::chmod(target.c_str(), 0644) == 0);
+#endif
+    const Bytes data{'n', 'e', 'w', ' ', 'p', 'l', 'a', 'i', 'n'};
+    {
+#ifndef _WIN32
+        const Umask022 usual_umask;
+#endif
+        nocturne::StagedFile staged{target, nocturne::FileAccess::OwnerOnly, data};
+        // Staged next to the target, complete and owner-only; the target is
+        // untouched.
+        CHECK(file_bytes(target) == Bytes{'o', 'l', 'd'});
+        const auto names = entries_of(dir.path());
+        REQUIRE(names.size() == 2);
+        CHECK(names[1].starts_with("plain.txt.tmp-"));
+        const fs::path tmp = dir.path() / names[1];
+        CHECK(file_bytes(tmp) == data);
+        CHECK(owner_only(tmp));
+
+        staged.commit();
+    }
+    CHECK(file_bytes(target) == data);
+    CHECK(owner_only(target));
+    CHECK(entries_of(dir.path()) == std::vector<std::string>{"plain.txt"});
+}
+
+TEST_CASE("StagedFile that is never committed removes itself and changes nothing",
+          "[file_io][staged]") {
+    ScratchDir     dir;
+    const fs::path target = dir.path() / "plain.txt";
+    const Bytes    old{'k', 'e', 'e', 'p'};
+    write_plain_file(target, old);
+    {
+        nocturne::StagedFile staged{target, nocturne::FileAccess::OwnerOnly, Bytes(4096, 0x5A)};
+        CHECK(entries_of(dir.path()).size() == 2);
+    }  // E.g. the replay counter could not be recorded.
+    CHECK(file_bytes(target) == old);
+    CHECK(entries_of(dir.path()) == std::vector<std::string>{"plain.txt"});
+
+    // A new name stays absent.
+    const fs::path fresh = dir.path() / "fresh.txt";
+    { nocturne::StagedFile staged{fresh, nocturne::FileAccess::OwnerOnly, Bytes{1}}; }
+    CHECK_FALSE(fs::exists(fresh));
+    CHECK(entries_of(dir.path()) == std::vector<std::string>{"plain.txt"});
+}
+
+TEST_CASE("StagedFile whose rename fails leaves the target as it was and no temporary file",
+          "[file_io][staged]") {
+    ScratchDir     dir;
+    const fs::path target = dir.path() / "out";
+    fs::create_directories(target / "inside");  // No rename replaces a non-empty directory.
+    {
+        nocturne::StagedFile staged{target, nocturne::FileAccess::OwnerOnly, Bytes{1, 2, 3}};
+        CHECK_THROWS_AS(staged.commit(), nocturne::IOError);
+    }
+    CHECK(fs::is_directory(target / "inside"));
+    CHECK(entries_of(dir.path()) == std::vector<std::string>{"out"});
+
+    // A directory that does not exist: nothing is created at all.
+    CHECK_THROWS_AS((nocturne::StagedFile{dir.path() / "missing" / "out", nocturne::FileAccess::OwnerOnly,
+                                          Bytes{1}}),
+                    nocturne::IOError);
+    CHECK(entries_of(dir.path()) == std::vector<std::string>{"out"});
+}
+
+#ifndef _WIN32
+TEST_CASE("StagedFile replaces a symlink at the target and leaves the file it points to alone",
+          "[file_io][staged]") {
+    ScratchDir     dir;
+    const fs::path victim = dir.path() / "victim.txt";
+    const Bytes    original{'k', 'e', 'e', 'p'};
+    write_plain_file(victim, original);
+    const fs::path link = dir.path() / "plain.txt";
+    fs::create_symlink(victim, link);
+
+    nocturne::StagedFile staged{link, nocturne::FileAccess::OwnerOnly, Bytes{'n', 'e', 'w'}};
+    staged.commit();
+
+    CHECK(file_bytes(victim) == original);
+    CHECK_FALSE(fs::is_symlink(link));
+    CHECK(file_bytes(link) == Bytes{'n', 'e', 'w'});
+    CHECK(owner_only(link));
+}
+#endif
+
 TEST_CASE("read_all with a cap reads up to the cap and refuses one byte more",
           "[file_io][limits]") {
     ScratchDir     dir;

@@ -18,9 +18,10 @@
 /// @par Exception safety
 ///   Every helper throws @ref IOError on failure. @ref write_all and
 ///   @ref write_all_raw truncate the target in place, so a failure part-way
-///   through can leave it partly written. @ref write_secret_file is atomic:
-///   the target is either left untouched or fully replaced, and
-///   @ref write_key_pair writes both files before replacing either.
+///   through can leave it partly written. @ref write_secret_file and
+///   @ref StagedFile are atomic: the target is either left untouched or
+///   fully replaced, and @ref write_key_pair writes both files before
+///   replacing either.
 
 #pragma once
 
@@ -32,6 +33,61 @@
 #include <filesystem>
 
 namespace nocturne {
+
+/// @brief Who may open a file that @ref StagedFile creates.
+enum class FileAccess : std::uint8_t {
+    /// POSIX mode 0600 (the umask can only narrow it); on Windows a
+    /// protected DACL that grants the current user alone, nothing inherited.
+    OwnerOnly,
+    /// 0666 minus the umask; on Windows the directory's inherited ACL.
+    Default,
+};
+
+/// @brief A file written in full next to its target and renamed over the
+///        target only by @ref commit() (NKX-AUD-017, NC-10).
+///
+/// The constructor creates a new sibling file, `<target>.tmp-<16 hex
+/// digits>` in the same directory, exclusively: `O_CREAT | O_EXCL` on
+/// POSIX, which also refuses a symlink of that name, and `CREATE_NEW` on
+/// Windows with any reparse point of that name opened as itself. So it
+/// never opens, follows or writes through a file or link planted under that
+/// name. With @ref FileAccess::OwnerOnly the file is owner-only from the
+/// moment it exists. It then writes all of @p data, flushes it to stable
+/// storage (`fsync`, `FlushFileBuffers`) and checks the close. Until
+/// @ref commit() the target is not touched.
+///
+/// @ref commit() renames the file over the target: an existing file or
+/// symlink there is replaced, never written through, and keeps none of its
+/// permissions. On Windows the rename is written through
+/// (`MOVEFILE_WRITE_THROUGH`); on POSIX the directory is synced after it,
+/// best effort (see @ref write_secret_file).
+///
+/// A StagedFile destroyed without a successful commit removes its temporary
+/// file. That removal is best effort: one that fails is not reported, and a
+/// crash leaves the temporary file behind.
+///
+/// Not copyable or movable; use it as a local.
+/// @par Exception safety: The constructor and @ref commit() throw
+///      @ref IOError. The target is then unchanged and the temporary file
+///      is removed (when the object goes out of scope, for commit()).
+class StagedFile {
+  public:
+    StagedFile(std::filesystem::path target, FileAccess access, BytesView data);
+    ~StagedFile();
+
+    StagedFile(const StagedFile&)            = delete;
+    StagedFile& operator=(const StagedFile&) = delete;
+    StagedFile(StagedFile&&)                 = delete;
+    StagedFile& operator=(StagedFile&&)      = delete;
+
+    /// @brief Replace the target with the staged file. Call it once.
+    void commit();
+
+  private:
+    std::filesystem::path target_;
+    std::filesystem::path tmp_;
+    bool                  staged_ = false;  ///< tmp_ is ours and not renamed yet.
+};
 
 /// The most the one-argument @ref read_all reads (64 MiB). Callers that
 /// know their input's size pass their own, tighter cap.
