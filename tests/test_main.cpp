@@ -244,9 +244,17 @@ TEST_CASE("End-to-end encryption/decryption", "[e2e]") {
         REQUIRE(encrypted.has_value());
         REQUIRE(!encrypted->empty());
 
-        auto decrypted = decrypt_packet(receiver.pk, receiver.sk.bytes(), *encrypted);
+        // Unsigned: anonymous senders must be allowed explicitly.
+        auto decrypted = decrypt_packet(receiver.pk, receiver.sk.bytes(), *encrypted,
+            DecryptOptions{.sender_policy = SenderPolicy::AllowAnonymous});
         REQUIRE(decrypted.has_value());
-        REQUIRE(*decrypted == plaintext);
+        REQUIRE(decrypted->plaintext.bytes() == plaintext);
+        REQUIRE_FALSE(decrypted->sender.authenticated());
+
+        // Without a pin or that choice, decrypt refuses to run.
+        auto unpinned = decrypt_packet(receiver.pk, receiver.sk.bytes(), *encrypted);
+        REQUIRE_FALSE(unpinned.has_value());
+        REQUIRE(unpinned.error().code == ErrorCode::SenderPolicyInvalid);
     }
 
     SECTION("Encryption with signature") {
@@ -265,21 +273,32 @@ TEST_CASE("End-to-end encryption/decryption", "[e2e]") {
         auto decrypted = decrypt_packet(receiver.pk, receiver.sk.bytes(), *encrypted,
             DecryptOptions{.expected_signer_ed25519_pk = sender.pk});
         REQUIRE(decrypted.has_value());
-        REQUIRE(*decrypted == plaintext);
+        REQUIRE(decrypted->plaintext.bytes() == plaintext);
+        REQUIRE(decrypted->sender.ed25519_pk == sender.pk);
 
         // Cleanup
         std::filesystem::remove("test_signer_sk.bin");
     }
 
-    SECTION("Encryption with ratchet") {
+    SECTION("Encryption with the deprecated use_ratchet") {
+        // use_ratchet is deprecated (NKX-AUD-007) but honored until the
+        // next packet version; this section uses it on purpose.
+#if defined(__GNUC__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+#endif
         auto encrypted = encrypt_packet(receiver.pk, plaintext,
             EncryptOptions{.aad = aad, .use_ratchet = true});
+#if defined(__GNUC__)
+#pragma GCC diagnostic pop
+#endif
         REQUIRE(encrypted.has_value());
         REQUIRE(!encrypted->empty());
 
-        auto decrypted = decrypt_packet(receiver.pk, receiver.sk.bytes(), *encrypted);
+        auto decrypted = decrypt_packet(receiver.pk, receiver.sk.bytes(), *encrypted,
+            DecryptOptions{.sender_policy = SenderPolicy::AllowAnonymous});
         REQUIRE(decrypted.has_value());
-        REQUIRE(*decrypted == plaintext);
+        REQUIRE(decrypted->plaintext.bytes() == plaintext);
     }
 
     SECTION("Rotation ID enforcement") {
@@ -290,15 +309,15 @@ TEST_CASE("End-to-end encryption/decryption", "[e2e]") {
         // Must fail with min_rotation_id > packet rotation_id — typed
         // RotationStale, not an exception (P6.1b error contract).
         auto stale = decrypt_packet(receiver.pk, receiver.sk.bytes(), *encrypted,
-            DecryptOptions{.min_rotation_id = 101});
+            DecryptOptions{.sender_policy = SenderPolicy::AllowAnonymous, .min_rotation_id = 101});
         REQUIRE_FALSE(stale.has_value());
         REQUIRE(stale.error().code == ErrorCode::RotationStale);
 
         // Should succeed with min_rotation_id <= packet rotation_id
         auto decrypted = decrypt_packet(receiver.pk, receiver.sk.bytes(), *encrypted,
-            DecryptOptions{.min_rotation_id = 100});
+            DecryptOptions{.sender_policy = SenderPolicy::AllowAnonymous, .min_rotation_id = 100});
         REQUIRE(decrypted.has_value());
-        REQUIRE(*decrypted == plaintext);
+        REQUIRE(decrypted->plaintext.bytes() == plaintext);
     }
 }
 
@@ -332,10 +351,13 @@ TEST_CASE("PQC signature roundtrip on encrypt_packet", "[pqc-sig]") {
             auto decrypted = decrypt_packet(receiver.pk, receiver.sk.bytes(), *packet,
                 DecryptOptions{.pqc_verifier = &verifier});
             REQUIRE(decrypted.has_value());
-            REQUIRE(*decrypted == pt);
+            REQUIRE(decrypted->plaintext.bytes() == pt);
+            REQUIRE(decrypted->sender.pqc.has_value());
         }
 
         SECTION(std::string(label) + " wrong pk is rejected") {
+            // Not UnexpectedSigner: the packet carries only the PQC key id,
+            // so another key's signature cannot be told from a forged one.
             auto kp2 = scheme->generate_keypair();
             nocturne::PqcVerifierConfig verifier{st, kp2.public_key};
             auto r = decrypt_packet(receiver.pk, receiver.sk.bytes(), *packet,
@@ -390,7 +412,7 @@ TEST_CASE("PQC signature roundtrip on encrypt_packet_kem (full hybrid)", "[pqc-s
             std::vector<uint8_t>(rx.secret_key.begin(), rx.secret_key.end()),
             *packet, DecryptOptions{.pqc_verifier = &verifier});
         REQUIRE(decrypted.has_value());
-        REQUIRE(*decrypted == pt);
+        REQUIRE(decrypted->plaintext.bytes() == pt);
     }
 
     SECTION("type-mismatch verifier is rejected") {
@@ -452,9 +474,10 @@ TEST_CASE("PQC encrypt_packet_kem / decrypt_packet_kem roundtrip", "[e2e][pqc]")
             REQUIRE(packet.has_value());
             REQUIRE(!packet->empty());
 
-            auto decrypted = decrypt_packet_kem(rx_pk, rx_sk, *packet);
+            auto decrypted = decrypt_packet_kem(rx_pk, rx_sk, *packet,
+                DecryptOptions{.sender_policy = SenderPolicy::AllowAnonymous});
             REQUIRE(decrypted.has_value());
-            REQUIRE(*decrypted == plaintext);
+            REQUIRE(decrypted->plaintext.bytes() == plaintext);
         }
 
         SECTION(std::string("tampered ciphertext fails: ") + label) {
@@ -464,7 +487,8 @@ TEST_CASE("PQC encrypt_packet_kem / decrypt_packet_kem roundtrip", "[e2e][pqc]")
             // Flip a bit in the AEAD ciphertext region by mutating the
             // last byte (which is always inside the AEAD tag).
             packet->back() ^= 0x01;
-            auto r = decrypt_packet_kem(rx_pk, rx_sk, *packet);
+            auto r = decrypt_packet_kem(rx_pk, rx_sk, *packet,
+                DecryptOptions{.sender_policy = SenderPolicy::AllowAnonymous});
             REQUIRE_FALSE(r.has_value());
             REQUIRE(r.error().code == ErrorCode::AeadAuthFailed);
         }
@@ -480,7 +504,8 @@ TEST_CASE("PQC encrypt_packet_kem / decrypt_packet_kem roundtrip", "[e2e][pqc]")
             // KEM type the mismatch surfaces either as a decapsulate
             // reject or as a different shared secret that fails AEAD
             // auth. Either way the call must fail with a typed error.
-            auto r = decrypt_packet_kem(rx_pk, wrong_sk, *packet);
+            auto r = decrypt_packet_kem(rx_pk, wrong_sk, *packet,
+                DecryptOptions{.sender_policy = SenderPolicy::AllowAnonymous});
             REQUIRE_FALSE(r.has_value());
             REQUIRE((r.error().code == ErrorCode::AeadAuthFailed ||
                      r.error().code == ErrorCode::KemDecapsulateFailed));
@@ -518,15 +543,18 @@ TEST_CASE("PQC roundtrip with Ed25519 signer", "[e2e][pqc]") {
         auto decrypted = decrypt_packet_kem(rx_pk, rx_sk, *packet,
             DecryptOptions{.expected_signer_ed25519_pk = sender.pk});
         REQUIRE(decrypted.has_value());
-        REQUIRE(*decrypted == plaintext);
+        REQUIRE(decrypted->plaintext.bytes() == plaintext);
+        REQUIRE(decrypted->sender.ed25519_pk == sender.pk);
     }
 
     SECTION("signed packet rejected with wrong signer pk") {
+        // The signature verifies under the key the packet is bound to, so
+        // the packet is reported as signed by another key.
         auto wrong = nocturne::gen_ed25519();
         auto r = decrypt_packet_kem(rx_pk, rx_sk, *packet,
             DecryptOptions{.expected_signer_ed25519_pk = wrong.pk});
         REQUIRE_FALSE(r.has_value());
-        REQUIRE(r.error().code == ErrorCode::SignatureVerifyFailed);
+        REQUIRE(r.error().code == ErrorCode::UnexpectedSigner);
     }
 
     std::filesystem::remove("test_pqc_signer_sk.bin");

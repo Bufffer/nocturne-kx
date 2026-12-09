@@ -79,8 +79,9 @@ $ nocturne-kx decrypt \
     --pqc-sig-type <span class="hl-str">hybrid</span> \
     --replay-db ./replay.db --mac-key ./keys/replay.macsk \
     --in msg.pkt --out msg.txt
-Decrypted (PQC/KEM + Hybrid-Ed25519-ML-DSA-87 verified)
-  -> msg.txt (17 bytes)
+Decrypted (PQC/KEM) -> "msg.txt" (17 bytes)
+sender: Hybrid-Ed25519-ML-DSA-87 (--expect-pqc-signer) key fingerprint 3f9a…
+  (pinned, signature verified)
 
 $ cat msg.txt
 meet at midnight

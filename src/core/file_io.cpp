@@ -6,8 +6,10 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <fstream>
 #include <memory>
 #include <optional>
@@ -35,9 +37,27 @@
 #  include <unistd.h>
 #endif
 
+#ifdef NOCTURNE_FILE_IO_TESTING
+#  include "file_io_testing.hpp"
+#endif
+
 namespace nocturne {
 
 namespace {
+
+#ifdef NOCTURNE_FILE_IO_TESTING
+testing::FileSystemQuirks g_quirks;  // Set by cli-secrets-test only.
+#endif
+
+/// Unit tests only: create files as a file system that drops permissions
+/// would (see file_io_testing.hpp). Always false in any other build.
+bool assume_dropped_permissions() noexcept {
+#ifdef NOCTURNE_FILE_IO_TESTING
+    return g_quirks.drops_permissions;
+#else
+    return false;
+#endif
+}
 
 [[noreturn]] void throw_too_large(const std::filesystem::path& p, std::size_t max_bytes) {
     throw IOError{"input '" + p.string() + "' exceeds the " +
@@ -59,8 +79,8 @@ std::error_code last_os_error() noexcept {
     throw IOError{std::string{what} + " '" + p.string() + "' failed: " + ec.message()};
 }
 
-/// @p p plus a random suffix: the sibling that write_secret_file() fills and
-/// then renames over @p p. It sits in the same directory, so the rename
+/// @p p plus a random suffix: the sibling that StagedFile fills and then
+/// renames over @p p. It sits in the same directory, so the rename
 /// never crosses file systems.
 std::filesystem::path temp_sibling(const std::filesystem::path& p) {
     check_sodium();
@@ -77,9 +97,9 @@ std::filesystem::path temp_sibling(const std::filesystem::path& p) {
     return tmp;
 }
 
-/// Deletes the temporary file on the way out unless the rename consumed it.
-/// It is armed only once the file exists, so it never deletes a file that
-/// this call did not create.
+/// Deletes the temporary file when the StagedFile constructor fails after
+/// creating it. It is armed only once the file exists, so it never deletes
+/// a file that this call did not create.
 class TempFileGuard {
   public:
     explicit TempFileGuard(const std::filesystem::path& p) noexcept : path_{p} {}
@@ -100,16 +120,109 @@ class TempFileGuard {
     bool                         armed_ = false;
 };
 
+[[noreturn]] void throw_unusable(const std::filesystem::path& p, std::string_view what) {
+    throw UnusableTargetError{"'" + p.string() + "' " + std::string{what}};
+}
+
+[[noreturn]] void throw_not_owner_only(const std::filesystem::path& target) {
+    throw IOError{"'" + target.string() +
+                  "' cannot be written owner-only: its file system does not keep the permissions a file is "
+                  "created with (FAT and exFAT keep none); write it elsewhere"};
+}
+
 #ifdef _WIN32
 
 [[noreturn]] void throw_os_error(std::string_view what, std::error_code ec) {
     throw IOError{std::string{what} + " failed: " + ec.message()};
 }
 
+/// Unit tests only: act as on a volume without POSIX rename semantics (see
+/// file_io_testing.hpp). Always false in any other build.
+bool assume_no_posix_rename() noexcept {
+#ifdef NOCTURNE_FILE_IO_TESTING
+    return g_quirks.no_posix_rename;
+#else
+    return false;
+#endif
+}
+
 struct HandleCloser {
     void operator()(HANDLE h) const noexcept { ::CloseHandle(h); }
 };
 using UniqueHandle = std::unique_ptr<void, HandleCloser>;
+
+/// The absolute path Win32 makes of @p p: "." and ".." resolved, trailing
+/// dots and spaces dropped, and a reserved device name (CON, NUL, COM1,
+/// ...) turned into "\\.\NAME", the device itself, where this Windows
+/// version treats it as one.
+std::wstring full_path_name(const std::filesystem::path& p) {
+    std::wstring full(MAX_PATH, L'\0');
+    for (;;) {
+        const DWORD n = ::GetFullPathNameW(p.c_str(), static_cast<DWORD>(full.size()), full.data(), nullptr);
+        if (n == 0) throw_os_error("resolve", p, last_os_error());
+        if (n < full.size()) {  // Done: n is the length.
+            full.resize(n);
+            return full;
+        }
+        full.resize(n);  // Too small: n is the size needed, terminator included.
+    }
+}
+
+/// Whether @p p itself names the device namespace ("\\.\..." or "//./...").
+bool in_device_namespace(const std::wstring& p) noexcept {
+    const auto sep = [](wchar_t c) { return c == L'\\' || c == L'/'; };
+    return p.size() >= 4 && sep(p[0]) && sep(p[1]) && p[2] == L'.' && sep(p[3]);
+}
+
+/// Whether the volume that holds the file open as @p h renames with POSIX
+/// semantics (FILE_SUPPORTS_POSIX_UNLINK_RENAME). Local NTFS on current
+/// Windows reports it; FAT, exFAT and SMB shares do not (an SMB share of
+/// an NTFS volume measured over loopback reports 0). A volume that does not
+/// answer is taken to have only the classic rename, the stricter path.
+bool has_posix_rename(HANDLE h) noexcept {
+    DWORD flags = 0;
+    if (assume_no_posix_rename() ||
+        !::GetVolumeInformationByHandleW(h, nullptr, 0, nullptr, nullptr, &flags, nullptr, 0)) {
+        return false;
+    }
+    return (flags & FILE_SUPPORTS_POSIX_UNLINK_RENAME) != 0;
+}
+
+/// Rename @p from over @p to, its sibling, with POSIX semantics: a target
+/// that is open is replaced too, as long as every handle to it shares
+/// delete (StagedFile::prepare_commit() holds it that way). The file is
+/// opened as MoveFileEx opens its source: DELETE access, the link itself,
+/// written through (MOVEFILE_WRITE_THROUGH). Only for a volume that
+/// reports POSIX rename semantics (has_posix_rename()).
+/// @return false when the call is refused as unsupported all the same; the
+///         caller then falls back to the classic rename.
+bool rename_with_posix_semantics(const std::filesystem::path& from, const std::filesystem::path& to) {
+    HANDLE raw = ::CreateFileW(from.c_str(), DELETE | SYNCHRONIZE,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                               OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_WRITE_THROUGH, nullptr);
+    if (raw == INVALID_HANDLE_VALUE) throw_os_error("replace", to, last_os_error());
+    const UniqueHandle file{raw};
+
+    // The full path: a relative one would be taken from the current
+    // directory, not from the file's.
+    const std::wstring     name       = full_path_name(to);
+    const std::size_t      name_bytes = name.size() * sizeof(wchar_t);
+    std::vector<std::byte> buf(sizeof(FILE_RENAME_INFO) + name_bytes);  // Zeroed: the name ends in L'\0'.
+    auto* const            info = reinterpret_cast<FILE_RENAME_INFO*>(buf.data());
+    info->Flags          = FILE_RENAME_FLAG_REPLACE_IF_EXISTS | FILE_RENAME_FLAG_POSIX_SEMANTICS;
+    info->RootDirectory  = nullptr;
+    info->FileNameLength = static_cast<DWORD>(name_bytes);
+    std::memcpy(buf.data() + offsetof(FILE_RENAME_INFO, FileName), name.data(), name_bytes);
+    if (::SetFileInformationByHandle(file.get(), FileRenameInfoEx, info, static_cast<DWORD>(buf.size()))) {
+        return true;
+    }
+    const std::error_code ec = last_os_error();
+    if (ec.value() == ERROR_INVALID_PARAMETER || ec.value() == ERROR_NOT_SUPPORTED ||
+        ec.value() == ERROR_INVALID_FUNCTION) {
+        return false;
+    }
+    throw_os_error("replace", to, ec);
+}
 
 /// The TOKEN_USER of this process, which holds the SID of its user.
 std::vector<std::byte> current_token_user() {
@@ -166,6 +279,42 @@ class OwnerOnlySecurity {
     SECURITY_DESCRIPTOR    sd_{};
     SECURITY_ATTRIBUTES    sa_{};
 };
+
+struct LocalFreer {
+    void operator()(void* mem) const noexcept { ::LocalFree(mem); }
+};
+
+/// Whether @p dacl, the DACL in @p sd as read from @p p, has the form
+/// OwnerOnlySecurity gives a file: protected (nothing inherited), with one
+/// entry, which allows the current user.
+bool is_owner_only_dacl(PSECURITY_DESCRIPTOR sd, PACL dacl, const std::filesystem::path& p) {
+    SECURITY_DESCRIPTOR_CONTROL control  = 0;
+    DWORD                       revision = 0;
+    if (!::GetSecurityDescriptorControl(sd, &control, &revision)) throw_os_error("inspect", p, last_os_error());
+    // A NULL DACL lets everyone in.
+    if ((control & SE_DACL_PROTECTED) == 0 || dacl == nullptr || dacl->AceCount != 1) return false;
+    void* ace = nullptr;
+    if (!::GetAce(dacl, 0, &ace)) throw_os_error("inspect", p, last_os_error());
+    auto* const allowed = static_cast<ACCESS_ALLOWED_ACE*>(ace);
+    if (allowed->Header.AceType != ACCESS_ALLOWED_ACE_TYPE) return false;
+    auto user = current_token_user();
+    return ::EqualSid(&allowed->SidStart, reinterpret_cast<TOKEN_USER*>(user.data())->User.Sid) != FALSE;
+}
+
+/// is_owner_only() for the file open as @p h, which needs READ_CONTROL
+/// (GENERIC_WRITE includes it). Read from the file system, so it shows
+/// whether the file system kept the DACL the file was created with.
+bool handle_is_owner_only(HANDLE h, const std::filesystem::path& p) {
+    PACL                 dacl = nullptr;
+    PSECURITY_DESCRIPTOR sd   = nullptr;
+    const DWORD          rc =
+        ::GetSecurityInfo(h, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr, &dacl, nullptr, &sd);
+    if (rc != ERROR_SUCCESS) {
+        throw_os_error("inspect", p, std::error_code{static_cast<int>(rc), std::system_category()});
+    }
+    const std::unique_ptr<void, LocalFreer> owned_sd{sd};
+    return is_owner_only_dacl(sd, dacl, p);
+}
 
 #else
 
@@ -393,123 +542,274 @@ void write_all_raw(const std::filesystem::path& p,
     if (!f) throw IOError{"write failed: " + p.string()};
 }
 
+#ifndef _WIN32
 namespace {
 
-/// Who may open a file that StagedFile creates.
-enum class Access {
-    OwnerOnly,  ///< Mode 0600; on Windows a protected DACL for the current user alone.
-    Default,    ///< 0666 minus the umask; on Windows the directory's inherited ACL.
-};
+/// fsync() the directory that holds @p target, so that a rename into it
+/// survives a crash too (Review CLI-12 / XC-11); on Windows the rename is
+/// written through instead. Best effort: the file is in place by now, and
+/// a file system that cannot sync a directory is no reason to report a
+/// failure.
+void sync_parent_directory(const std::filesystem::path& target) noexcept {
+    try {
+        std::filesystem::path dir = target.parent_path();
+        if (dir.empty()) dir = ".";
+        int fd = -1;
+        do {
+            fd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        } while (fd < 0 && errno == EINTR);
+        if (fd < 0) return;
+        const UniqueFd owned{fd};
+        (void)::fsync(owned.get());
+    } catch (...) {
+        // Only parent_path() can throw (bad_alloc); the sync is skipped.
+    }
+}
 
-/// A file written in full, flushed and closed next to its target, and only
-/// then renamed over it by commit(), so the target is never seen
-/// half-written (NKX-AUD-017). It is created exclusively (O_EXCL,
-/// CREATE_NEW): never a file or symlink planted under its name. Removed
-/// again unless committed.
-class StagedFile {
-  public:
-    StagedFile(const std::filesystem::path& target, Access access, BytesView data)
-        : target_{target}, tmp_{temp_sibling(target)} {
-#ifdef _WIN32
-        std::optional<OwnerOnlySecurity> security;
-        if (access == Access::OwnerOnly) security.emplace();
-        HANDLE raw = ::CreateFileW(tmp_.c_str(), GENERIC_WRITE, 0,
-                                   security ? security->attributes() : nullptr, CREATE_NEW,
-                                   FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (raw == INVALID_HANDLE_VALUE) throw_os_error("create", tmp_, last_os_error());
-        UniqueHandle file{raw};  // A local: closed before guard_ removes the file.
-        guard_.arm();
-
-        for (std::size_t off = 0; off < data.size();) {
-            const DWORD chunk =
-                static_cast<DWORD>(std::min<std::size_t>(data.size() - off, DWORD{1} << 30));
-            DWORD written = 0;
-            if (!::WriteFile(file.get(), data.data() + off, chunk, &written, nullptr)) {
-                throw_os_error("write", tmp_, last_os_error());
-            }
-            if (written == 0) throw IOError{"write '" + tmp_.string() + "' made no progress"};
-            off += written;
-        }
-        if (!::FlushFileBuffers(file.get())) throw_os_error("flush", tmp_, last_os_error());
-        if (!::CloseHandle(file.release())) throw_os_error("close", tmp_, last_os_error());
-#else
-        // An owner-only mode holds from creation, before any byte is written.
-        const mode_t mode = access == Access::OwnerOnly ? (S_IRUSR | S_IWUSR) : 0666;
-        UniqueFd     fd{::open(tmp_.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, mode)};
-        if (fd.get() < 0) throw_os_error("create", tmp_, last_os_error());
-        guard_.arm();
-
-        for (std::size_t off = 0; off < data.size();) {
-            const ::ssize_t n = ::write(fd.get(), data.data() + off, data.size() - off);
-            if (n < 0) {
-                if (errno == EINTR) continue;
-                throw_os_error("write", tmp_, last_os_error());
-            }
-            if (n == 0) throw IOError{"write '" + tmp_.string() + "' made no progress"};
-            off += static_cast<std::size_t>(n);
-        }
-        if (::fsync(fd.get()) != 0) throw_os_error("fsync", tmp_, last_os_error());
-        if (::close(fd.release()) != 0) throw_os_error("close", tmp_, last_os_error());
+}  // namespace
 #endif
+
+void check_replaceable_target(const std::filesystem::path& target) {
+#ifdef _WIN32
+    const std::wstring full = full_path_name(target);
+    // Win32 turns a reserved name (CON, NUL, COM1, ...; once a directory is
+    // in front, only NUL on Windows 11) into the device "\\.\NAME", whether
+    // or not such a device exists. A path that names the device namespace
+    // itself ("\\.\C:\dir\file", "\\.\pipe\name") is judged below by what
+    // it opens.
+    if (!in_device_namespace(target.native()) && full.starts_with(LR"(\\.\)")) {
+        throw_unusable(target, "is a reserved device name");
+    }
+    // "file:stream" names a stream of "file", also in the device namespace
+    // ("\\.\C:\dir\file:stream"): no rename replaces it, and staging would
+    // create a stream there, which has the file's own ACL, not an owner-only
+    // one.
+    if (full.find(L':', full.find_last_of(L"\\/") + 1) != std::wstring::npos) {
+        throw_unusable(target, "names an alternate data stream");
+    }
+    // Opened for its attributes only, which no sharing mode refuses; a link
+    // is judged as itself, as the rename replaces it.
+    HANDLE raw = ::CreateFileW(target.c_str(), FILE_READ_ATTRIBUTES,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                               OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+                               nullptr);
+    if (raw == INVALID_HANDLE_VALUE) {
+        const std::error_code ec = last_os_error();
+        // A new name; a missing directory fails when the file is staged.
+        if (ec.value() == ERROR_FILE_NOT_FOUND || ec.value() == ERROR_PATH_NOT_FOUND) return;
+        throw_os_error("inspect", target, ec);
+    }
+    const UniqueHandle file{raw};
+    if (::GetFileType(file.get()) != FILE_TYPE_DISK) throw_unusable(target, "is a device");
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (!::GetFileInformationByHandle(file.get(), &info)) throw_os_error("inspect", target, last_os_error());
+    if ((info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) throw_unusable(target, "is a directory");
+#else
+    struct stat st{};
+    if (::stat(target.c_str(), &st) != 0) {  // Follows a symlink.
+        // A new name or a link to nothing; a missing directory fails when
+        // the file is staged.
+        if (errno == ENOENT || errno == ENOTDIR) return;
+        throw_os_error("inspect", target, last_os_error());
+    }
+    struct stat link{};
+    const std::string verb = ::lstat(target.c_str(), &link) == 0 && S_ISLNK(link.st_mode) ? "links to " : "is ";
+    if (!S_ISREG(st.st_mode)) {
+        throw_unusable(target, verb + (S_ISDIR(st.st_mode)                        ? "a directory"
+                                       : S_ISCHR(st.st_mode) || S_ISBLK(st.st_mode) ? "a device"
+                                       : S_ISFIFO(st.st_mode)                     ? "a FIFO"
+                                       : S_ISSOCK(st.st_mode)                     ? "a socket"
+                                                                                  : "something other than a regular file"));
+    }
+    // /dev/stdout and its kin resolve to the stream itself, which can be a
+    // regular file: the rename would replace the name, not write to it.
+    for (int fd = 0; fd <= 2; ++fd) {
+        struct stat stream{};
+        if (::fstat(fd, &stream) == 0 && stream.st_dev == st.st_dev && stream.st_ino == st.st_ino) {
+            throw_unusable(target, verb + "the standard input, output or error of this process");
+        }
+    }
+#endif
+}
+
+StagedFile::StagedFile(std::filesystem::path target, FileAccess access, BytesView data)
+    : target_{std::move(target)}, tmp_{temp_sibling(target_)} {
+    // Removes the file if anything below fails; the destructor takes over
+    // once the constructor has finished.
+    TempFileGuard guard{tmp_};
+#ifdef _WIN32
+    std::optional<OwnerOnlySecurity> security;
+    if (access == FileAccess::OwnerOnly && !assume_dropped_permissions()) security.emplace();
+    // CREATE_NEW fails on any existing name; FILE_FLAG_OPEN_REPARSE_POINT
+    // keeps a link of that name from being followed.
+    HANDLE raw = ::CreateFileW(tmp_.c_str(), GENERIC_WRITE, 0,
+                               security ? security->attributes() : nullptr, CREATE_NEW,
+                               FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (raw == INVALID_HANDLE_VALUE) throw_os_error("create", tmp_, last_os_error());
+    UniqueHandle file{raw};  // A local: closed before guard removes the file.
+    guard.arm();
+    // The DACL is read back before a byte is written: FAT and exFAT keep
+    // none, and a network share need not keep the one it was given.
+    if (access == FileAccess::OwnerOnly && !handle_is_owner_only(file.get(), tmp_)) {
+        throw_not_owner_only(target_);
+    }
+    posix_rename_ = has_posix_rename(file.get());
+
+    for (std::size_t off = 0; off < data.size();) {
+        const DWORD chunk =
+            static_cast<DWORD>(std::min<std::size_t>(data.size() - off, DWORD{1} << 30));
+        DWORD written = 0;
+        if (!::WriteFile(file.get(), data.data() + off, chunk, &written, nullptr)) {
+            throw_os_error("write", tmp_, last_os_error());
+        }
+        if (written == 0) throw IOError{"write '" + tmp_.string() + "' made no progress"};
+        off += written;
+    }
+    if (!::FlushFileBuffers(file.get())) throw_os_error("flush", tmp_, last_os_error());
+    if (!::CloseHandle(file.release())) throw_os_error("close", tmp_, last_os_error());
+#else
+    // An owner-only mode holds from creation, before any byte is written.
+    // O_EXCL also refuses a symlink of that name, dangling or not.
+    const mode_t mode =
+        access == FileAccess::OwnerOnly && !assume_dropped_permissions() ? (S_IRUSR | S_IWUSR) : 0666;
+    UniqueFd fd{::open(tmp_.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, mode)};
+    if (fd.get() < 0) throw_os_error("create", tmp_, last_os_error());
+    guard.arm();
+    if (access == FileAccess::OwnerOnly) {
+        // Checked before a byte is written: a file system without Unix
+        // permissions (a vfat, exFAT or CIFS mount) shows a fixed mode.
+        // Only the group and other bits are checked, not the owner: a file
+        // system that keeps the mode but lets other users act as the owner
+        // (a macOS volume with ownership ignored, an NFS export that maps
+        // every user to one account) passes, and they can read the file.
+        struct stat st{};
+        if (::fstat(fd.get(), &st) != 0) throw_os_error("inspect", tmp_, last_os_error());
+        if ((st.st_mode & (S_IRWXG | S_IRWXO)) != 0) throw_not_owner_only(target_);
     }
 
-    StagedFile(const StagedFile&)            = delete;
-    StagedFile& operator=(const StagedFile&) = delete;
+    for (std::size_t off = 0; off < data.size();) {
+        const ::ssize_t n = ::write(fd.get(), data.data() + off, data.size() - off);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            throw_os_error("write", tmp_, last_os_error());
+        }
+        if (n == 0) throw IOError{"write '" + tmp_.string() + "' made no progress"};
+        off += static_cast<std::size_t>(n);
+    }
+    if (::fsync(fd.get()) != 0) throw_os_error("fsync", tmp_, last_os_error());
+    if (::close(fd.release()) != 0) throw_os_error("close", tmp_, last_os_error());
+#endif
+    guard.disarm();
+    staged_ = true;
+}
 
-    /// Replace the target with the staged file.
-    void commit() {
+StagedFile::~StagedFile() {
+    release_target();
+    if (staged_) {
+        std::error_code ec;
+        std::filesystem::remove(tmp_, ec);  // Best effort: the original error is reported.
+    }
+}
+
+void StagedFile::release_target() noexcept {
 #ifdef _WIN32
-        // A rename within the volume keeps the file's own DACL.
+    if (held_target_ != nullptr) ::CloseHandle(std::exchange(held_target_, nullptr));
+#endif
+}
+
+void StagedFile::prepare_commit() {
+    if (!staged_) throw IOError{"nothing staged for '" + target_.string() + "'"};
+    release_target();
+    check_replaceable_target(target_);
+#ifdef _WIN32
+    // A rename with POSIX semantics replaces a target that others hold open,
+    // as long as they all share delete. DELETE access is granted only then,
+    // and while our handle is open a program can open the target only that
+    // way too. The classic rename (FAT, exFAT, SMB shares) cannot replace a
+    // file that is open at all, whatever the opener shares, so there the
+    // target is held exclusively: the open fails while any program has the
+    // file open for reading, writing or deleting, and no program can open it
+    // so until commit() releases it just before the rename. A handle open
+    // only for the file's attributes takes no part in sharing: it is not
+    // detected here, and it still stops the classic rename.
+    const DWORD share = posix_rename_ ? FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE : 0;
+    HANDLE      raw   = ::CreateFileW(target_.c_str(), DELETE | FILE_READ_ATTRIBUTES, share, nullptr,
+                                      OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (raw == INVALID_HANDLE_VALUE) {
+        const std::error_code ec = last_os_error();
+        if (ec.value() == ERROR_FILE_NOT_FOUND) return;  // A new name: nothing to hold.
+        if (ec.value() == ERROR_SHARING_VIOLATION) {
+            throw IOError{"'" + target_.string() +
+                          (posix_rename_ ? "' is open in another program that does not let it be replaced"
+                                         : "' is open in another program, and its file system cannot replace a "
+                                           "file that is open") +
+                          "; close it and try again"};
+        }
+        throw_os_error("open for replacing", target_, ec);
+    }
+    UniqueHandle held{raw};
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (!::GetFileInformationByHandle(held.get(), &info)) throw_os_error("inspect", target_, last_os_error());
+    if ((info.dwFileAttributes & FILE_ATTRIBUTE_READONLY) != 0) {
+        throw IOError{"'" + target_.string() + "' is read-only, so it cannot be replaced"};
+    }
+    held_target_ = held.release();
+#else
+    // rename() needs write and search permission on the directory, and in a
+    // sticky one (such as /tmp) a target owned by us or a directory owned
+    // by us.
+    std::filesystem::path dir = target_.parent_path();
+    if (dir.empty()) dir = ".";
+    if (::access(dir.c_str(), W_OK | X_OK) != 0) throw_os_error("replace a file in", dir, last_os_error());
+    struct stat dir_st{};
+    if (::stat(dir.c_str(), &dir_st) != 0) throw_os_error("inspect", dir, last_os_error());
+    if ((dir_st.st_mode & S_ISVTX) != 0) {
+        struct stat target_st{};
+        if (::lstat(target_.c_str(), &target_st) == 0) {
+            const uid_t me = ::geteuid();
+            if (target_st.st_uid != me && dir_st.st_uid != me) {
+                throw IOError{"'" + target_.string() +
+                              "' belongs to another user in a sticky directory, so it cannot be replaced"};
+            }
+        } else if (errno != ENOENT) {
+            throw_os_error("inspect", target_, last_os_error());
+        }
+    }
+#endif
+}
+
+void StagedFile::commit() {
+    if (!staged_) throw IOError{"nothing staged for '" + target_.string() + "'"};
+#ifdef _WIN32
+    // A rename within the volume keeps the file's own DACL. With POSIX
+    // semantics the target, if prepare_commit() holds it, stays held until
+    // the rename is done.
+    if (!posix_rename_ || !rename_with_posix_semantics(tmp_, target_)) {
+        // The classic rename (MoveFileEx) refuses a target that anything
+        // holds open, our handle included, so the target is released only
+        // now, just before it.
+        release_target();
         if (!::MoveFileExW(tmp_.c_str(), target_.c_str(),
                            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
             throw_os_error("replace", target_, last_os_error());
         }
+    }
+    release_target();
 #else
-        // rename() replaces the target atomically; a symlink there is
-        // replaced, not followed.
-        if (std::rename(tmp_.c_str(), target_.c_str()) != 0) {
-            throw_os_error("rename", target_, last_os_error());
-        }
-#endif
-        guard_.disarm();
-#ifndef _WIN32
-        sync_parent_directory();
-#endif
-    }
-
-  private:
-#ifndef _WIN32
-    /// fsync() the directory that holds the target, so that the rename
-    /// survives a crash too (Review CLI-12 / XC-11); on Windows the rename
-    /// is written through instead. Best effort: the file is in place by
-    /// now, and a file system that cannot sync a directory is no reason to
-    /// report a failure.
-    void sync_parent_directory() const noexcept {
-        try {
-            std::filesystem::path dir = target_.parent_path();
-            if (dir.empty()) dir = ".";
-            int fd = -1;
-            do {
-                fd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-            } while (fd < 0 && errno == EINTR);
-            if (fd < 0) return;
-            const UniqueFd owned{fd};
-            (void)::fsync(owned.get());
-        } catch (...) {
-            // Only parent_path() can throw (bad_alloc); the sync is skipped.
-        }
+    // rename() replaces the target atomically; a symlink there is
+    // replaced, not followed.
+    if (std::rename(tmp_.c_str(), target_.c_str()) != 0) {
+        throw_os_error("rename", target_, last_os_error());
     }
 #endif
-
-    const std::filesystem::path& target_;  // The caller's: StagedFile is only ever a local.
-    std::filesystem::path        tmp_;
-    TempFileGuard                guard_{tmp_};  // After tmp_, which it refers to.
-};
-
-}  // namespace
+    staged_ = false;
+#ifndef _WIN32
+    sync_parent_directory(target_);
+#endif
+}
 
 void write_secret_file(const std::filesystem::path& p, BytesView data) {
-    StagedFile file{p, Access::OwnerOnly, data};
+    StagedFile file{p, FileAccess::OwnerOnly, data};
     file.commit();
 }
 
@@ -524,22 +824,8 @@ bool is_owner_only(const std::filesystem::path& p) {
     if (rc != ERROR_SUCCESS) {
         throw_os_error("inspect", p, std::error_code{static_cast<int>(rc), std::system_category()});
     }
-    struct LocalFreer {
-        void operator()(void* mem) const noexcept { ::LocalFree(mem); }
-    };
     const std::unique_ptr<void, LocalFreer> owned_sd{sd};
-
-    SECURITY_DESCRIPTOR_CONTROL control  = 0;
-    DWORD                       revision = 0;
-    if (!::GetSecurityDescriptorControl(sd, &control, &revision)) throw_os_error("inspect", p, last_os_error());
-    // A NULL DACL lets everyone in.
-    if ((control & SE_DACL_PROTECTED) == 0 || dacl == nullptr || dacl->AceCount != 1) return false;
-    void* ace = nullptr;
-    if (!::GetAce(dacl, 0, &ace)) throw_os_error("inspect", p, last_os_error());
-    auto* const allowed = static_cast<ACCESS_ALLOWED_ACE*>(ace);
-    if (allowed->Header.AceType != ACCESS_ALLOWED_ACE_TYPE) return false;
-    auto user = current_token_user();
-    return ::EqualSid(&allowed->SidStart, reinterpret_cast<TOKEN_USER*>(user.data())->User.Sid) != FALSE;
+    return is_owner_only_dacl(sd, dacl, p);
 #else
     struct stat st{};
     if (::stat(p.c_str(), &st) != 0) throw_os_error("stat", p, last_os_error());
@@ -547,12 +833,16 @@ bool is_owner_only(const std::filesystem::path& p) {
 #endif
 }
 
+#ifdef NOCTURNE_FILE_IO_TESTING
+void testing::set_file_system_quirks(const testing::FileSystemQuirks& quirks) noexcept { g_quirks = quirks; }
+#endif
+
 void write_key_pair(const std::filesystem::path& pk_path, BytesView pk,
                     const std::filesystem::path& sk_path, BytesView sk) {
     // Both files are complete on disk before either target changes: a
     // failure up to here leaves an old pair as it was (Review CLI-7).
-    StagedFile secret{sk_path, Access::OwnerOnly, sk};
-    StagedFile pub{pk_path, Access::Default, pk};
+    StagedFile secret{sk_path, FileAccess::OwnerOnly, sk};
+    StagedFile pub{pk_path, FileAccess::Default, pk};
     secret.commit();
     try {
         pub.commit();

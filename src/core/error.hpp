@@ -9,11 +9,11 @@
 /// `sodium_init`, std::bad_alloc, missing file at I/O time. This split
 /// makes stack-unwinding cost optional on the hot path, lets callers
 /// compose with monadic combinators, and gives every failure a stable
-/// machine-readable identifier suitable for audit log / SIEM enrichment.
+/// machine-readable identifier for scripts and log consumers.
 ///
-/// **Wire identifiers.** ErrorCode values are part of the audit-log /
-/// SIEM contract once they appear in logs. Existing entries MUST NOT be
-/// renumbered. New entries are appended at the end of their category.
+/// **Stable identifiers.** ErrorCode values are stable once they appear
+/// in logs or scripts. Existing entries MUST NOT be renumbered. New
+/// entries are appended at the end of their category.
 ///
 /// @version 1.0.0
 /// @copyright Patent-pending hybrid PQC KEM — Nocturne-KX™.
@@ -66,6 +66,9 @@ enum class ErrorCode : std::uint16_t {
     SignatureKeySizeMismatch    = 303,  ///< pk/sk length doesn't match algorithm.
     SignatureKeygenFailed       = 304,  ///< Backend keypair generation failed.
     SignerBindingMismatch       = 305,  ///< Packet not bound to the pinned signer, or signer pk ≠ signing key.
+    SenderPolicyInvalid         = 306,  ///< Decrypt options unusable: no pinned signer under the default policy, or a pin with AllowAnonymous.
+    SignatureUnverifiable       = 307,  ///< A signature is present that cannot be verified (a PQC signature without a pinned verifier).
+    UnexpectedSigner            = 308,  ///< Valid Ed25519 signature by the key the packet is bound to, which is not the pinned one; its other signatures check out too.
 
     // --- KEM ----------------------------------------------------------
     KemEncapsulateFailed        = 400,
@@ -140,6 +143,9 @@ enum class ErrorCode : std::uint16_t {
         case ErrorCode::SignatureKeySizeMismatch:    return "SignatureKeySizeMismatch";
         case ErrorCode::SignatureKeygenFailed:       return "SignatureKeygenFailed";
         case ErrorCode::SignerBindingMismatch:       return "SignerBindingMismatch";
+        case ErrorCode::SenderPolicyInvalid:         return "SenderPolicyInvalid";
+        case ErrorCode::SignatureUnverifiable:       return "SignatureUnverifiable";
+        case ErrorCode::UnexpectedSigner:            return "UnexpectedSigner";
         case ErrorCode::KemEncapsulateFailed:        return "KemEncapsulateFailed";
         case ErrorCode::KemDecapsulateFailed:        return "KemDecapsulateFailed";
         case ErrorCode::KemKeygenFailed:             return "KemKeygenFailed";

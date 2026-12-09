@@ -22,7 +22,7 @@ const fields: Field[] = [
   { name: 'eph_pk',    size: '32 B', description: 'X25519 ephemeral public key. Zeroed when HAS_PQC_KEM is set.', group: 'header' },
   { name: 'nonce',     size: '24 B', description: 'XChaCha20-Poly1305 nonce, random for every packet.', group: 'header' },
   { name: 'counter',   size: '8 B',  description: 'The sender\'s replay-DB counter + 1, or a random value when the sender has no replay DB. A receiver with --replay-db rejects values at or below the last one it accepted from that signer.', group: 'header' },
-  { name: 'ratchet_pk', size: '32 B', description: 'Optional second ephemeral key (--ratchet, HAS_RATCHET). Its DH is with the receiver\'s long-term key, so it adds no forward secrecy.', optional: true, group: 'header' },
+  { name: 'ratchet_pk', size: '32 B', description: 'Optional second ephemeral key (HAS_RATCHET, from the removed --ratchet; decrypt still reads it). Its DH is with the receiver\'s long-term key, so it adds no forward secrecy.', optional: true, group: 'header' },
   { name: 'signer_ed25519_pk', size: '32 B', description: 'Ed25519 signer public key (HAS_SIGNER_ED). Covered by the AEAD and by every signature, so the packet is tied to its signer.', optional: true, group: 'header' },
   { name: 'signer_pqc_id', size: '32 B', description: 'BLAKE2b key id of the PQC signer (HAS_SIGNER_PQC), bound the same way.', optional: true, group: 'header' },
   { name: 'kem_type',  size: '1 B',  description: 'KEMType byte: HYBRID_X25519_MLKEM1024 (1) or PURE_MLKEM1024 (2).', optional: true, group: 'kem' },

@@ -42,8 +42,7 @@ needs both; a hybrid signature is valid only if both halves verify.
 
 [Signature modes →](./signatures)
 
-Wire IDs are stable; never renumber. The numbers are part of the
-audit / SIEM contract.
+Wire IDs are stable; never renumber them: packets carry them.
 
 ## Why hybrid is recommended
 
@@ -60,9 +59,12 @@ audit / SIEM contract.
 
 A hybrid signature does not help classical-only verifiers: its Ed25519
 half travels in the PQC signature block, so a receiver that pins only
-`--expect-signer` rejects the packet with `SignatureMissing`. To serve
-both kinds of receiver, sign with `--sign-hsm-uri` (classical block)
-*and* `--pqc-sig-type hybrid`.
+`--expect-signer` rejects the packet with `SignatureMissing`. Adding a
+classical block (`--sign-hsm-uri`) does not help either: every signature
+in a packet must verify, and that receiver cannot verify the PQC block
+(`SignatureUnverifiable`). A receiver pins every signer the packet
+carries, so serve classical-only receivers with classically signed
+packets.
 
 ## Why ML-KEM-1024 and ML-DSA-87 specifically
 

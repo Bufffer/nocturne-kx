@@ -504,6 +504,10 @@ if(BUILD_TESTS)
             ${SODIUM_INCLUDE_DIRS}
             ${CMAKE_CURRENT_SOURCE_DIR}/src
         )
+        # Compiles the switches of src/core/file_io_testing.hpp into this
+        # target's copy of file_io.cpp, so StagedFile can be run as on FAT,
+        # exFAT or an SMB share. No other target has them.
+        target_compile_definitions(cli-secrets-test PRIVATE NOCTURNE_FILE_IO_TESTING)
         add_test(NAME cli-secrets-test COMMAND cli-secrets-test)
 
         # Protocol integration tests
@@ -552,9 +556,11 @@ if(BUILD_TESTS)
         add_test(NAME handshake-test COMMAND handshake-test)
 
         # Packet v4 header authentication + replay-DB semantics, exercised
-        # through the production encrypt/decrypt entry points.
+        # through the production encrypt/decrypt entry points, and the stored
+        # golden packets that decrypt must keep reading.
         add_executable(packet-security-test
             tests/protocol/test_packet_security.cpp
+            tests/protocol/test_packet_golden.cpp
             src/core/side_channel.cpp
             src/core/file_io.cpp
             src/protocol/packet.cpp

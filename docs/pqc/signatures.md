@@ -10,11 +10,14 @@ A Nocturne packet can carry:
 - A **classical** Ed25519 detached signature (`FLAG_HAS_SIG`, fixed 64 B).
 - A **post-quantum** variable-length signature (`FLAG_HAS_PQC_SIG`).
 
-The two are *orthogonal*. Set both (`--sign-hsm-uri` and
-`--pqc-sig-type`) for a packet that a receiver pinning only
-`--expect-signer` still accepts: that receiver checks the classical
-block, and a PQC block alone (even an Ed25519 or hybrid one) gives it
-`SignatureMissing`.
+The two are *orthogonal*, but a receiver must verify every signature a
+packet carries (NKX-AUD-006): it pins `--expect-signer` for the classical
+block and `--expect-pqc-signer` for the PQC block. The packet carries
+only the PQC signer's key id, so a receiver that pins only
+`--expect-signer` cannot check a PQC block and rejects the packet with
+`SignatureUnverifiable`; a PQC block alone (even an Ed25519 or hybrid
+one) gives such a receiver `SignatureMissing`. An unpinned classical
+block is checked against the signer key bound in the packet.
 
 ## Choosing
 
@@ -89,8 +92,10 @@ what stops a second trusted signer from re-signing a packet as their own.
 
 | Error                       | Cause |
 |-----------------------------|-------|
-| `SignatureMissing`          | `--expect-signer` or `--expect-pqc-signer` was set but the packet didn't carry the corresponding flag. |
-| `SignatureVerifyFailed`     | Signature failed to verify against the pinned PK. |
+| `SignatureMissing`          | `--expect-signer` or `--expect-pqc-signer` was set but the packet didn't carry the corresponding flag, or the packet is bound to a signer whose signature was removed. |
+| `SignatureUnverifiable`     | The packet carries a PQC signature and the receiver did not pin `--expect-pqc-signer`. |
+| `SignatureVerifyFailed`     | Signature failed to verify against the pinned PK (and, for `--expect-signer`, against the key bound in the packet, or it did but the packet's PQC signature does not check out). Under `--expect-pqc-signer` this includes a valid signature by another PQC key: the packet carries only that key's id, so it cannot be told from a forged one. |
+| `UnexpectedSigner`          | `--expect-signer` only: the Ed25519 signature is valid, but by the key bound in the packet, not by the pinned one, and the packet's PQC signature, if any, verifies under `--expect-pqc-signer`. A PQC signature damaged, stripped or added on the way, or one that cannot be verified, gives `SignatureVerifyFailed` instead. The message names both keys by fingerprint. |
 | `SignatureTypeMismatch`     | Pinned signer expects one SigType; packet carries another. |
 | `SignerBindingMismatch`     | The signature is valid, but the packet is bound (inside the AEAD) to a different signer, e.g. another trusted party re-signed someone else's packet; or, at encrypt, the signer's public key does not match its signing key. |
 | `SignatureKeygenFailed`     | The PQ signer backend threw while signing (bad secret key, scheme not compiled in); the sign path reuses this code. |

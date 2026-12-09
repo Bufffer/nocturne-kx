@@ -65,6 +65,7 @@ export default defineConfig({
           items: [
             { text: 'Quickstart', link: '/guide/quickstart' },
             { text: 'Threat model', link: '/guide/threat-model' },
+            { text: 'Migration guide', link: '/guide/migration' },
             { text: 'Architecture', link: '/architecture' }
           ]
         },

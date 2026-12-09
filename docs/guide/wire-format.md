@@ -17,7 +17,7 @@ without re-parsing the rest.
 | Bit  | Constant            | Meaning                                          |
 |------|---------------------|--------------------------------------------------|
 | 0x01 | `FLAG_HAS_SIG`      | Detached Ed25519 signature at the tail.          |
-| 0x02 | `FLAG_HAS_RATCHET`  | `ratchet_pk` present (`--ratchet`). Its DH is with the receiver's long-term key: no forward secrecy. |
+| 0x02 | `FLAG_HAS_RATCHET`  | `ratchet_pk` present (the removed `--ratchet`). Its DH is with the receiver's long-term key: no forward secrecy. `encrypt` no longer sets it; `decrypt` still reads it until the next packet version. |
 | 0x04 | `FLAG_HAS_PQC_KEM`  | `eph_pk` is zeroed; KEM block present after head.|
 | 0x08 | `FLAG_HAS_PQC_SIG`  | Variable-length PQ signature block, before the Ed25519 signature. |
 | 0x10 | `FLAG_HAS_SIGNER_ED`  | 32-byte Ed25519 signer public key (signer binding). |
@@ -50,8 +50,14 @@ never reorder bytes inside a primitive).
 - **Signature(s) authenticate:** the whole packet serialised with the
   signature flags cleared and the signature fields removed. Both
   signers sign that same region, so adding or dropping one signature
-  does not invalidate the other. A receiver checks only the signatures
-  it pins; unsigned packets authenticate nobody.
+  does not invalidate the other's bytes. `decrypt` still rejects such a
+  packet: every signature must verify (against its pin, or, for an
+  unpinned Ed25519 signature, against the bound key; a PQC signature
+  needs its pin) and must match a signer binding, and every binding,
+  which the AEAD covers, must keep its signature. So a dropped signature
+  leaves its binding behind and is detected. Unsigned packets
+  authenticate nobody; `decrypt` accepts them only with
+  `--allow-unauthenticated`.
 
 ## Maximum sizes
 

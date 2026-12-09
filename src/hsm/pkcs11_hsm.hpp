@@ -315,7 +315,7 @@ private:
     std::string key_label_;              // Guarded by key_cache_.mutex once constructed.
     std::atomic<bool> initialized_{false};
     std::atomic<bool> authenticated_{false};
-    bool require_fips_ = true;           // Reported by get_status() only; never enforced.
+    bool require_fips_ = false;          // Reported by get_status() only; never enforced.
 
     // Cryptoki state belongs to the process, not to one PKCS11HSM. Each
     // module counts its users process-wide; C_Finalize runs when the last one
@@ -732,13 +732,13 @@ public:
      *        slot: PKCS#11 v2.40 has no standard token flag that reports
      *        FIPS 140 validation or an approved mode, so this class cannot
      *        check one (NKX-AUD-023). Confirm a token's FIPS mode with the
-     *        vendor's tools. Defaults to true, so get_status() reports
-     *        fips_mode = true for any token unless the caller passes false.
+     *        vendor's tools. Defaults to false, so get_status() reports
+     *        fips_mode = true only when the caller asserts it.
      */
     PKCS11HSM(const std::string& library_path,
              const std::string& token_label,
              const std::string& key_label,
-             bool require_fips = true)
+             bool require_fips = false)
         : token_label_(token_label),
           key_label_(key_label),
           require_fips_(require_fips) {

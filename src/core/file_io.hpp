@@ -18,9 +18,10 @@
 /// @par Exception safety
 ///   Every helper throws @ref IOError on failure. @ref write_all and
 ///   @ref write_all_raw truncate the target in place, so a failure part-way
-///   through can leave it partly written. @ref write_secret_file is atomic:
-///   the target is either left untouched or fully replaced, and
-///   @ref write_key_pair writes both files before replacing either.
+///   through can leave it partly written. @ref write_secret_file and
+///   @ref StagedFile are atomic: the target is either left untouched or
+///   fully replaced, and @ref write_key_pair writes both files before
+///   replacing either.
 
 #pragma once
 
@@ -32,6 +33,155 @@
 #include <filesystem>
 
 namespace nocturne {
+
+/// @brief Who may open a file that @ref StagedFile creates.
+enum class FileAccess : std::uint8_t {
+    /// POSIX mode 0600 (the umask can only narrow it); on Windows a
+    /// protected DACL that grants the current user alone, nothing inherited.
+    /// A file system that does not keep it is refused (see @ref StagedFile).
+    OwnerOnly,
+    /// 0666 minus the umask; on Windows the directory's inherited ACL.
+    Default,
+};
+
+/// @brief A target that no rename can replace with a file (NC-10): a
+///        directory, a device, a pipe or anything else that is not a
+///        regular file. A caller that names one can never succeed, so
+///        `decrypt` reports it as a usage error.
+class UnusableTargetError : public IOError {
+  public:
+    explicit UnusableTargetError(const std::string& m) : IOError{m} {}
+};
+
+/// @brief Refuse a target that a rename can never replace with a regular
+///        file (NC-10).
+///
+/// Throws @ref UnusableTargetError when @p target exists and is a
+/// directory, a device, a FIFO, a socket or anything else but a regular
+/// file.
+///   - POSIX: a symlink is followed for this check, so one that points at a
+///     device (`/dev/null`, `/dev/stdout`) is refused; one that points at a
+///     regular file, or at nothing, is fine (the rename replaces the link
+///     itself). A file that is the process' standard input, output or
+///     error is refused too: `/dev/stdout` resolves to it when standard
+///     output is redirected to a file.
+///   - Windows: the reserved device names (`CON`, `NUL`, `PRN`, `AUX`,
+///     `COM1`, `LPT1`, ..., as Win32 resolves them, also where no such
+///     device exists) and names with an alternate data stream
+///     (`file:stream`, also in the device namespace:
+///     `\\.\C:\dir\file:stream`) are refused. A link is judged as itself,
+///     as the rename replaces it.
+/// A missing target, or a missing directory, is not an error here.
+/// @par Exception safety: Throws @ref UnusableTargetError as above, and
+///      @ref IOError when @p target cannot be inspected. Nothing on disk
+///      changes.
+void check_replaceable_target(const std::filesystem::path& target);
+
+/// @brief A file written in full next to its target and renamed over the
+///        target only by @ref commit() (NKX-AUD-017, NC-10).
+///
+/// The constructor creates a new sibling file, `<target>.tmp-<16 hex
+/// digits>` in the same directory, exclusively: `O_CREAT | O_EXCL` on
+/// POSIX, which also refuses a symlink of that name, and `CREATE_NEW` on
+/// Windows with any reparse point of that name opened as itself. So it
+/// never opens, follows or writes through a file or link planted under that
+/// name. With @ref FileAccess::OwnerOnly the file is owner-only from the
+/// moment it exists, and before a byte is written its permissions are read
+/// back from the file system (on POSIX the group and other bits of the
+/// mode, on Windows the DACL): if they are not owner-only, because the file
+/// system keeps none (FAT, exFAT, a vfat or CIFS mount with a fixed mode)
+/// or did not keep them, the constructor throws. On POSIX the owner is not
+/// checked, so a file system that keeps the mode but lets other users act
+/// as the owner passes (see @ref write_secret_file). It then writes all of
+/// @p data, flushes it to stable storage (`fsync`, `FlushFileBuffers`) and
+/// checks the close. Until @ref commit() the target is not touched.
+///
+/// @ref commit() renames the file over the target: an existing file or
+/// symlink there is replaced, never written through, and keeps none of its
+/// permissions. On Windows the rename is written through (as with
+/// `MOVEFILE_WRITE_THROUGH`). Where the volume reports POSIX rename
+/// semantics (`FILE_SUPPORTS_POSIX_UNLINK_RENAME`, as local NTFS does on
+/// current Windows) it replaces a target that others hold open, as long as
+/// they let it be deleted (`FILE_SHARE_DELETE`). On any other volume (FAT,
+/// exFAT, SMB shares) it is the classic rename, `MoveFileEx`, which cannot
+/// replace a file that is open at all. On POSIX the directory is synced
+/// after the rename, best effort (see @ref write_secret_file).
+///
+/// A caller that must not fail after a step of its own between staging and
+/// commit(), such as decrypt recording the replay counter, calls
+/// @ref prepare_commit() before that step.
+///
+/// A StagedFile destroyed without a successful commit removes its temporary
+/// file. That removal is best effort: one that fails is not reported, and a
+/// crash leaves the temporary file behind.
+///
+/// Not copyable or movable; use it as a local.
+/// @par Exception safety: The constructor, @ref prepare_commit() and
+///      @ref commit() throw @ref IOError. The target is then unchanged and
+///      the temporary file is removed (when the object goes out of scope,
+///      for the member functions).
+class StagedFile {
+  public:
+    StagedFile(std::filesystem::path target, FileAccess access, BytesView data);
+    ~StagedFile();
+
+    StagedFile(const StagedFile&)            = delete;
+    StagedFile& operator=(const StagedFile&) = delete;
+    StagedFile(StagedFile&&)                 = delete;
+    StagedFile& operator=(StagedFile&&)      = delete;
+
+    /// @brief Check that @ref commit() can replace the target, and keep it
+    ///        so until commit() has run (NC-10).
+    ///
+    /// Throws, changing nothing, for what would make the rename fail:
+    ///   - anything @ref check_replaceable_target refuses
+    ///     (@ref UnusableTargetError);
+    ///   - Windows: a target with the read-only attribute; on a volume with
+    ///     POSIX rename semantics a target that a program holds open without
+    ///     `FILE_SHARE_DELETE`, and on any other volume (FAT, exFAT, SMB
+    ///     shares) a target that a program holds open to read, write or
+    ///     delete it, whatever it shares (a handle open only for the
+    ///     target's attributes is not detected; see What remains). An
+    ///     existing target is then held open with DELETE access until
+    ///     commit(): sharing everything on a POSIX-rename volume, so no
+    ///     program can open it without `FILE_SHARE_DELETE` in between, and
+    ///     exclusively on any other volume, so no program can open it to
+    ///     read, write or delete it until commit() releases it just before
+    ///     the rename;
+    ///   - POSIX: a directory that refuses new entries, and a target in a
+    ///     sticky directory (such as /tmp) that belongs to another user
+    ///     while the directory is not ours either.
+    ///
+    /// What remains: a change by another program after this returns (it
+    /// sets the read-only attribute, changes permissions, or creates the
+    /// target and holds it open). On Windows: a program running from the
+    /// target (its image cannot be replaced); on a volume without POSIX
+    /// rename semantics, a program that opens the target in the instant
+    /// between its release and the rename, or that holds it open for its
+    /// attributes only (such a handle does not conflict with the hold, but
+    /// stops the classic rename); and a volume that reports POSIX rename
+    /// semantics but refuses that rename, where commit() falls back to the
+    /// classic rename with the target held only as on a POSIX-rename
+    /// volume. On POSIX, not checked: a target or directory with the
+    /// immutable or append-only flag (`chflags uchg`, `chattr +i` or `+a`)
+    /// and a target that is a mount point (a single-file bind mount, as in
+    /// a container).
+    void prepare_commit();
+
+    /// @brief Replace the target with the staged file. Call it once.
+    void commit();
+
+  private:
+    void release_target() noexcept;
+
+    std::filesystem::path target_;
+    std::filesystem::path tmp_;
+    bool                  staged_ = false;  ///< tmp_ is ours and not renamed yet.
+#ifdef _WIN32
+    void* held_target_  = nullptr;  ///< The target's HANDLE from prepare_commit(), or null.
+    bool  posix_rename_ = false;    ///< The volume renames with POSIX semantics (set when staged).
+#endif
+};
 
 /// The most the one-argument @ref read_all reads (64 MiB). Callers that
 /// know their input's size pass their own, tighter cap.
@@ -107,10 +257,19 @@ void write_all_raw(const std::filesystem::path& p,
 /// best effort: the file is already in place when it runs, so a file system
 /// that refuses it is not reported as an error.
 ///
-/// What is not enforced: file systems without permissions or ACLs (FAT,
-/// exFAT, some network shares) ignore both. root, administrators and
-/// processes holding the backup privilege can still read the file. The
-/// containing directory is used as it is.
+/// A file system that does not keep these permissions (FAT, exFAT, a vfat
+/// or CIFS mount with a fixed mode, a share that drops or maps the DACL) is
+/// refused before anything is written, as @ref StagedFile describes.
+///
+/// What is not enforced: on POSIX, an inheritable ACL that grants others
+/// access in spite of mode 0600 (macOS, NFSv4) is not detected, and neither
+/// is shared ownership: only the group and other bits of the mode are read
+/// back, so a file system that keeps the mode but lets other users act as
+/// the owner (a macOS volume with ownership ignored, an NFS export that
+/// maps every user to one account) passes, and those users can read the
+/// file (neither case was tested). root, administrators and processes
+/// holding the backup privilege can still read the file. The containing
+/// directory is used as it is.
 /// @par Exception safety: Strong. Throws @ref IOError; on failure @p p is
 ///                        unchanged and the temporary file is removed.
 void write_secret_file(const std::filesystem::path& p, BytesView data);

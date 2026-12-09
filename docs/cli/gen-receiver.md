@@ -53,8 +53,10 @@ nocturne-kx gen-receiver ./keys --kem mlkem
   current user. Both files are written to temporary files first and only
   then renamed into place, replacing any older pair, so a failure while
   writing (a full disk, a directory that refuses new files) leaves the old
-  pair as it was. File systems without permissions (FAT, exFAT, some
-  network shares) cannot enforce either. `security-check`, run in the key
+  pair as it was. A file system that does not keep these permissions
+  (FAT, exFAT, a vfat or CIFS mount with a fixed mode, a share that does
+  not keep the ACL) is refused before anything is written, and the old
+  pair stays as it was. `security-check`, run in the key
   directory, warns about a secret key file that is not owner-only (on
   Windows it reads the file's ACL).
 - Generate the keypair on the eventual receiver box and never transfer

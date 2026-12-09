@@ -213,10 +213,12 @@ jobs:
 
         echo "Encrypted file size: $(stat -c%s encrypted.bin) bytes"
 
-        # Decrypt
+        # Decrypt. The packet is unsigned, so anonymous senders must be
+        # allowed explicitly (decrypt requires a pinned signer otherwise).
         "$BINARY" decrypt \
           --rx-pk test-keys/receiver_x25519_pk.bin \
           --rx-sk test-keys/receiver_x25519_sk.bin \
+          --allow-unauthenticated \
           --in encrypted.bin \
           --out decrypted.txt
 
@@ -329,13 +331,30 @@ jobs:
 
         # Replay tracking without a pinned signer must fail closed
         set +e
-        UNAUTH_OUTPUT=$("$BINARY" decrypt           --rx-pk test-keys/receiver_x25519_pk.bin           --rx-sk test-keys/receiver_x25519_sk.bin           --replay-db replay-test/rx.db           --mac-key replay-test/mac.key           --in replay-encrypted.bin           --out replay-decrypted3.txt 2>&1)
+        UNAUTH_OUTPUT=$("$BINARY" decrypt           --rx-pk test-keys/receiver_x25519_pk.bin           --rx-sk test-keys/receiver_x25519_sk.bin           --allow-unauthenticated           --replay-db replay-test/rx.db           --mac-key replay-test/mac.key           --in replay-encrypted.bin           --out replay-decrypted3.txt 2>&1)
         UNAUTH_EXIT=$?
         set -e
-        if [ $UNAUTH_EXIT -ne 0 ] && echo "$UNAUTH_OUTPUT" | grep -q "ReplaySenderUnauthenticated"; then
+        if [ $UNAUTH_EXIT -ne 0 ] && echo "$UNAUTH_OUTPUT" | grep -q "needs an authenticated sender" \
+           && [ ! -e replay-decrypted3.txt ]; then
           echo "✅ Unauthenticated replay tracking refused"
         else
           echo "❌ Unauthenticated replay tracking was not refused (exit=$UNAUTH_EXIT)"
+          echo "Output: $UNAUTH_OUTPUT"
+          exit 1
+        fi
+
+        # Without a pinned signer and without --allow-unauthenticated,
+        # decrypt refuses to run and writes nothing (NKX-AUD-006).
+        set +e
+        NOPIN_OUTPUT=$("$BINARY" decrypt           --rx-pk test-keys/receiver_x25519_pk.bin           --rx-sk test-keys/receiver_x25519_sk.bin           --in replay-encrypted.bin           --out replay-decrypted4.txt 2>&1)
+        NOPIN_EXIT=$?
+        set -e
+        if [ $NOPIN_EXIT -ne 0 ] && echo "$NOPIN_OUTPUT" | grep -q "requires an authenticated sender" \
+           && [ ! -e replay-decrypted4.txt ]; then
+          echo "✅ Decrypt without a pinned signer refused"
+        else
+          echo "❌ Decrypt without a pinned signer was not refused (exit=$NOPIN_EXIT)"
+          echo "Output: $NOPIN_OUTPUT"
           exit 1
         fi
 
@@ -480,7 +499,7 @@ jobs:
         # The received packet must decrypt back to the original plaintext
         cmp packet.bin received.bin
         ../"$BINARY" decrypt --rx-pk keys/receiver_hybrid_pk.bin \
-          --rx-sk keys/receiver_hybrid_sk.bin \
+          --rx-sk keys/receiver_hybrid_sk.bin --allow-unauthenticated \
           --in received.bin --out roundtrip.txt
         cmp plain.txt roundtrip.txt
         echo "✅ TLS transport carried a hybrid PQC packet end-to-end"

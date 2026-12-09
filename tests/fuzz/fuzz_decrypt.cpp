@@ -4,11 +4,12 @@
 ///
 /// The first input byte is a selector:
 ///   bit 7 clear  Arbitrary bytes. The rest of the input goes to both
-///                decrypt_packet and decrypt_packet_kem. Bits 0-4 set the
+///                decrypt_packet and decrypt_packet_kem. Bits 0-5 set the
 ///                receiver options: pin the Ed25519 signer, pin a PQC
 ///                verifier (Ed25519 scheme), require rotation id >= 3, set a
-///                session id, and use the ML-KEM key instead of the hybrid
-///                one.
+///                session id, use the ML-KEM key instead of the hybrid one,
+///                and keep the default sender policy when nothing is pinned
+///                (otherwise anonymous senders are allowed).
 ///   bit 7 set    Tampering. Bits 0-2 pick one of the packets the harness
 ///                encrypts at start-up. The rest of the input is XORed onto
 ///                that packet, and any bytes past its end are appended. The
@@ -16,13 +17,21 @@
 /// Invariants:
 ///   - neither function throws: adversarial input must come back as a typed
 ///     Result error (see "Error contract" in messaging.hpp);
+///   - with nothing pinned and the default sender policy, every input is
+///     refused with SenderPolicyInvalid, before it is parsed (NKX-AUD-006);
 ///   - an untouched packet decrypts to its plaintext;
-///   - a tampered packet decrypts only if its signature-free part (header,
-///     KEM ciphertext, AAD and ciphertext) is unchanged, and it then yields
-///     the original plaintext. The signature blocks themselves may change:
-///     they lie outside the AEAD associated data, and each lies outside the
-///     region the other signs. A receiver that pins every signature in the
-///     packet must accept only the exact packet.
+///   - a decrypted packet reports exactly the pinned signers as its sender,
+///     or anonymous when nothing is pinned;
+///   - a tampered packet is never accepted (NC-12). The signature blocks lie
+///     outside the AEAD associated data, but every signature must verify
+///     and match a signer binding, and every binding (inside the AEAD
+///     associated data) must keep its signature, so no receiver accepts
+///     anything but the exact packet;
+///   - no input is reported as signed by another key (UnexpectedSigner).
+///     That needs a signature that verifies under a key other than the
+///     pinned one, and only the holder of a key can make one: the harness
+///     signs with one Ed25519 key, the one its receivers pin, so changing
+///     or forging the binding or the signature must give another error.
 /// The KEM packets exist only in PQC builds (ENABLE_PQC=ON).
 
 #include "fuzz_common.hpp"
@@ -53,23 +62,31 @@ namespace {
 
 namespace pqc = nocturne::pqc;
 using nocturne::Bytes;
+using nocturne::DecryptedPacket;
 using nocturne::DecryptOptions;
 using nocturne::EncryptOptions;
+using nocturne::ErrorCode;
 using nocturne::Result;
+using nocturne::SenderPolicy;
 using nocturne::fuzz::check;
 using nocturne::fuzz::fail;
 using nocturne::fuzz::Input;
 
 constexpr std::uint8_t kTamperMode = 0x80;
 
-/// Receiver options, selector bits 0-4.
+/// Receiver options, selector bits 0-5.
 enum Option : std::uint8_t {
     kPinSigner      = 0x01,
     kPinPqcVerifier = 0x02,
     kMinRotation    = 0x04,
     kSessionId      = 0x08,
     kMlKemKeys      = 0x10,
+    kDefaultPolicy  = 0x20,  ///< Without a pin: keep RequirePinned instead of AllowAnonymous.
 };
+
+[[nodiscard]] constexpr bool pins_a_signer(std::uint8_t options) noexcept {
+    return (options & (kPinSigner | kPinPqcVerifier)) != 0;
+}
 
 constexpr std::uint32_t    kRotationFloor = 3;
 constexpr std::string_view kSession       = "fuzz-session";
@@ -118,7 +135,6 @@ std::optional<Bytes> signature_free_part(const Bytes& wire) {
 struct Sealed {
     bool         kem;      ///< Decrypt with decrypt_packet_kem.
     std::uint8_t options;  ///< Option bits of the intended receiver.
-    bool         strict;   ///< That receiver pins every signature the packet carries.
     Bytes        wire;
     Bytes        signature_free;
 };
@@ -156,7 +172,7 @@ class Fixture {
     [[nodiscard]] const Bytes&               plaintext() const noexcept { return plaintext_; }
     [[nodiscard]] const std::vector<Sealed>& packets() const noexcept { return packets_; }
 
-    [[nodiscard]] Result<Bytes> decrypt_x25519(const Bytes& wire, std::uint8_t options) const noexcept {
+    [[nodiscard]] Result<DecryptedPacket> decrypt_x25519(const Bytes& wire, std::uint8_t options) const noexcept {
         try {
             return nocturne::decrypt_packet(rx_.pk, rx_.sk.bytes(), wire, decrypt_options(options));
         } catch (...) {
@@ -164,7 +180,7 @@ class Fixture {
         }
     }
 
-    [[nodiscard]] Result<Bytes> decrypt_kem(const Bytes& wire, std::uint8_t options) const noexcept {
+    [[nodiscard]] Result<DecryptedPacket> decrypt_kem(const Bytes& wire, std::uint8_t options) const noexcept {
         // Non-PQC builds have no KEM keys; decrypt_packet_kem must still
         // refuse every KEM type cleanly.
         static const std::vector<std::uint8_t> kNoKey;
@@ -178,11 +194,24 @@ class Fixture {
         }
     }
 
+    /// Whether @p d reports exactly the signers @p options pins (none: anonymous).
+    [[nodiscard]] bool reports_pinned_sender(const DecryptedPacket& d, std::uint8_t options) const {
+        const bool ed  = (options & kPinSigner) != 0;
+        const bool pqc = (options & kPinPqcVerifier) != 0;
+        return d.sender.ed25519_pk.has_value() == ed && d.sender.pqc.has_value() == pqc &&
+               (!ed || *d.sender.ed25519_pk == signer_.pk) &&
+               (!pqc || d.sender.pqc->key_id == nocturne::pqc_signer_id(pqc_verifier_.type,
+                                                                       pqc_verifier_.public_key));
+    }
+
   private:
     static Bytes as_bytes(std::string_view s) { return Bytes(s.begin(), s.end()); }
 
     [[nodiscard]] DecryptOptions decrypt_options(std::uint8_t options) const {
         DecryptOptions o;
+        if (!pins_a_signer(options) && (options & kDefaultPolicy) == 0) {
+            o.sender_policy = SenderPolicy::AllowAnonymous;
+        }
         if ((options & kPinSigner) != 0) {
             o.expected_signer_ed25519_pk = signer_.pk;
         }
@@ -207,24 +236,33 @@ class Fixture {
                                              Bytes(signer_.pk.begin(), signer_.pk.end())};
         // secret_key is a SecretBytes: it wipes itself.
 
-        // Unsigned X25519 packet; a receiver with default options.
-        add(false, 0, false, nocturne::encrypt_packet(rx_.pk, plaintext_));
+        // Unsigned X25519 packet; a receiver that allows anonymous senders.
+        add(false, 0, nocturne::encrypt_packet(rx_.pk, plaintext_));
 
         // Every X25519 option at once: ratchet, rotation id, AAD, Ed25519 and
         // PQC-path signatures with their bindings, session id. Its receiver
-        // pins both signers, so any change at all must be refused.
+        // pins both signers.
         EncryptOptions all;
         all.aad         = as_bytes("fuzz-aad");
         all.rotation_id = kRotationFloor + 2;
+        // use_ratchet is deprecated (NKX-AUD-007) but honored until the
+        // next packet version, so the fuzzer still covers its packets.
+#if defined(__GNUC__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+#endif
         all.use_ratchet = true;
+#if defined(__GNUC__)
+#pragma GCC diagnostic pop
+#endif
         all.signer      = &signer;
         all.session_id  = kSession;
         all.pqc_signer  = &pqc_signer;
-        add(false, kPinSigner | kPinPqcVerifier | kMinRotation | kSessionId, true,
+        add(false, kPinSigner | kPinPqcVerifier | kMinRotation | kSessionId,
             nocturne::encrypt_packet(rx_.pk, plaintext_, all));
 
         if (hybrid_ && mlkem_) {
-            add(true, 0, false,
+            add(true, 0,
                 nocturne::encrypt_packet_kem(pqc::KEMType::HYBRID_X25519_MLKEM1024,
                                              hybrid_->public_key, plaintext_));
 
@@ -233,19 +271,19 @@ class Fixture {
             signed_kem.rotation_id = kRotationFloor;
             signed_kem.signer      = &signer;
             signed_kem.session_id  = kSession;
-            add(true, kPinSigner | kMinRotation | kSessionId | kMlKemKeys, false,
+            add(true, kPinSigner | kMinRotation | kSessionId | kMlKemKeys,
                 nocturne::encrypt_packet_kem(pqc::KEMType::PURE_MLKEM1024, mlkem_->public_key,
                                              plaintext_, signed_kem));
         }
     }
 
-    void add(bool kem, std::uint8_t options, bool strict, Result<Bytes> wire) {
+    void add(bool kem, std::uint8_t options, Result<Bytes> wire) {
         if (!wire) {
             fail("harness: encrypting a reference packet failed", wire.error().message.c_str());
         }
         std::optional<Bytes> signature_free = signature_free_part(*wire);
         check(signature_free.has_value(), "harness: a reference packet does not parse");
-        packets_.push_back(Sealed{kem, options, strict, std::move(*wire), std::move(*signature_free)});
+        packets_.push_back(Sealed{kem, options, std::move(*wire), std::move(*signature_free)});
     }
 
     Bytes                            plaintext_;
@@ -262,6 +300,12 @@ const Fixture& fixture() {
     return f;
 }
 
+/// Whether @p r is an UnexpectedSigner error, which no input may produce
+/// here (see the invariants above).
+[[nodiscard]] bool names_another_signer(const Result<DecryptedPacket>& r) noexcept {
+    return !r && r.error().code == ErrorCode::UnexpectedSigner;
+}
+
 void check_tampered(const Fixture& fx, const Sealed& sealed, std::span<const std::uint8_t> mask) {
     Bytes wire = sealed.wire;
     if (mask.size() > wire.size()) {
@@ -271,8 +315,9 @@ void check_tampered(const Fixture& fx, const Sealed& sealed, std::span<const std
         wire[i] ^= mask[i];
     }
 
-    const Result<Bytes> plain = sealed.kem ? fx.decrypt_kem(wire, sealed.options)
-                                           : fx.decrypt_x25519(wire, sealed.options);
+    const Result<DecryptedPacket> plain = sealed.kem ? fx.decrypt_kem(wire, sealed.options)
+                                                     : fx.decrypt_x25519(wire, sealed.options);
+    check(!names_another_signer(plain), "a tampered packet was reported as signed by another key");
     const bool untouched = wire == sealed.wire;
     if (untouched && !plain) {
         fail("an untouched packet must decrypt", std::string{plain.error().name()}.c_str());
@@ -280,12 +325,12 @@ void check_tampered(const Fixture& fx, const Sealed& sealed, std::span<const std
     if (!plain) {
         return;
     }
-    check(*plain == fx.plaintext(), "a decrypted packet must yield the original plaintext");
+    check(plain->plaintext.bytes() == fx.plaintext(), "a decrypted packet must yield the original plaintext");
+    check(fx.reports_pinned_sender(*plain, sealed.options),
+          "a decrypted packet must report exactly the pinned signers as its sender");
     check(signature_free_part(wire) == sealed.signature_free,
           "a packet whose header, KEM ciphertext, AAD or ciphertext changed was decrypted");
-    if (sealed.strict) {
-        check(untouched, "a receiver pinning every signature accepted a modified packet");
-    }
+    check(untouched, "a modified packet was accepted: a signature or binding was changed, added or stripped");
 }
 
 Input prefixed(std::uint8_t selector, std::span<const std::uint8_t> body) {
@@ -320,8 +365,15 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
     const std::uint8_t selector = data[0];
     if ((selector & kTamperMode) == 0) {
         const Bytes packet(data + 1, data + size);
-        (void)fx.decrypt_x25519(packet, selector);
-        (void)fx.decrypt_kem(packet, selector);
+        const auto  x25519 = fx.decrypt_x25519(packet, selector);
+        const auto  kem    = fx.decrypt_kem(packet, selector);
+        check(!names_another_signer(x25519) && !names_another_signer(kem),
+              "an input was reported as signed by another key");
+        if (!pins_a_signer(selector) && (selector & kDefaultPolicy) != 0) {
+            check(!x25519 && x25519.error().code == ErrorCode::SenderPolicyInvalid &&
+                      !kem && kem.error().code == ErrorCode::SenderPolicyInvalid,
+                  "a receiver that pins nothing must refuse every input with SenderPolicyInvalid");
+        }
         return 0;
     }
     const auto& packets = fx.packets();
@@ -345,9 +397,10 @@ std::vector<Input> nocturne::fuzz::seeds() {
 
     const Bytes& unsigned_packet = packets.front().wire;
 
-    // By design an unsigned packet still decrypts after a signature block is
-    // added: the signature flags and blocks lie outside the AEAD's coverage.
-    // Set FLAG_HAS_PQC_SIG and append a 1-byte PQC signature (type 0, len 1).
+    // A signature block added to an unsigned packet passes the AEAD (the
+    // signature flags and blocks lie outside its coverage) but is refused:
+    // it has no signer binding (NC-12). Set FLAG_HAS_PQC_SIG and append a
+    // 1-byte PQC signature (type 0, len 1).
     Bytes add_signature(unsigned_packet.size(), 0x00);
     add_signature[1] = FLAG_HAS_PQC_SIG;
     for (const std::uint8_t b : {0x00, 0x01, 0x00, 0x00, 0x00, 0xAB}) {
@@ -377,6 +430,7 @@ std::vector<Input> nocturne::fuzz::seeds() {
     v3[0]    = 0x03;  // retired wire version
     seeds.push_back(prefixed(0, v3));
     seeds.push_back(prefixed(kPinSigner, unsigned_packet));  // signature required, none present
+    seeds.push_back(prefixed(kDefaultPolicy, unsigned_packet));  // nothing pinned: refused unparsed
 
     // decrypt_packet_kem's early rejects, which mutating a real packet seldom
     // reaches: the X25519 type flagged as KEM, an unknown type, and a hybrid

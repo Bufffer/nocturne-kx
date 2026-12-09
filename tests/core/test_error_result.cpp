@@ -53,6 +53,8 @@ TEST_CASE("ErrorCode names are stable and complete", "[foundation]") {
     REQUIRE(to_string_view(ErrorCode::AeadAuthFailed) == "AeadAuthFailed");
     REQUIRE(to_string_view(ErrorCode::PacketTruncated) == "PacketTruncated");
     REQUIRE(to_string_view(ErrorCode::SignatureVerifyFailed) == "SignatureVerifyFailed");
+    REQUIRE(to_string_view(ErrorCode::UnexpectedSigner) == "UnexpectedSigner");
+    REQUIRE(static_cast<std::uint16_t>(ErrorCode::UnexpectedSigner) == 308);  // appended, never renumbered
     REQUIRE(to_string_view(ErrorCode::KemDecapsulateFailed) == "KemDecapsulateFailed");
     REQUIRE(to_string_view(ErrorCode::ReplayDetected) == "ReplayDetected");
     REQUIRE(to_string_view(ErrorCode::RotationStale) == "RotationStale");
