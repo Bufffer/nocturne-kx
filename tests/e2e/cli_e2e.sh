@@ -595,8 +595,8 @@ expect_fail "decrypt to a directory fails" "directory" \
 pass "a decrypt whose output cannot be written fails and leaves nothing behind"
 
 # No rename can replace a device: a usage error before any file is read,
-# and nothing is created. Windows resolves CON in any directory to the
-# console; /dev/stdout links to whatever standard output is.
+# and nothing is created. Windows resolves a bare CON to the console;
+# /dev/stdout links to whatever standard output is.
 before="$(ls -A)"
 case "$(uname -s)" in
     MINGW*|MSYS*|CYGWIN*)
@@ -611,6 +611,26 @@ case "$(uname -s)" in
 esac
 [ "$(ls -A)" = "$before" ] || fail "a decrypt to a device created a file: $(ls -A | grep -vxF "$before")"
 pass "a device at --out is refused and nothing is created"
+
+# A stream of a file is refused up front too, also when it is named through
+# the device namespace (\\.\C:\dir\file:stream): staging used to create the
+# stream there, where whoever can read the file can read it.
+case "$(uname -s)" in
+    MINGW*|MSYS*|CYGWIN*)
+        printf 'base\n' >base.txt
+        cp base.txt base.orig
+        before="$(ls -A)"
+        for target in 'base.txt:s' "\\\\.\\$(cygpath -w "$PWD")\\base.txt:s"; do
+            expect_usage_error "decrypt to the stream $target is refused" \
+                "must be a regular file or a new name.*alternate data stream" \
+                dec_x25519 --expect-signer keys/sender_ed25519_pk.bin --in s1.bin --out "$target"
+        done
+        cmp -s base.orig base.txt || fail "a refused decrypt to a stream changed the file"
+        [ "$(ls -A)" = "$before" ] || fail "a decrypt to a stream created a file: $(ls -A | grep -vxF "$before")"
+        pass "a stream at --out is refused and nothing is created"
+        ;;
+    *) echo "  skip - alternate data streams are a Windows feature" ;;
+esac
 
 # ---------------------------------------------------------------- FileHSM passphrase
 # The passphrase reaches FileHSM in-process, never through the environment

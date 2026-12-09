@@ -486,18 +486,21 @@ void sync_parent_directory(const std::filesystem::path& target) noexcept {
 
 void check_replaceable_target(const std::filesystem::path& target) {
 #ifdef _WIN32
+    const std::wstring full = full_path_name(target);
     // Win32 turns a reserved name (CON, NUL, COM1, ...; once a directory is
     // in front, only NUL on Windows 11) into the device "\\.\NAME", whether
     // or not such a device exists. A path that names the device namespace
-    // itself is left to the checks below, and to staging, which cannot
-    // create a file there.
-    if (!in_device_namespace(target.native())) {
-        const std::wstring full = full_path_name(target);
-        if (full.starts_with(LR"(\\.\)")) throw_unusable(target, "is a reserved device name");
-        // "file:stream" names a stream of "file", which no rename replaces.
-        if (full.find(L':', full.find_last_of(L'\\') + 1) != std::wstring::npos) {
-            throw_unusable(target, "names an alternate data stream");
-        }
+    // itself ("\\.\C:\dir\file", "\\.\pipe\name") is judged below by what
+    // it opens.
+    if (!in_device_namespace(target.native()) && full.starts_with(LR"(\\.\)")) {
+        throw_unusable(target, "is a reserved device name");
+    }
+    // "file:stream" names a stream of "file", also in the device namespace
+    // ("\\.\C:\dir\file:stream"): no rename replaces it, and staging would
+    // create a stream there, which has the file's own ACL, not an owner-only
+    // one.
+    if (full.find(L':', full.find_last_of(L"\\/") + 1) != std::wstring::npos) {
+        throw_unusable(target, "names an alternate data stream");
     }
     // Opened for its attributes only, which no sharing mode refuses; a link
     // is judged as itself, as the rename replaces it.

@@ -67,8 +67,9 @@ class UnusableTargetError : public IOError {
 ///   - Windows: the reserved device names (`CON`, `NUL`, `PRN`, `AUX`,
 ///     `COM1`, `LPT1`, ..., as Win32 resolves them, also where no such
 ///     device exists) and names with an alternate data stream
-///     (`file:stream`) are refused. A link is judged as itself, as the
-///     rename replaces it.
+///     (`file:stream`, also in the device namespace:
+///     `\\.\C:\dir\file:stream`) are refused. A link is judged as itself,
+///     as the rename replaces it.
 /// A missing target, or a missing directory, is not an error here.
 /// @par Exception safety: Throws @ref UnusableTargetError as above, and
 ///      @ref IOError when @p target cannot be inspected. Nothing on disk

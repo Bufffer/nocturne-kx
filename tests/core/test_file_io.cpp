@@ -447,7 +447,43 @@ HANDLE open_shared(const fs::path& p, DWORD share) {
     return ::CreateFileW(p.c_str(), GENERIC_READ, share, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
 }
 
+/// The streams of @p p as NTFS lists them ("::$DATA" is the file's data).
+std::vector<std::wstring> stream_names(const fs::path& p) {
+    std::vector<std::wstring> names;
+    WIN32_FIND_STREAM_DATA    found{};
+    const HANDLE              h = ::FindFirstStreamW(p.c_str(), FindStreamInfoStandard, &found, 0);
+    if (h == INVALID_HANDLE_VALUE) return names;
+    do {
+        names.emplace_back(found.cStreamName);
+    } while (::FindNextStreamW(h, &found));
+    ::FindClose(h);
+    return names;
+}
+
 }  // namespace
+
+TEST_CASE("check_replaceable_target refuses a stream named through the device namespace",
+          "[file_io][staged]") {
+    // "\\.\C:\dir\file:stream" names a stream of an ordinary file. Staging
+    // used to create "file:stream.tmp-<hex>" there, a stream that has the
+    // file's own ACL instead of the owner-only one, so whoever could read
+    // the file could read the plaintext until the rename failed.
+    ScratchDir     dir;
+    const fs::path plain = dir.path() / "plain.txt";
+    write_plain_file(plain, Bytes{1});
+    const std::wstring device = LR"(\\.\)" + dir.path().wstring();
+    for (const std::wstring& name :
+         {device + LR"(\plain.txt:stream)", device + LR"(\missing.txt:stream)", device + L":stream"}) {
+        INFO(fs::path{name}.string());
+        CHECK_THROWS_AS(nocturne::check_replaceable_target(name), nocturne::UnusableTargetError);
+    }
+    CHECK(entries_of(dir.path()) == std::vector<std::string>{"plain.txt"});
+    CHECK(stream_names(plain) == std::vector<std::wstring>{L"::$DATA"});
+
+    // A file or a new name in the device namespace is still fine.
+    CHECK_NOTHROW(nocturne::check_replaceable_target(device + LR"(\plain.txt)"));
+    CHECK_NOTHROW(nocturne::check_replaceable_target(device + LR"(\new.txt)"));
+}
 
 TEST_CASE("StagedFile::prepare_commit refuses a read-only target, changing nothing",
           "[file_io][staged]") {
