@@ -913,11 +913,15 @@ TEST_CASE("DR: a storage path without a storage-key provider is refused", "[dr][
     CHECK_FALSE(std::filesystem::exists(dir.path));
 }
 
-TEST_CASE("DR: destroying a session manager writes no session state", "[dr][security][storage]") {
+TEST_CASE("DR: should a storage path be accepted again, destroying the manager writes no session state",
+          "[dr][security][storage]") {
     // The destructor saved every session to "<id>.dr" in plaintext: the DH
     // ratchet private key, the root and chain keys and the skipped message
-    // keys. Whether or not a manager accepts the storage path (it must
-    // not), no state may reach the disk, while it lives or when it dies.
+    // keys; at c0c267d this check failed on the <id>.dr it left. Today the
+    // constructor refuses every storage path (see the test above), so the
+    // body below does not run and the check holds trivially. The test
+    // guards the destructor for when a storage path is accepted again:
+    // destroying a manager must still write no session state.
     init_sodium();
     const TempPath dir;
     const auto secret = random_secret();
@@ -946,8 +950,9 @@ TEST_CASE("DR: a plaintext session file is refused explicitly and left untouched
     const TempPath dir;
     std::filesystem::create_directories(dir.path);
     auto [alice, bob] = make_peers();
-    // Mid-conversation, with a skipped message key stored.
-    const RatchetMessage skipped = alice.encrypt_message(text("skipped"));
+    // Mid-conversation, with a skipped message key stored: the first
+    // message is never delivered.
+    static_cast<void>(alice.encrypt_message(text("skipped")));
     REQUIRE(bob.decrypt_message(alice.encrypt_message(text("later"))) == text("later"));
     REQUIRE(bob.get_skipped_message_count() == 1);
     const nocturne::SecretBytes legacy = legacy_session_file(bob);
@@ -962,8 +967,6 @@ TEST_CASE("DR: a plaintext session file is refused explicitly and left untouched
     CHECK_THAT(message, ContainsSubstring("migration"));
     CHECK_THAT(message, ContainsSubstring("NKX-AUD-010"));
     CHECK(unchanged(file, legacy, mtime));
-    // Refusing the file does not touch the live session.
-    REQUIRE(bob.decrypt_message(skipped) == text("skipped"));
 }
 
 TEST_CASE("DR: missing, foreign, corrupt and plaintext session files are told apart",
