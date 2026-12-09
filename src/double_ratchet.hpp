@@ -964,8 +964,9 @@ public:
     /// for its attributes alone, and a regular file is then reopened
     /// through that handle for reading, without backup semantics: its ACL
     /// and the sharing modes of other handles decide, as for any other
-    /// reader, also for a caller with SeBackupPrivilege enabled. A file
-    /// that this process may not read, or that another handle may write or
+    /// reader, also for a caller with SeBackupPrivilege enabled (not yet
+    /// tested: no test has run with that privilege enabled). A file that
+    /// this process may not read, or that another handle may write or
     /// holds without sharing reading, is Unreadable, and while it is
     /// examined nobody can change it. Links in the directories above the
     /// file are followed. On POSIX, replacing such a directory takes write

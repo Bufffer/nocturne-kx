@@ -132,7 +132,8 @@ public:
         // sharing modes of other handles decide as for any other reader,
         // also for a caller with SeBackupPrivilege enabled (Cygwin enables
         // it in an elevated administrator's processes), whom backup
-        // semantics would let read a file its ACL denies it.
+        // semantics would let read a file its ACL denies it. Not yet
+        // tested: no test has run with that privilege enabled.
         // FILE_SHARE_READ alone: the open fails while another handle may
         // write the file or shares no reading, and while it is open nobody
         // can write, truncate, rename or delete the file, so its size and

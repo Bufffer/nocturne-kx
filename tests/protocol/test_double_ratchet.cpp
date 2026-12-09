@@ -1436,10 +1436,18 @@ TEST_CASE("DR: a session file that cannot be opened is reported unreadable", "[d
 TEST_CASE("DR: with SeBackupPrivilege enabled, the inspector reads no more than an ordinary reader",
           "[dr][security][storage]") {
     // Backup semantics let a process with SeBackupPrivilege enabled read a
-    // file past its ACL. On an elevated GitHub Windows runner, under an
-    // MSYS2 shell, the inspector so opened also read a file that another
-    // handle held without sharing. Without the privilege (no elevation)
-    // backup semantics change nothing, so this case cannot tell.
+    // file past its ACL. Observed on GitHub's build-windows job at 43acf21
+    // (run 48248826136), which runs ctest under an MSYS2 shell: while
+    // another handle held the file without sharing, the inspector of that
+    // commit, which opened the file for GENERIC_READ with backup
+    // semantics, returned PlaintextRefused instead of Unreadable. The
+    // working hypothesis, unproven: the test ran elevated with
+    // SeBackupPrivilege enabled, and backup semantics took that open past
+    // the sharing mode. The run logged neither the privilege state nor how
+    // the open got past. If the runner lets every reader past a handle
+    // that shares nothing, the ordinary-reader checks fail as well.
+    // Without the privilege (no elevation) backup semantics change
+    // nothing, so this case cannot tell.
     const BackupPrivilege backup;
     if (!backup.enabled()) {
         SKIP("this process cannot enable SeBackupPrivilege: its token does not hold it (not elevated)");
