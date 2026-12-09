@@ -504,6 +504,10 @@ if(BUILD_TESTS)
             ${SODIUM_INCLUDE_DIRS}
             ${CMAKE_CURRENT_SOURCE_DIR}/src
         )
+        # Compiles the switches of src/core/file_io_testing.hpp into this
+        # target's copy of file_io.cpp, so StagedFile can be run as on FAT,
+        # exFAT or an SMB share. No other target has them.
+        target_compile_definitions(cli-secrets-test PRIVATE NOCTURNE_FILE_IO_TESTING)
         add_test(NAME cli-secrets-test COMMAND cli-secrets-test)
 
         # Protocol integration tests

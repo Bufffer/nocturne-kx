@@ -38,6 +38,7 @@ namespace nocturne {
 enum class FileAccess : std::uint8_t {
     /// POSIX mode 0600 (the umask can only narrow it); on Windows a
     /// protected DACL that grants the current user alone, nothing inherited.
+    /// A file system that does not keep it is refused (see @ref StagedFile).
     OwnerOnly,
     /// 0666 minus the umask; on Windows the directory's inherited ACL.
     Default,
@@ -85,7 +86,11 @@ void check_replaceable_target(const std::filesystem::path& target);
 /// Windows with any reparse point of that name opened as itself. So it
 /// never opens, follows or writes through a file or link planted under that
 /// name. With @ref FileAccess::OwnerOnly the file is owner-only from the
-/// moment it exists. It then writes all of @p data, flushes it to stable
+/// moment it exists, and before a byte is written its permissions are read
+/// back from the file system (the mode on POSIX, the DACL on Windows): if
+/// they are not owner-only, because the file system keeps none (FAT,
+/// exFAT, a vfat or CIFS mount with a fixed mode) or did not keep them, the
+/// constructor throws. It then writes all of @p data, flushes it to stable
 /// storage (`fsync`, `FlushFileBuffers`) and checks the close. Until
 /// @ref commit() the target is not touched.
 ///
@@ -232,10 +237,14 @@ void write_all_raw(const std::filesystem::path& p,
 /// best effort: the file is already in place when it runs, so a file system
 /// that refuses it is not reported as an error.
 ///
-/// What is not enforced: file systems without permissions or ACLs (FAT,
-/// exFAT, some network shares) ignore both. root, administrators and
-/// processes holding the backup privilege can still read the file. The
-/// containing directory is used as it is.
+/// A file system that does not keep these permissions (FAT, exFAT, a vfat
+/// or CIFS mount with a fixed mode, a share that drops or maps the DACL) is
+/// refused before anything is written, as @ref StagedFile describes.
+///
+/// What is not enforced: on POSIX, an inheritable ACL that grants others
+/// access in spite of mode 0600 (macOS, NFSv4) is not detected. root,
+/// administrators and processes holding the backup privilege can still read
+/// the file. The containing directory is used as it is.
 /// @par Exception safety: Strong. Throws @ref IOError; on failure @p p is
 ///                        unchanged and the temporary file is removed.
 void write_secret_file(const std::filesystem::path& p, BytesView data);

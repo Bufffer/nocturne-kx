@@ -37,9 +37,27 @@
 #  include <unistd.h>
 #endif
 
+#ifdef NOCTURNE_FILE_IO_TESTING
+#  include "file_io_testing.hpp"
+#endif
+
 namespace nocturne {
 
 namespace {
+
+#ifdef NOCTURNE_FILE_IO_TESTING
+testing::FileSystemQuirks g_quirks;  // Set by cli-secrets-test only.
+#endif
+
+/// Unit tests only: create files as a file system that drops permissions
+/// would (see file_io_testing.hpp). Always false in any other build.
+bool assume_dropped_permissions() noexcept {
+#ifdef NOCTURNE_FILE_IO_TESTING
+    return g_quirks.drops_permissions;
+#else
+    return false;
+#endif
+}
 
 [[noreturn]] void throw_too_large(const std::filesystem::path& p, std::size_t max_bytes) {
     throw IOError{"input '" + p.string() + "' exceeds the " +
@@ -104,6 +122,12 @@ class TempFileGuard {
 
 [[noreturn]] void throw_unusable(const std::filesystem::path& p, std::string_view what) {
     throw UnusableTargetError{"'" + p.string() + "' " + std::string{what}};
+}
+
+[[noreturn]] void throw_not_owner_only(const std::filesystem::path& target) {
+    throw IOError{"'" + target.string() +
+                  "' cannot be written owner-only: its file system does not keep the permissions a file is "
+                  "created with (FAT and exFAT keep none); write it elsewhere"};
 }
 
 #ifdef _WIN32
@@ -230,6 +254,42 @@ class OwnerOnlySecurity {
     SECURITY_DESCRIPTOR    sd_{};
     SECURITY_ATTRIBUTES    sa_{};
 };
+
+struct LocalFreer {
+    void operator()(void* mem) const noexcept { ::LocalFree(mem); }
+};
+
+/// Whether @p dacl, the DACL in @p sd as read from @p p, has the form
+/// OwnerOnlySecurity gives a file: protected (nothing inherited), with one
+/// entry, which allows the current user.
+bool is_owner_only_dacl(PSECURITY_DESCRIPTOR sd, PACL dacl, const std::filesystem::path& p) {
+    SECURITY_DESCRIPTOR_CONTROL control  = 0;
+    DWORD                       revision = 0;
+    if (!::GetSecurityDescriptorControl(sd, &control, &revision)) throw_os_error("inspect", p, last_os_error());
+    // A NULL DACL lets everyone in.
+    if ((control & SE_DACL_PROTECTED) == 0 || dacl == nullptr || dacl->AceCount != 1) return false;
+    void* ace = nullptr;
+    if (!::GetAce(dacl, 0, &ace)) throw_os_error("inspect", p, last_os_error());
+    auto* const allowed = static_cast<ACCESS_ALLOWED_ACE*>(ace);
+    if (allowed->Header.AceType != ACCESS_ALLOWED_ACE_TYPE) return false;
+    auto user = current_token_user();
+    return ::EqualSid(&allowed->SidStart, reinterpret_cast<TOKEN_USER*>(user.data())->User.Sid) != FALSE;
+}
+
+/// is_owner_only() for the file open as @p h, which needs READ_CONTROL
+/// (GENERIC_WRITE includes it). Read from the file system, so it shows
+/// whether the file system kept the DACL the file was created with.
+bool handle_is_owner_only(HANDLE h, const std::filesystem::path& p) {
+    PACL                 dacl = nullptr;
+    PSECURITY_DESCRIPTOR sd   = nullptr;
+    const DWORD          rc =
+        ::GetSecurityInfo(h, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr, &dacl, nullptr, &sd);
+    if (rc != ERROR_SUCCESS) {
+        throw_os_error("inspect", p, std::error_code{static_cast<int>(rc), std::system_category()});
+    }
+    const std::unique_ptr<void, LocalFreer> owned_sd{sd};
+    return is_owner_only_dacl(sd, dacl, p);
+}
 
 #else
 
@@ -554,7 +614,7 @@ StagedFile::StagedFile(std::filesystem::path target, FileAccess access, BytesVie
     TempFileGuard guard{tmp_};
 #ifdef _WIN32
     std::optional<OwnerOnlySecurity> security;
-    if (access == FileAccess::OwnerOnly) security.emplace();
+    if (access == FileAccess::OwnerOnly && !assume_dropped_permissions()) security.emplace();
     // CREATE_NEW fails on any existing name; FILE_FLAG_OPEN_REPARSE_POINT
     // keeps a link of that name from being followed.
     HANDLE raw = ::CreateFileW(tmp_.c_str(), GENERIC_WRITE, 0,
@@ -563,6 +623,11 @@ StagedFile::StagedFile(std::filesystem::path target, FileAccess access, BytesVie
     if (raw == INVALID_HANDLE_VALUE) throw_os_error("create", tmp_, last_os_error());
     UniqueHandle file{raw};  // A local: closed before guard removes the file.
     guard.arm();
+    // The DACL is read back before a byte is written: FAT and exFAT keep
+    // none, and a network share need not keep the one it was given.
+    if (access == FileAccess::OwnerOnly && !handle_is_owner_only(file.get(), tmp_)) {
+        throw_not_owner_only(target_);
+    }
 
     for (std::size_t off = 0; off < data.size();) {
         const DWORD chunk =
@@ -579,10 +644,18 @@ StagedFile::StagedFile(std::filesystem::path target, FileAccess access, BytesVie
 #else
     // An owner-only mode holds from creation, before any byte is written.
     // O_EXCL also refuses a symlink of that name, dangling or not.
-    const mode_t mode = access == FileAccess::OwnerOnly ? (S_IRUSR | S_IWUSR) : 0666;
-    UniqueFd     fd{::open(tmp_.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, mode)};
+    const mode_t mode =
+        access == FileAccess::OwnerOnly && !assume_dropped_permissions() ? (S_IRUSR | S_IWUSR) : 0666;
+    UniqueFd fd{::open(tmp_.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, mode)};
     if (fd.get() < 0) throw_os_error("create", tmp_, last_os_error());
     guard.arm();
+    if (access == FileAccess::OwnerOnly) {
+        // Checked before a byte is written: a file system without Unix
+        // permissions (a vfat, exFAT or CIFS mount) shows a fixed mode.
+        struct stat st{};
+        if (::fstat(fd.get(), &st) != 0) throw_os_error("inspect", tmp_, last_os_error());
+        if ((st.st_mode & (S_IRWXG | S_IRWXO)) != 0) throw_not_owner_only(target_);
+    }
 
     for (std::size_t off = 0; off < data.size();) {
         const ::ssize_t n = ::write(fd.get(), data.data() + off, data.size() - off);
@@ -710,28 +783,18 @@ bool is_owner_only(const std::filesystem::path& p) {
     if (rc != ERROR_SUCCESS) {
         throw_os_error("inspect", p, std::error_code{static_cast<int>(rc), std::system_category()});
     }
-    struct LocalFreer {
-        void operator()(void* mem) const noexcept { ::LocalFree(mem); }
-    };
     const std::unique_ptr<void, LocalFreer> owned_sd{sd};
-
-    SECURITY_DESCRIPTOR_CONTROL control  = 0;
-    DWORD                       revision = 0;
-    if (!::GetSecurityDescriptorControl(sd, &control, &revision)) throw_os_error("inspect", p, last_os_error());
-    // A NULL DACL lets everyone in.
-    if ((control & SE_DACL_PROTECTED) == 0 || dacl == nullptr || dacl->AceCount != 1) return false;
-    void* ace = nullptr;
-    if (!::GetAce(dacl, 0, &ace)) throw_os_error("inspect", p, last_os_error());
-    auto* const allowed = static_cast<ACCESS_ALLOWED_ACE*>(ace);
-    if (allowed->Header.AceType != ACCESS_ALLOWED_ACE_TYPE) return false;
-    auto user = current_token_user();
-    return ::EqualSid(&allowed->SidStart, reinterpret_cast<TOKEN_USER*>(user.data())->User.Sid) != FALSE;
+    return is_owner_only_dacl(sd, dacl, p);
 #else
     struct stat st{};
     if (::stat(p.c_str(), &st) != 0) throw_os_error("stat", p, last_os_error());
     return (st.st_mode & (S_IRWXG | S_IRWXO)) == 0;
 #endif
 }
+
+#ifdef NOCTURNE_FILE_IO_TESTING
+void testing::set_file_system_quirks(const testing::FileSystemQuirks& quirks) noexcept { g_quirks = quirks; }
+#endif
 
 void write_key_pair(const std::filesystem::path& pk_path, BytesView pk,
                     const std::filesystem::path& sk_path, BytesView sk) {

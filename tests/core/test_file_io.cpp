@@ -7,6 +7,7 @@
 #include <catch2/matchers/catch_matchers_string.hpp>
 
 #include "core/file_io.hpp"
+#include "core/file_io_testing.hpp"
 
 #include <algorithm>
 #include <array>
@@ -91,6 +92,18 @@ std::vector<std::string> entries_of(const fs::path& dir) {
     std::sort(names.begin(), names.end());
     return names;
 }
+
+/// Makes StagedFile assume @p quirks (file_io_testing.hpp) until the end of
+/// the scope: it then acts as on a file system the tests cannot create.
+class QuirksScope {
+  public:
+    explicit QuirksScope(const nocturne::testing::FileSystemQuirks& quirks) noexcept {
+        nocturne::testing::set_file_system_quirks(quirks);
+    }
+    ~QuirksScope() { nocturne::testing::set_file_system_quirks({}); }
+    QuirksScope(const QuirksScope&)            = delete;
+    QuirksScope& operator=(const QuirksScope&) = delete;
+};
 
 #ifdef _WIN32
 
@@ -361,6 +374,35 @@ TEST_CASE("StagedFile whose rename fails leaves the target as it was and no temp
                                           Bytes{1}}),
                     nocturne::IOError);
     CHECK(entries_of(dir.path()) == std::vector<std::string>{"out"});
+}
+
+TEST_CASE("StagedFile refuses an owner-only file that its file system does not keep owner-only",
+          "[file_io][staged][fs-quirks]") {
+    // FAT and exFAT keep no ACL, and a vfat or CIFS mount shows fixed
+    // modes: an owner-only file there would be readable by others. It is
+    // refused before a byte is written, and nothing is left behind.
+#ifndef _WIN32
+    const Umask022 usual_umask;  // The default permissions are then 0644.
+#endif
+    const QuirksScope quirks{nocturne::testing::FileSystemQuirks{.drops_permissions = true}};
+    ScratchDir        dir;
+    const fs::path    target = dir.path() / "plain.txt";
+    const Bytes       old{'o', 'l', 'd'};
+    write_plain_file(target, old);
+
+    CHECK_THROWS_WITH((nocturne::StagedFile{target, nocturne::FileAccess::OwnerOnly, Bytes{'n', 'e', 'w'}}),
+                      ContainsSubstring("owner-only"));
+    CHECK_THROWS_WITH(nocturne::write_secret_file(dir.path() / "sk.bin", Bytes(32, 0x22)),
+                      ContainsSubstring("owner-only"));
+    CHECK(file_bytes(target) == old);
+    CHECK(entries_of(dir.path()) == std::vector<std::string>{"plain.txt"});
+
+    // The default permissions promise nothing, so nothing is refused.
+    {
+        nocturne::StagedFile staged{dir.path() / "public.bin", nocturne::FileAccess::Default, Bytes{1}};
+        staged.commit();
+    }
+    CHECK(entries_of(dir.path()) == std::vector<std::string>{"plain.txt", "public.bin"});
 }
 
 #ifndef _WIN32
