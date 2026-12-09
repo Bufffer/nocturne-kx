@@ -147,6 +147,13 @@ public:
         if (handle_ == INVALID_HANDLE_VALUE) return;  // denied, or held by another handle
         BY_HANDLE_FILE_INFORMATION info{};
         if (!::GetFileInformationByHandle(handle_, &info)) return;
+        // Best effort: this compares BY_HANDLE_FILE_INFORMATION's 32-bit
+        // volume serial number and 64-bit file index. ReFS file IDs have
+        // 128 bits (FILE_ID_INFO, from GetFileInformationByHandleEx with
+        // FileIdInfo), and Microsoft documents that the 64-bit index is
+        // not guaranteed to be unique on ReFS, so there another file can
+        // compare equal. The check matters only for a redirector that
+        // reopens by path, and no test exercises it.
         if (info.dwVolumeSerialNumber != examined.dwVolumeSerialNumber ||
             info.nFileIndexHigh != examined.nFileIndexHigh || info.nFileIndexLow != examined.nFileIndexLow) {
             return;
