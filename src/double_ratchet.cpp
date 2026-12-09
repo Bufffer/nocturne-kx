@@ -1,0 +1,256 @@
+/// @file double_ratchet.cpp
+/// @brief The out-of-line part of double_ratchet.hpp: the session-file
+///        inspector, RatchetSessionManager::inspect_session_file().
+///
+/// It needs the OS's own file calls, so <windows.h> (or the POSIX headers)
+/// is included here and not in the header: a file that includes the Double
+/// Ratchet header gets none of <windows.h>'s macros. A target that calls
+/// inspect_session_file() compiles this file; the ratchet itself stays in
+/// the header (NKX-AUD-010).
+
+#include "double_ratchet.hpp"
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+
+#if defined(_WIN32)
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  ifndef NOMINMAX
+#    define NOMINMAX
+#  endif
+#  include <windows.h>
+#else
+#  include <cerrno>
+#  include <fcntl.h>
+#  include <sys/stat.h>
+#  include <sys/types.h>
+#  include <unistd.h>
+#endif
+
+namespace nocturne {
+namespace {
+
+/// A session file opened read-only for inspection with the OS's own calls,
+/// as file_io.cpp opens key files: no stdio buffer sits in between, so the
+/// bytes read reach only the caller's buffer (NKX-AUD-017), and no child
+/// process inherits the handle. It is opened first and then examined, so
+/// the type, the size and the bytes read all belong to the one file opened.
+class DrInspectedFile {
+public:
+    enum class Kind : std::uint8_t {
+        Regular,     ///< A regular file; size() holds its size.
+        Missing,     ///< Nothing exists at the path.
+        NotRegular,  ///< A directory, FIFO, device, socket, ...
+        Failed,      ///< It could not be opened or examined.
+    };
+
+    explicit DrInspectedFile(const std::filesystem::path& p) noexcept {
+#if defined(_WIN32)
+        // FILE_SHARE_READ alone: while the handle is open nobody can write,
+        // truncate, rename or delete the file, so its size and its bytes
+        // agree. FILE_FLAG_BACKUP_SEMANTICS opens a directory too, so that
+        // a directory is told apart from an unreadable file. No security
+        // attributes: the handle is not inherited by child processes.
+        handle_ = ::CreateFileW(p.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                                FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+        if (handle_ == INVALID_HANDLE_VALUE) {
+            const DWORD err = ::GetLastError();
+            kind_ = err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND ? Kind::Missing
+                                                                                : Kind::Failed;
+            return;
+        }
+        if (::GetFileType(handle_) != FILE_TYPE_DISK) {
+            kind_ = Kind::NotRegular;
+            return;
+        }
+        FILE_STANDARD_INFO info{};
+        if (!::GetFileInformationByHandleEx(handle_, FileStandardInfo, &info, sizeof info)) return;
+        if (info.Directory) {
+            kind_ = Kind::NotRegular;
+            return;
+        }
+        if (info.EndOfFile.QuadPart < 0) return;
+        size_ = static_cast<std::uint64_t>(info.EndOfFile.QuadPart);
+#else
+        // O_NONBLOCK: a FIFO in the file's place opens at once instead of
+        // waiting for a writer; reads of a regular file are unaffected.
+        do {
+            fd_ = ::open(p.c_str(), O_RDONLY | O_CLOEXEC | O_NOCTTY | O_NONBLOCK);
+        } while (fd_ < 0 && errno == EINTR);
+        if (fd_ < 0) {
+            const int err = errno;
+            // ENXIO: a socket, or a device with nothing behind it.
+            kind_ = err == ENOENT || err == ENOTDIR ? Kind::Missing
+                  : err == ENXIO                    ? Kind::NotRegular
+                                                    : Kind::Failed;
+            return;
+        }
+        struct stat st{};
+        if (::fstat(fd_, &st) != 0) return;
+        if (!S_ISREG(st.st_mode)) {
+            kind_ = Kind::NotRegular;
+            return;
+        }
+        if (st.st_size < 0) return;
+        size_ = static_cast<std::uint64_t>(st.st_size);
+#endif
+        kind_ = Kind::Regular;
+    }
+
+    ~DrInspectedFile() {
+#if defined(_WIN32)
+        if (handle_ != INVALID_HANDLE_VALUE) ::CloseHandle(handle_);
+#else
+        if (fd_ >= 0) ::close(fd_);
+#endif
+    }
+
+    DrInspectedFile(const DrInspectedFile&) = delete;
+    DrInspectedFile& operator=(const DrInspectedFile&) = delete;
+
+    [[nodiscard]] Kind kind() const noexcept { return kind_; }
+    /// The size of a Regular file when it was examined.
+    [[nodiscard]] std::uint64_t size() const noexcept { return size_; }
+
+    /// Read exactly @p n bytes at @p offset into @p out: those bytes and no
+    /// others. False on an error, or when the file ends first (it shrank
+    /// after it was examined).
+    [[nodiscard]] bool read_at(std::uint64_t offset, std::uint8_t* out, std::size_t n) const noexcept {
+        std::size_t got = 0;
+        while (got < n) {
+            const std::uint64_t at = offset + got;
+#if defined(_WIN32)
+            // On a synchronous handle the OVERLAPPED only names the offset.
+            OVERLAPPED ov{};
+            ov.Offset = static_cast<DWORD>(at & 0xFFFFFFFFu);
+            ov.OffsetHigh = static_cast<DWORD>(at >> 32);
+            DWORD r = 0;
+            // n is a few bytes of header, far inside DWORD's range.
+            if (!::ReadFile(handle_, out + got, static_cast<DWORD>(n - got), &r, &ov)) return false;
+#else
+            const ::ssize_t r = ::pread(fd_, out + got, n - got, static_cast<::off_t>(at));
+            if (r < 0) {
+                if (errno == EINTR) continue;
+                return false;
+            }
+#endif
+            if (r == 0) return false;
+            got += static_cast<std::size_t>(r);
+        }
+        return true;
+    }
+
+private:
+#if defined(_WIN32)
+    HANDLE handle_ = INVALID_HANDLE_VALUE;
+#else
+    int fd_ = -1;
+#endif
+    Kind kind_ = Kind::Failed;
+    std::uint64_t size_ = 0;
+};
+
+/// The header fields inspect_session_file() reads, in stack buffers that are
+/// wiped when it returns. They hold no key material, but nothing read from
+/// a session file is left behind.
+struct DrSessionFileHeader {
+    std::array<std::uint8_t, 8> head{};        // magic | u32le length
+    std::array<std::uint8_t, 5> state_head{};  // DRS2: "NDR2" | flags
+    std::array<std::uint8_t, 4> count{};       // DRS2: skipped-key count
+
+    DrSessionFileHeader() = default;
+    DrSessionFileHeader(const DrSessionFileHeader&) = delete;
+    DrSessionFileHeader& operator=(const DrSessionFileHeader&) = delete;
+    ~DrSessionFileHeader() {
+        sodium_memzero(head.data(), head.size());
+        sodium_memzero(state_head.data(), state_head.size());
+        sodium_memzero(count.data(), count.size());
+    }
+};
+
+constexpr SessionFileRefusal kDrFileMissing{
+    SessionFileStatus::Missing, "no session file at this path"};
+constexpr SessionFileRefusal kDrFileUnreadable{
+    SessionFileStatus::Unreadable, "the session file could not be opened or read"};
+constexpr SessionFileRefusal kDrFileForeign{
+    SessionFileStatus::Foreign, "not a Nocturne-KX session file"};
+constexpr SessionFileRefusal kDrFileCorrupt{
+    SessionFileStatus::Corrupt,
+    "damaged or incomplete session file, too short to hold a session-file magic (a torn "
+    "write or truncation); re-establish the session"};
+constexpr SessionFileRefusal kDrFileCorruptPlaintext{
+    SessionFileStatus::Corrupt,
+    "damaged or incomplete plaintext session file (a torn write, truncation, trailing data "
+    "or a malformed state header; an <id>.dr.tmp left by an interrupted save is one): it "
+    "may still contain plaintext key material and was left unchanged. Remove it, and "
+    "re-establish the session"};
+constexpr SessionFileRefusal kDrFilePlaintext{
+    SessionFileStatus::PlaintextRefused,
+    "plaintext session file refused: plaintext session files are no longer read "
+    "(NKX-AUD-010), and the file was left unchanged. An opt-in migration that seals a "
+    "DRS2 file and keeps the original is planned with the sealed session store; until "
+    "then, re-establish the session. DRS1 files (v1.0.0-alpha) cannot be migrated"};
+
+}  // namespace
+
+SessionFileRefusal RatchetSessionManager::inspect_session_file(
+    const std::filesystem::path& file) noexcept {
+    // Open first, then classify from the open handle: no separate lookup of
+    // the path can let another file be swapped in between.
+    const DrInspectedFile f{file};
+    switch (f.kind()) {
+    case DrInspectedFile::Kind::Missing: return kDrFileMissing;
+    case DrInspectedFile::Kind::Failed: return kDrFileUnreadable;
+    case DrInspectedFile::Kind::NotRegular: return kDrFileForeign;
+    case DrInspectedFile::Kind::Regular: break;
+    }
+    const std::uint64_t size = f.size();
+    if (size < 4) return kDrFileCorrupt;  // e.g. emptied by a torn write
+
+    // Only the header fields are read, each as an exact byte range: the
+    // key material behind them is never read, into any buffer.
+    DrSessionFileHeader h;
+    // Both formats: magic | u32le length | that many bytes of state.
+    if (!f.read_at(0, h.head.data(), 4)) return kDrFileUnreadable;
+    const bool drs1 = std::memcmp(h.head.data(), "DRS1", 4) == 0;
+    if (!drs1 && std::memcmp(h.head.data(), "DRS2", 4) != 0) return kDrFileForeign;
+    // From here on the file carries a session-file magic: damaged, it may
+    // still hold plaintext key material (a torn write, or an <id>.dr.tmp
+    // that an interrupted save of an earlier version left behind).
+    if (size < h.head.size()) return kDrFileCorruptPlaintext;
+    if (!f.read_at(4, h.head.data() + 4, 4)) return kDrFileUnreadable;
+    const std::uint32_t n = dr::get_u32le(h.head.data() + 4);
+    if (size != h.head.size() + std::uint64_t{n} || n == 0) return kDrFileCorruptPlaintext;
+    if (drs1) return kDrFilePlaintext;
+
+    // DRS2 holds an NDR2 blob (serialize_state()): "NDR2" | u8 flags | six
+    // 32-byte keys | Ns | Nr | PN | u32 count | count x (dh 32 | n 4 | mk 32).
+    // Read: "NDR2" | flags (file offsets 8-12) and the count (217-220).
+    constexpr std::size_t kFixed = 4 + 1 + 6 * 32 + 4 * 4;
+    constexpr std::size_t kEntry = 32 + 4 + 32;
+    if (n < kFixed || (n - kFixed) % kEntry != 0 || (n - kFixed) / kEntry > dr::MAX_SKIPPED_KEYS) {
+        return kDrFileCorruptPlaintext;
+    }
+    if (!f.read_at(h.head.size(), h.state_head.data(), h.state_head.size()) ||
+        !f.read_at(h.head.size() + kFixed - h.count.size(), h.count.data(), h.count.size())) {
+        return kDrFileUnreadable;
+    }
+    // The flags deserialize_state() accepts: initialized (b0), and either
+    // responder-initial (0x01), initiator-initial (0x07, remote and send
+    // chain) or past the first DH ratchet (0x0F, both chains). Anything
+    // else, unknown bits included, it would reject.
+    const std::uint8_t flags = h.state_head[4];
+    const bool valid_flags = flags == 0x01 || flags == 0x07 || flags == 0x0F;
+    if (std::memcmp(h.state_head.data(), dr::kStateMagic, 4) != 0 || !valid_flags ||
+        dr::get_u32le(h.count.data()) != (n - kFixed) / kEntry) {
+        return kDrFileCorruptPlaintext;
+    }
+    return kDrFilePlaintext;
+}
+
+}  // namespace nocturne
