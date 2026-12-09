@@ -31,6 +31,14 @@ could make a packet it accepted. Now:
   `--expect-pqc-signer`. A signature removed on the way is detected
   (`SignatureMissing`), and so is one added without a signer binding
   (`SignerBindingMismatch`), also with `--allow-unauthenticated`.
+- A packet with a valid Ed25519 signature by another key than the
+  `--expect-signer` key fails with `UnexpectedSigner` (308), not
+  `SignatureVerifyFailed`, and the message names both keys:
+  `ERR: UnexpectedSigner: the packet is signed by Ed25519 key <fingerprint>, not by the pinned key <fingerprint>`.
+  The exit code is still 2. A damaged or forged signature, and a packet
+  signed by another PQC key under `--expect-pqc-signer`, still give
+  `SignatureVerifyFailed`. A script that matched `SignatureVerifyFailed`
+  to catch a wrong sender should match `UnexpectedSigner` too.
 - A successful decrypt ends with one `sender:` line per verified signer,
   for example
   `sender: Ed25519 (--expect-signer) key fingerprint <hex> (pinned, signature verified)`.
@@ -156,6 +164,11 @@ everything else succeeded:
   `AllowAnonymous` with a `replay_db` gives.
 - A PQC signature without `pqc_verifier` gives
   `ErrorCode::SignatureUnverifiable` (307).
+- A packet whose Ed25519 signature is valid under the key it is bound to,
+  when that key is not `expected_signer_ed25519_pk`, gives
+  `ErrorCode::UnexpectedSigner` (308) instead of `SignatureVerifyFailed`.
+  Its message names both keys by `key_fingerprint()`
+  (`src/protocol/keys.hpp`).
 - Both functions return `Result<DecryptedPacket>` instead of
   `Result<Bytes>`. The plaintext is a `SecretBytes`, wiped when the result
   is destroyed. `sender` names the pinned signers that verified

@@ -68,7 +68,10 @@ appear to come from Alice.
 (NKX-AUD-006): `--expect-signer` and `--expect-pqc-signer` pin a specific
 public key on the receiver, and `DecryptOptions{}` in the library pins
 nothing and therefore accepts nothing (`ErrorCode::SenderPolicyInvalid`).
-A signature from any other key is `ErrorCode::SignatureVerifyFailed`; a
+A valid Ed25519 signature by another key is `ErrorCode::UnexpectedSigner`,
+which names that key and the pinned one; any other signature that does
+not verify under the pin, including one by another PQC key (the packet
+carries only the PQC key's id), is `ErrorCode::SignatureVerifyFailed`; a
 packet missing a signature when one is expected is
 `ErrorCode::SignatureMissing`. Every signature in a packet must verify,
 pinned or not, and a PQC signature without a pinned PQC key is

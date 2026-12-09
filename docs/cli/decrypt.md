@@ -63,7 +63,7 @@ decapsulation.
 
 | Flag                      | Effect |
 |---------------------------|--------|
-| `--expect-signer`         | Pin an Ed25519 public key. The packet must be bound to it and carry a valid Ed25519 signature by it. |
+| `--expect-signer`         | Pin an Ed25519 public key. The packet must be bound to it and carry a valid Ed25519 signature by it. A packet that another key signed is refused with `UnexpectedSigner`, which names both keys. |
 | `--expect-pqc-signer`     | Pin a PQC signing public key; pairs with `--pqc-sig-type`. The packet must be bound to it and carry a valid PQC signature by it. |
 | `--pqc-sig-type`          | Required when `--expect-pqc-signer` is set. |
 | `--allow-unauthenticated` | Accept packets from anyone who has the receiver's public key, for example a drop box. Prints a warning on stderr and `sender: UNAUTHENTICATED`. |
@@ -257,7 +257,8 @@ Failures print `ERR: <Name>: <message>` on stderr and exit with code 2:
 | `KemDecapsulateFailed`        | The KEM refused the packet's KEM ciphertext or `--rx-sk` before deriving a key. If the message says version 4, a build before the X-Wing-style combiner wrote the packet: decrypt it with that build and re-encrypt. Otherwise the KEM ciphertext was damaged or tampered with (another version byte, a low-order X25519 ephemeral key), or `--rx-sk` is a corrupted ML-KEM key that liboqs rejects. A well-formed but wrong `--rx-sk` gives `AeadAuthFailed`. |
 | `AeadAuthFailed`              | Tampered ciphertext, AAD, or wrong AEAD key (= wrong combined secret, most often a wrong `--rx-sk`). |
 | `SignatureMissing`            | A pinned signer's signature is missing (a hybrid PQC signature does not satisfy `--expect-signer`), or the packet is bound to a signer whose signature was removed. |
-| `SignatureVerifyFailed`       | A signature does not verify: under the pinned key (wrong signer), or under the bound key for an unpinned Ed25519 signature, or the packet was tampered with (signatures are checked before the AEAD). |
+| `SignatureVerifyFailed`       | A signature does not verify: with `--expect-signer`, under neither the pinned key nor the key bound in the packet (a damaged or forged signature; a packet changed on the way ends here too, as signatures are checked before the AEAD); under the bound key, for an unpinned Ed25519 signature; or under `--expect-pqc-signer`, which is also what a packet signed by another PQC key gives (see `UnexpectedSigner`). |
+| `UnexpectedSigner`            | `--expect-signer` only: the packet's Ed25519 signature is valid, but made by the key bound in the packet, not by the pinned one. The message names both keys by the fingerprint of the `sender:` line: `the packet is signed by Ed25519 key <fingerprint>, not by the pinned key <fingerprint>`. Either the wrong key is pinned or the packet comes from someone else. A damaged or forged signature never gives it. It says only who signed, not that the ciphertext is intact: like every sender check it is decided before the AEAD. `--expect-pqc-signer` never gives it: the packet carries only the PQC key's id, so a signature by another PQC key cannot be told from a forged one. |
 | `SignatureUnverifiable`       | The packet carries a PQC signature and no `--expect-pqc-signer` is given. |
 | `SignerBindingMismatch`       | The packet is bound to a different signer than the one pinned, or carries a signature without a signer binding. |
 | `RotationStale`               | `rotation_id` below `--min-rotation`. |

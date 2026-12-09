@@ -26,7 +26,12 @@
 ///     outside the AEAD associated data, but every signature must verify
 ///     and match a signer binding, and every binding (inside the AEAD
 ///     associated data) must keep its signature, so no receiver accepts
-///     anything but the exact packet.
+///     anything but the exact packet;
+///   - no input is reported as signed by another key (UnexpectedSigner).
+///     That needs a signature that verifies under a key other than the
+///     pinned one, and only the holder of a key can make one: the harness
+///     signs with one Ed25519 key, the one its receivers pin, so changing
+///     or forging the binding or the signature must give another error.
 /// The KEM packets exist only in PQC builds (ENABLE_PQC=ON).
 
 #include "fuzz_common.hpp"
@@ -295,6 +300,12 @@ const Fixture& fixture() {
     return f;
 }
 
+/// Whether @p r is an UnexpectedSigner error, which no input may produce
+/// here (see the invariants above).
+[[nodiscard]] bool names_another_signer(const Result<DecryptedPacket>& r) noexcept {
+    return !r && r.error().code == ErrorCode::UnexpectedSigner;
+}
+
 void check_tampered(const Fixture& fx, const Sealed& sealed, std::span<const std::uint8_t> mask) {
     Bytes wire = sealed.wire;
     if (mask.size() > wire.size()) {
@@ -306,6 +317,7 @@ void check_tampered(const Fixture& fx, const Sealed& sealed, std::span<const std
 
     const Result<DecryptedPacket> plain = sealed.kem ? fx.decrypt_kem(wire, sealed.options)
                                                      : fx.decrypt_x25519(wire, sealed.options);
+    check(!names_another_signer(plain), "a tampered packet was reported as signed by another key");
     const bool untouched = wire == sealed.wire;
     if (untouched && !plain) {
         fail("an untouched packet must decrypt", std::string{plain.error().name()}.c_str());
@@ -355,6 +367,8 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
         const Bytes packet(data + 1, data + size);
         const auto  x25519 = fx.decrypt_x25519(packet, selector);
         const auto  kem    = fx.decrypt_kem(packet, selector);
+        check(!names_another_signer(x25519) && !names_another_signer(kem),
+              "an input was reported as signed by another key");
         if (!pins_a_signer(selector) && (selector & kDefaultPolicy) != 0) {
             check(!x25519 && x25519.error().code == ErrorCode::SenderPolicyInvalid &&
                       !kem && kem.error().code == ErrorCode::SenderPolicyInvalid,

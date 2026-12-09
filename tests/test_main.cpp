@@ -356,6 +356,8 @@ TEST_CASE("PQC signature roundtrip on encrypt_packet", "[pqc-sig]") {
         }
 
         SECTION(std::string(label) + " wrong pk is rejected") {
+            // Not UnexpectedSigner: the packet carries only the PQC key id,
+            // so another key's signature cannot be told from a forged one.
             auto kp2 = scheme->generate_keypair();
             nocturne::PqcVerifierConfig verifier{st, kp2.public_key};
             auto r = decrypt_packet(receiver.pk, receiver.sk.bytes(), *packet,
@@ -546,11 +548,13 @@ TEST_CASE("PQC roundtrip with Ed25519 signer", "[e2e][pqc]") {
     }
 
     SECTION("signed packet rejected with wrong signer pk") {
+        // The signature verifies under the key the packet is bound to, so
+        // the packet is reported as signed by another key.
         auto wrong = nocturne::gen_ed25519();
         auto r = decrypt_packet_kem(rx_pk, rx_sk, *packet,
             DecryptOptions{.expected_signer_ed25519_pk = wrong.pk});
         REQUIRE_FALSE(r.has_value());
-        REQUIRE(r.error().code == ErrorCode::SignatureVerifyFailed);
+        REQUIRE(r.error().code == ErrorCode::UnexpectedSigner);
     }
 
     std::filesystem::remove("test_pqc_signer_sk.bin");

@@ -124,13 +124,14 @@ the integer is carried in `nocturne::Error` for library callers.
 | 203 | `PacketTrailingBytes` | Bytes left after the last field. |
 | 204 | `PacketFlagInconsistent` | Unknown flag bit, or a flag without its field. |
 | 300 | `SignatureMissing` | A signer is pinned but the packet lacks that signature, or the packet is bound to a signer whose signature is missing (stripped). |
-| 301 | `SignatureVerifyFailed` | A signature does not verify: under the pinned key, or under the bound key for an unpinned Ed25519 signature. |
+| 301 | `SignatureVerifyFailed` | A signature does not verify: under the pinned key (for an Ed25519 pin, not under the key bound in the packet either), or under the bound key for an unpinned Ed25519 signature. |
 | 302 | `SignatureTypeMismatch` | The packet's PQC signature type differs from `--pqc-sig-type`. |
 | 303 | `SignatureKeySizeMismatch` | A signing or pinned key has the wrong size. |
 | 304 | `SignatureKeygenFailed` | The PQC signing backend failed. |
 | 305 | `SignerBindingMismatch` | The packet is bound to another signer, carries a signature without a binding, or (at encrypt) a signer's public key does not match its secret key. |
 | 306 | `SenderPolicyInvalid` | Library only: `DecryptOptions` pins no signer under the default policy, or combines a pin with `SenderPolicy::AllowAnonymous`. The CLI reports these as usage errors (exit 1). |
 | 307 | `SignatureUnverifiable` | The packet carries a PQC signature and no `--expect-pqc-signer` is given. |
+| 308 | `UnexpectedSigner` | The packet carries a valid Ed25519 signature by the key bound in it, which is not the `--expect-signer` key; the message names both keys by fingerprint. Never given for `--expect-pqc-signer`, whose packets carry only a key id. |
 | 400 | `KemEncapsulateFailed` | KEM encapsulation failed. |
 | 401 | `KemDecapsulateFailed` | KEM decapsulation failed. |
 | 403 | `KemSizeMismatch` | Key or ciphertext size does not match the KEM mode. |
@@ -155,6 +156,7 @@ failures reach the CLI as plain messages (`ERR: <message>` or
 | `AeadAuthFailed` | Wrong `--rx-sk` or packet tampered | Verify key pair matches; check packet integrity |
 | `ReplayDetected` | Packet already processed | Expected on replay; if unexpected, check that the sender uses its own replay DB |
 | `SignatureVerifyFailed` | Wrong `--expect-pqc-signer` key | Ensure sender's public key is current |
+| `UnexpectedSigner` | `--expect-signer` pins another key than the one that signed, or the packet is from another sender | Compare the fingerprints in the message with `b2sum -l 256 <pk-file>` of the keys you have, then pin the sender's key |
 | `ERROR: decrypt requires an authenticated sender` | `decrypt` without a pin (the default changed, NKX-AUD-006) | Add `--expect-signer` / `--expect-pqc-signer`, or `--allow-unauthenticated` for anonymous packets; see the [migration guide](../guide/migration) |
 | `SignatureUnverifiable` | The packet carries a PQC signature the receiver did not pin | Add `--expect-pqc-signer <pk> --pqc-sig-type <type>` |
 | `KemDecapsulateFailed` | Hybrid packet from a build before the X-Wing-style combiner (the message says version 4), a damaged or tampered KEM ciphertext, or a corrupted ML-KEM `--rx-sk` (a wrong but intact key gives `AeadAuthFailed`) | If the message says version 4, decrypt the packet with the build that wrote it and re-encrypt it with a current build; otherwise check the `--rx-sk` file and the packet |

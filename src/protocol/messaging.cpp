@@ -226,6 +226,26 @@ class SecretGuard {
     return ok();
 }
 
+/// Receiver side, once the packet's Ed25519 signature failed to verify
+/// under the pinned key (@c opts.expected_signer_ed25519_pk is set): the
+/// key the packet is bound to, when that key made the signature and is not
+/// the pin. The signature covers the binding and everything else but the
+/// signature blocks, so only that key's holder can make one that verifies
+/// under it: a packet damaged or forged on the way verifies under no key
+/// and never names one here.
+[[nodiscard]] std::optional<std::array<std::uint8_t, crypto_sign_PUBLICKEYBYTES>>
+other_ed25519_signer(const Packet& p, const DecryptOptions& opts) {
+    if ((p.flags & FLAG_HAS_SIGNER_ED) == 0 || !p.signer_ed25519_pk.has_value() ||
+        sodium_memcmp(p.signer_ed25519_pk->data(), opts.expected_signer_ed25519_pk->data(),
+                      crypto_sign_PUBLICKEYBYTES) == 0) {
+        return std::nullopt;
+    }
+    if (!packet_io::verify_classical_signature(p, *p.signer_ed25519_pk, opts.session_id)) {
+        return std::nullopt;
+    }
+    return p.signer_ed25519_pk;
+}
+
 /// Receiver side: authenticate the sender under @c opts.sender_policy, by
 /// the sender rules documented at @ref decrypt_packet. Every signature in
 /// the packet must verify and match a signer binding, and every binding
@@ -233,15 +253,41 @@ class SecretGuard {
 /// before any KEM or AEAD work. @p p comes from deserialize(), which sets
 /// each optional field exactly when its flag is set.
 [[nodiscard]] Result<SenderIdentity> authenticate_sender(const Packet& p, const DecryptOptions& opts) {
-    // Pinned signers first, with the errors receivers have always seen:
-    // each signature against its pin, then the binding.
+    // Pinned signers first: each signature against its pin, then the
+    // binding.
     if (opts.expected_signer_ed25519_pk.has_value()) {
         if (auto s = packet_io::verify_classical_signature(
                 p, *opts.expected_signer_ed25519_pk, opts.session_id); !s) {
+            // Not the pin's signature. When it verifies under the key the
+            // packet is bound to, another key signed the packet: name both,
+            // so that a wrong pin or another sender reads differently from a
+            // damaged or forged packet, which stays SignatureVerifyFailed.
+            // This says only who signed. Like every sender check it runs
+            // before the receiver's key is used, so the AEAD is not
+            // consulted: a packet whose binding was rewritten and re-signed
+            // on the way is signed by whoever re-signed it, and named so.
+            if (s.error().code == ErrorCode::SignatureVerifyFailed) {
+                if (const auto signer = other_ed25519_signer(p, opts)) {
+                    return err(ErrorCode::UnexpectedSigner,
+                               "the packet is signed by Ed25519 key " + key_fingerprint(*signer) +
+                                   ", not by the pinned key " +
+                                   key_fingerprint(*opts.expected_signer_ed25519_pk));
+                }
+            }
             return std::unexpected{s.error()};
         }
     }
     if (opts.pqc_verifier != nullptr) {
+        // A PQC pin never gives UnexpectedSigner. The packet carries only
+        // the PQC signer's key id, not its public key, so a signature that
+        // fails under the pin cannot be checked under the packet's own key.
+        // Nor does the key id tell anything: a packet signed by another PQC
+        // key, a forged one (any key id next to a signature that verifies
+        // under no key) and one whose key id was damaged on the way all
+        // carry a key id other than the pin's. Naming that key id would
+        // report forged and damaged packets as another signer's, so the
+        // error stays the verifier's (SignatureVerifyFailed, or
+        // SignatureTypeMismatch).
         if (auto s = packet_io::verify_pqc_signature(
                 p, *opts.pqc_verifier, opts.session_id); !s) {
             return std::unexpected{s.error()};

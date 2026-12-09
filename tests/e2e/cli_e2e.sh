@@ -478,9 +478,7 @@ pass "signed round trip"
 expect_fail "unsigned packet rejected when a signer is pinned" "signature" \
     "$BIN" decrypt --rx-pk keys/receiver_x25519_pk.bin --rx-sk keys/receiver_x25519_sk.bin \
     --expect-signer keys/sender_ed25519_pk.bin --in c1.bin --out t.txt
-expect_fail "packet from a different signer is rejected" "signature" \
-    "$BIN" decrypt --rx-pk keys/receiver_x25519_pk.bin --rx-sk keys/receiver_x25519_sk.bin \
-    --expect-signer mallory/sender_ed25519_pk.bin --in s1.bin --out t.txt
+# A packet signed by a different key: see the sender authentication checks.
 
 # ---------------------------------------------------------------- sender authentication (NKX-AUD-006)
 # decrypt requires a pinned signer by default. --allow-unauthenticated takes
@@ -536,7 +534,8 @@ grep -q "fingerprint" anon_s1.out && fail "an unpinned signer's key was reported
 pass "--allow-unauthenticated accepts anonymous packets and claims nothing about the sender"
 
 # Signature layout of s1.bin: the 64-byte Ed25519 signature ends the packet,
-# flag 0x01 in byte 1 announces it, flag 0x10 binds the signer (in the AEAD).
+# flag 0x01 in byte 1 announces it, flag 0x10 binds the signer (in the AEAD)
+# with the signer's public key in bytes 70-101.
 edit_packet s1.bin s1_badsig.bin 'd[-10] ^= 0x01'
 edit_packet s1.bin s1_stripped.bin 'del d[-64:]; d[1] &= 0xFE'
 edit_packet c1.bin c1_added.bin 'd[1] |= 0x01; d += open("s1.bin", "rb").read()[-64:]'
@@ -550,6 +549,41 @@ expect_fail "a stripped signature is refused under the pin" "SignatureMissing" \
     dec_x25519 --expect-signer keys/sender_ed25519_pk.bin --in s1_stripped.bin --out keep.txt
 cmp -s keep.orig keep.txt || fail "a rejected packet changed an existing output file"
 pass "invalid, stripped and unbound signatures are refused and leave --out untouched"
+
+# A packet that another key signed, pinned with a key from gen-signer that
+# did not sign it. The signature verifies under the key bound in the packet,
+# so the error names that key and the pinned one by the fingerprint of the
+# sender line. It exits 2 like any rejected packet and writes nothing: not
+# a new --out, not over an existing one, no temporary file.
+other_signer_err="ERR: UnexpectedSigner: the packet is signed by Ed25519 key $(fingerprint keys/sender_ed25519_pk.bin), not by the pinned key $(fingerprint mallory/sender_ed25519_pk.bin)"
+rm -f other.txt
+for target in other.txt keep.txt; do
+    set +e
+    out="$(dec_x25519 --expect-signer mallory/sender_ed25519_pk.bin --in s1.bin --out "$target" 2>&1)"; rc=$?
+    set -e
+    [ "$rc" -eq 2 ] || { echo "$out" >&2; fail "a packet signed by another key: exit code $rc, expected 2"; }
+    [ "$out" = "$other_signer_err" ] || { echo "$out" >&2; fail "a packet signed by another key must name both keys"; }
+done
+[ ! -e other.txt ] || fail "a packet signed by another key created --out"
+cmp -s keep.orig keep.txt || fail "a packet signed by another key changed an existing --out"
+[ "$(ls -A | grep -c '\.tmp-' || true)" -eq 0 ] || fail "a packet signed by another key left a temporary file behind"
+pass "a packet signed by another key names both keys and writes nothing"
+
+# One bit flipped in it (in the signer binding, the ciphertext or the
+# signature) and no key signed it: SignatureVerifyFailed under the other
+# key's pin and under its own, never UnexpectedSigner.
+for flip in 'd[75] ^= 0x01' 'd[-70] ^= 0x01' 'd[-10] ^= 0x01'; do
+    edit_packet s1.bin s1_flip.bin "$flip"
+    for pin in mallory keys; do
+        set +e
+        out="$(dec_x25519 --expect-signer "$pin/sender_ed25519_pk.bin" --in s1_flip.bin --out other.txt 2>&1)"; rc=$?
+        set -e
+        [ "$rc" -eq 2 ] && [ "$out" = "ERR: SignatureVerifyFailed: signature verification failed" ] \
+            || { echo "$out" >&2; fail "$flip under the $pin pin: exit code $rc, expected SignatureVerifyFailed (2)"; }
+    done
+done
+[ ! -e other.txt ] || fail "a corrupted packet created --out"
+pass "with one bit flipped, a packet signed by another key is SignatureVerifyFailed, never UnexpectedSigner"
 
 # ---------------------------------------------------------------- plaintext output (NC-10)
 # The plaintext goes to a new owner-only file next to --out, which replaces
@@ -798,12 +832,20 @@ dec_as_mallory() {
         --expect-signer mallory/sender_ed25519_pk.bin --replay-db rx.db --mac-key mac.key \
         --in "$1" --out "$2"
 }
+# Under the first signer's pin the second signer's packet is refused as
+# signed by another key, before the replay check, so its counter stays
+# unused: the packet is accepted under its own signer's pin next.
+expect_fail "second signer's packet under the first signer's pin names both keys" \
+    "^ERR: UnexpectedSigner: the packet is signed by Ed25519 key $(fingerprint mallory/sender_ed25519_pk.bin), not by the pinned key $(fingerprint keys/sender_ed25519_pk.bin)$" \
+    dec_replay m1.bin t.txt
 dec_as_mallory m1.bin pm1.txt >/dev/null || fail "second signer's first packet must use its own counter"
 cmp -s msg.txt pm1.txt || fail "second signer plaintext mismatch"
 pass "independent signers keep independent replay counters"
 expect_fail "second signer's replay rejected" "replay" dec_as_mallory m1.bin t.txt
 expect_fail "first signer's replay still rejected" "replay" dec_replay r3.bin t.txt
-expect_fail "packet of one signer rejected under the other's pin" "signature" dec_as_mallory r1.bin t.txt
+expect_fail "packet of one signer rejected under the other's pin" \
+    "^ERR: UnexpectedSigner: the packet is signed by Ed25519 key $(fingerprint keys/sender_ed25519_pk.bin), not by the pinned key $(fingerprint mallory/sender_ed25519_pk.bin)$" \
+    dec_as_mallory r1.bin t.txt
 
 # Deleting the receiver's DB no longer resets the counters: the replay is
 # refused because the DB is gone, not accepted against a fresh, empty one.
@@ -871,7 +913,10 @@ if [ "$PQC" = "--pqc" ]; then
     expect_fail "a PQC signature without --expect-pqc-signer is refused" "SignatureUnverifiable" \
         "$BIN" decrypt --rx-pk pq/receiver_hybrid_pk.bin --rx-sk pq/receiver_hybrid_sk.bin \
         --allow-unauthenticated --in ks1.bin --out t.txt
-    expect_fail "PQC packet rejected under another PQC signer" "signature|binding" \
+    # Under another PQC pin no signer is named: the packet carries only the
+    # ML-DSA key id, so another key's signature cannot be told from a
+    # forged one. SignatureVerifyFailed, not UnexpectedSigner.
+    expect_fail "PQC packet rejected under another PQC signer" "^ERR: SignatureVerifyFailed: " \
         "$BIN" decrypt --rx-pk pq/receiver_hybrid_pk.bin --rx-sk pq/receiver_hybrid_sk.bin \
         --expect-pqc-signer pqm/sender_mldsa87_pk.bin --pqc-sig-type mldsa \
         --in ks1.bin --out t.txt

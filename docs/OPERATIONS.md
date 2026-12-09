@@ -218,6 +218,14 @@ ERR: AeadAuthFailed: aead decrypt failed (auth)
 
 The packet was tampered with in transit or the wrong receiver key was used. Verify that `--rx-pk` and `--rx-sk` match, then treat any failure with correct keys as a tamper event.
 
+### UnexpectedSigner
+
+```
+ERR: UnexpectedSigner: the packet is signed by Ed25519 key <fingerprint>, not by the pinned key <fingerprint>
+```
+
+The packet carries a valid signature by another Ed25519 key than the one `--expect-signer` pins. The fingerprints are those of the `sender:` line. Compare the first one with `b2sum -l 256 <pk-file>` of the sender keys you know: if it matches one, the wrong key was pinned; otherwise the sender's key changed without notice or the packet came from someone else, so alert and investigate. A damaged or forged signature gives `SignatureVerifyFailed` instead.
+
 ### SignatureVerifyFailed / SignerBindingMismatch
 
 ```
@@ -225,4 +233,4 @@ ERR: SignatureVerifyFailed: pqc signature verification failed
 ERR: SignerBindingMismatch: packet is not bound to the pinned PQC signer
 ```
 
-The signature does not verify under the pinned key, or the packet is bound to a different signer. Signatures are checked before decryption, so a tampered packet also ends here. Either the sender's key rotated without notifying you, or the packet came from someone else. Alert and investigate.
+The signature does not verify under the pinned key, or the packet is bound to a different signer. Signatures are checked before decryption, so a tampered packet also ends here. Either the sender's key rotated without notifying you, or the packet came from someone else (with `--expect-signer`, a valid signature by another key is `UnexpectedSigner`, above). Alert and investigate.

@@ -430,16 +430,6 @@ static void cli_check(const nocturne::Status& s) {
     }
 }
 
-// The fingerprint decrypt prints for a verified signer: the BLAKE2b-256 hash
-// of the pinned public key file, as `b2sum -l 256 <file>` prints it.
-static std::string key_fingerprint(nocturne::BytesView public_key) {
-    std::array<std::uint8_t, 32> hash{};
-    crypto_generichash(hash.data(), hash.size(), public_key.data(), public_key.size(), nullptr, 0);
-    std::array<char, 2 * 32 + 1> hex{};
-    sodium_bin2hex(hex.data(), hex.size(), hash.data(), hash.size());
-    return std::string{hex.data(), 2 * 32};
-}
-
 int main(int argc, char** argv) {
     try {
         nocturne::check_sodium();
@@ -936,7 +926,9 @@ int main(int argc, char** argv) {
 
             // Success is reported last, with the sender: each pinned signer
             // that verified, named by the option that pinned it, or
-            // UNAUTHENTICATED.
+            // UNAUTHENTICATED. The fingerprint is the BLAKE2b-256 hash of the
+            // pinned public key file, as `b2sum -l 256 <file>` prints it; an
+            // UnexpectedSigner error names keys the same way.
             std::cout << "Decrypted (" << (is_pqc ? "PQC/KEM" : "X25519") << ") -> " << out
                       << " (" << dec->plaintext.size() << " bytes)\n";
             if (!dec->sender.authenticated()) {
@@ -944,11 +936,13 @@ int main(int argc, char** argv) {
             }
             if (dec->sender.ed25519_pk) {
                 std::cout << "sender: Ed25519 (--expect-signer) key fingerprint "
-                          << key_fingerprint(*dec->sender.ed25519_pk) << " (pinned, signature verified)\n";
+                          << nocturne::key_fingerprint(*dec->sender.ed25519_pk)
+                          << " (pinned, signature verified)\n";
             }
             if (dec->sender.pqc && pqc_vptr != nullptr) {
                 std::cout << "sender: " << nocturne::pqc::sig_type_to_string(dec->sender.pqc->type)
-                          << " (--expect-pqc-signer) key fingerprint " << key_fingerprint(pqc_vptr->public_key)
+                          << " (--expect-pqc-signer) key fingerprint "
+                          << nocturne::key_fingerprint(pqc_vptr->public_key)
                           << " (pinned, signature verified)\n";
             }
             return 0;
