@@ -1772,6 +1772,12 @@ class PolicyFixture {
         const Bytes pq_alice      = seal(EncryptOptions{.aad = kAad, .pqc_signer = &pq_alice_.signer});
         const Bytes both_alice    = seal(EncryptOptions{.aad = kAad, .signer = &alice_, .pqc_signer = &pq_alice_.signer});
         const Bytes ed_mallory    = seal(EncryptOptions{.aad = kAad, .signer = &mallory_});
+        const Bytes both_mallory  = seal(EncryptOptions{.aad = kAad, .signer = &mallory_, .pqc_signer = &pq_mallory_.signer});
+        // Alice's PQC key with another Ed25519 key (Mallory's here; in
+        // practice, say, a new Ed25519 key of Alice's that the receiver has
+        // not pinned yet).
+        const Bytes ed_mallory_pq_alice =
+            seal(EncryptOptions{.aad = kAad, .signer = &mallory_, .pqc_signer = &pq_alice_.signer});
 
         add("unsigned", unsigned_wire);
         add("ed-alice", ed_alice);
@@ -1779,8 +1785,19 @@ class PolicyFixture {
         add("both-alice", both_alice);
         add("ed-mallory", ed_mallory);
         add("pq-mallory", seal(EncryptOptions{.aad = kAad, .pqc_signer = &pq_mallory_.signer}));
-        add("both-mallory", seal(EncryptOptions{.aad = kAad, .signer = &mallory_, .pqc_signer = &pq_mallory_.signer}));
+        add("both-mallory", both_mallory);
         add("ed-mallory-invalid", edit(ed_mallory, [](Packet& p) { (*p.signature)[0] ^= 0x01; }));
+        // Mallory's packet with its PQC block damaged, stripped or added on
+        // the way. Neither her Ed25519 signature nor the AEAD associated data
+        // covers the signature blocks or their flags, so her Ed25519
+        // signature still verifies: the packet was changed all the same.
+        add("both-mallory-pq-invalid", edit(both_mallory, [](Packet& p) { p.pqc_sig[0] ^= 0x01; }));
+        add("both-mallory-pq-stripped", edit(both_mallory, strip_pqc));
+        add("ed-mallory-pq-added-unbound", edit(ed_mallory, [this](Packet& p) {
+                REQUIRE(packet_io::attach_pqc_signature(p, pq_mallory_.signer, "").has_value());
+            }));
+        add("ed-mallory-pq-alice", ed_mallory_pq_alice);
+        add("ed-mallory-pq-alice-invalid", edit(ed_mallory_pq_alice, [](Packet& p) { p.pqc_sig[0] ^= 0x01; }));
         // The signer binding rewritten on the way by someone who cannot sign
         // for the new key: Alice's packet bound to Mallory, and Mallory's
         // bound to Alice. No key signed either result.
@@ -1920,7 +1937,17 @@ TEST_CASE("sender policy: the outcome of every policy for every kind of packet",
     // signature, as before. Mallory, who re-signed Alice's packet, did.
     fx.check("ed-pin", "ed-mallory",       rejected(UnexpectedSigner));
     fx.check("ed-pin", "pq-mallory",       rejected(SignatureMissing));
-    fx.check("ed-pin", "both-mallory",     rejected(UnexpectedSigner));
+    // A PQC signature in the packet must check out too, and without a PQC
+    // pin it cannot: the packet carries only the PQC key id, so Mallory's
+    // PQC signature cannot be told from a damaged one. Damaged, stripped or
+    // added on the way, the PQC block changed outside what the Ed25519
+    // signature covers. Each stays an invalid signature, as before.
+    fx.check("ed-pin", "both-mallory",     rejected(SignatureVerifyFailed));
+    fx.check("ed-pin", "both-mallory-pq-invalid", rejected(SignatureVerifyFailed));
+    fx.check("ed-pin", "both-mallory-pq-stripped", rejected(SignatureVerifyFailed));
+    fx.check("ed-pin", "ed-mallory-pq-added-unbound", rejected(SignatureVerifyFailed));
+    fx.check("ed-pin", "ed-mallory-pq-alice", rejected(SignatureVerifyFailed));
+    fx.check("ed-pin", "ed-mallory-pq-alice-invalid", rejected(SignatureVerifyFailed));
     fx.check("ed-pin", "ed-mallory-invalid", rejected(SignatureVerifyFailed));
     fx.check("ed-pin", "ed-rebound",       rejected(SignatureVerifyFailed));
     fx.check("ed-pin", "ed-mallory-rebound", rejected(SignatureVerifyFailed));
@@ -1946,6 +1973,13 @@ TEST_CASE("sender policy: the outcome of every policy for every kind of packet",
     // id, so Mallory's valid PQC signature cannot be told from a forged one.
     fx.check("pq-pin", "pq-mallory",       rejected(SignatureVerifyFailed));
     fx.check("pq-pin", "both-mallory",     rejected(SignatureVerifyFailed));
+    fx.check("pq-pin", "both-mallory-pq-invalid", rejected(SignatureVerifyFailed));
+    fx.check("pq-pin", "both-mallory-pq-stripped", rejected(SignatureMissing));
+    fx.check("pq-pin", "ed-mallory-pq-added-unbound", rejected(SignatureVerifyFailed));
+    // Alice's PQC signature verifies under the pin, and the Ed25519 one
+    // under the key bound in the packet, which is not reported.
+    fx.check("pq-pin", "ed-mallory-pq-alice", kPqcPin);
+    fx.check("pq-pin", "ed-mallory-pq-alice-invalid", rejected(SignatureVerifyFailed));
     fx.check("pq-pin", "ed-mallory-invalid", rejected(SignatureMissing));
     fx.check("pq-pin", "ed-rebound",       rejected(SignatureMissing));
     fx.check("pq-pin", "ed-mallory-rebound", rejected(SignatureMissing));
@@ -1966,7 +2000,16 @@ TEST_CASE("sender policy: the outcome of every policy for every kind of packet",
     fx.check("both-pins", "both-alice",       kBothPins);
     fx.check("both-pins", "ed-mallory",       rejected(UnexpectedSigner));
     fx.check("both-pins", "pq-mallory",       rejected(SignatureMissing));
-    fx.check("both-pins", "both-mallory",     rejected(UnexpectedSigner));
+    // Mallory's PQC signature does not verify under Alice's PQC pin, and
+    // cannot be told from a damaged one: an invalid signature. Alice's PQC
+    // signature next to Mallory's Ed25519 one does verify, so that packet
+    // checks out and names Mallory's Ed25519 key, unless it was damaged.
+    fx.check("both-pins", "both-mallory",     rejected(SignatureVerifyFailed));
+    fx.check("both-pins", "both-mallory-pq-invalid", rejected(SignatureVerifyFailed));
+    fx.check("both-pins", "both-mallory-pq-stripped", rejected(SignatureVerifyFailed));
+    fx.check("both-pins", "ed-mallory-pq-added-unbound", rejected(SignatureVerifyFailed));
+    fx.check("both-pins", "ed-mallory-pq-alice", rejected(UnexpectedSigner));
+    fx.check("both-pins", "ed-mallory-pq-alice-invalid", rejected(SignatureVerifyFailed));
     fx.check("both-pins", "ed-mallory-invalid", rejected(SignatureVerifyFailed));
     fx.check("both-pins", "ed-rebound",       rejected(SignatureVerifyFailed));
     fx.check("both-pins", "ed-mallory-rebound", rejected(SignatureVerifyFailed));
@@ -1991,6 +2034,11 @@ TEST_CASE("sender policy: the outcome of every policy for every kind of packet",
     fx.check("anonymous", "ed-mallory",       kAnonymous);
     fx.check("anonymous", "pq-mallory",       rejected(SignatureUnverifiable));
     fx.check("anonymous", "both-mallory",     rejected(SignatureUnverifiable));
+    fx.check("anonymous", "both-mallory-pq-invalid", rejected(SignatureUnverifiable));
+    fx.check("anonymous", "both-mallory-pq-stripped", rejected(SignatureMissing));
+    fx.check("anonymous", "ed-mallory-pq-added-unbound", rejected(SignerBindingMismatch));
+    fx.check("anonymous", "ed-mallory-pq-alice", rejected(SignatureUnverifiable));
+    fx.check("anonymous", "ed-mallory-pq-alice-invalid", rejected(SignatureUnverifiable));
     fx.check("anonymous", "ed-mallory-invalid", rejected(SignatureVerifyFailed));
     fx.check("anonymous", "ed-rebound",       rejected(SignatureVerifyFailed));
     fx.check("anonymous", "ed-mallory-rebound", rejected(SignatureVerifyFailed));
@@ -2010,35 +2058,68 @@ TEST_CASE("sender policy: the outcome of every policy for every kind of packet",
 
 TEST_CASE("sender policy: only an intact packet signed by another key names that key",
           "[packet][security][sender-policy]") {
-    // A receiver that pins Alice gets Mallory's packet. Intact, it carries a
-    // valid signature by the key it is bound to, so decrypt names both keys.
-    // With any one bit flipped, no key signed it: if it still parses, it
-    // fails the signature check (SignatureVerifyFailed), otherwise with the
-    // parser's error. It is never reported as signed by another key.
+    // A receiver that pins Alice gets a packet with Mallory's Ed25519
+    // signature. Intact, it names both keys when every signature in it
+    // checks out: Mallory's under the key the packet is bound to and, when
+    // the packet carries a PQC signature too, that one under the receiver's
+    // PQC pin. A PQC signature the receiver cannot verify (no PQC pin, or by
+    // another PQC key than the pin: only the key id travels) leaves it an
+    // invalid signature. With any one bit flipped, the packet was changed on
+    // the way: if it still parses, it fails the signature check
+    // (SignatureVerifyFailed), otherwise with the parser's error. It is
+    // never reported as signed by another key. The PQC block is outside
+    // what the Ed25519 signature and the AEAD associated data cover, so a
+    // flip there is caught only if the PQC signature is checked as well.
     init_once();
-    auto      rx = gen_x25519();
-    MemSigner alice;
-    MemSigner mallory;
-    const DecryptOptions pin_alice{.expected_signer_ed25519_pk = alice.pk()};
-    const auto wire = encrypt_packet(rx.pk, kPlain, EncryptOptions{.aad = kAad, .signer = &mallory});
-    REQUIRE(wire.has_value());
+    auto                rx         = gen_x25519();
+    MemSigner           alice;
+    MemSigner           mallory;
+    const PqcPathSigner pq_alice   = make_pqc_path_signer(pqc::SigType::CLASSIC_ED25519);
+    const PqcPathSigner pq_mallory = make_pqc_path_signer(pqc::SigType::CLASSIC_ED25519);
+    const DecryptOptions ed_pin{.expected_signer_ed25519_pk = alice.pk()};
+    const DecryptOptions both_pins{.expected_signer_ed25519_pk = alice.pk(), .pqc_verifier = &pq_alice.verifier};
 
-    const auto intact = decrypt_packet(rx.pk, rx.sk.bytes(), *wire, pin_alice);
-    REQUIRE_FALSE(intact.has_value());
-    REQUIRE(intact.error().code == ErrorCode::UnexpectedSigner);
-    REQUIRE(intact.error().message == signed_by_other(mallory.pk(), alice.pk()));
+    struct Case {
+        const char*            name;
+        const PqcSignerConfig* pqc_signer;  // the PQC signature next to Mallory's Ed25519 one, if any
+        const DecryptOptions*  policy;
+        bool                   named;       // whether the intact packet names Mallory's key
+    };
+    const Case cases[] = {
+        {"Ed25519 only, Ed25519 pin", nullptr, &ed_pin, true},
+        {"Ed25519 only, both pins", nullptr, &both_pins, true},
+        {"and Mallory's PQC signature, Ed25519 pin", &pq_mallory.signer, &ed_pin, false},
+        {"and Mallory's PQC signature, both pins", &pq_mallory.signer, &both_pins, false},
+        {"and Alice's PQC signature, both pins", &pq_alice.signer, &both_pins, true},
+    };
+    for (const Case& c : cases) {
+        CAPTURE(c.name);
+        const auto wire = encrypt_packet(rx.pk, kPlain,
+                                         EncryptOptions{.aad = kAad, .signer = &mallory, .pqc_signer = c.pqc_signer});
+        REQUIRE(wire.has_value());
 
-    for (std::size_t i = 0; i < wire->size(); ++i) {
-        for (int bit = 0; bit < 8; ++bit) {
-            Bytes t = *wire;
-            t[i] ^= static_cast<std::uint8_t>(1u << bit);
-            CAPTURE(i, bit);
-            const auto r = decrypt_packet(rx.pk, rx.sk.bytes(), t, pin_alice);
-            REQUIRE_FALSE(r.has_value());
-            CAPTURE(r.error().name(), r.error().message);
-            const auto parsed = deserialize(t);
-            REQUIRE(r.error().code == (parsed ? ErrorCode::SignatureVerifyFailed : parsed.error().code));
-            REQUIRE(r.error().code != ErrorCode::UnexpectedSigner);
+        const auto intact = decrypt_packet(rx.pk, rx.sk.bytes(), *wire, *c.policy);
+        REQUIRE_FALSE(intact.has_value());
+        CAPTURE(intact.error().name(), intact.error().message);
+        if (c.named) {
+            REQUIRE(intact.error().code == ErrorCode::UnexpectedSigner);
+            REQUIRE(intact.error().message == signed_by_other(mallory.pk(), alice.pk()));
+        } else {
+            REQUIRE(intact.error().code == ErrorCode::SignatureVerifyFailed);
+        }
+
+        for (std::size_t i = 0; i < wire->size(); ++i) {
+            for (int bit = 0; bit < 8; ++bit) {
+                Bytes t = *wire;
+                t[i] ^= static_cast<std::uint8_t>(1u << bit);
+                CAPTURE(i, bit);
+                const auto r = decrypt_packet(rx.pk, rx.sk.bytes(), t, *c.policy);
+                REQUIRE_FALSE(r.has_value());
+                CAPTURE(r.error().name(), r.error().message);
+                const auto parsed = deserialize(t);
+                REQUIRE(r.error().code == (parsed ? ErrorCode::SignatureVerifyFailed : parsed.error().code));
+                REQUIRE(r.error().code != ErrorCode::UnexpectedSigner);
+            }
         }
     }
 }
@@ -2544,6 +2625,20 @@ TEST_CASE("sender policy: the KEM path applies the same rules, ML-DSA-87 include
     REQUIRE_FALSE(other.has_value());
     REQUIRE(other.error().code == ErrorCode::UnexpectedSigner);
     REQUIRE(other.error().message == signed_by_other(alice.pk(), mallory.pk()));
+    // Signed with ML-DSA-87 too: under another Ed25519 pin alone the ML-DSA
+    // signature cannot be verified, so the packet is not named as Alice's.
+    // With the ML-DSA key pinned as well it checks out and is, unless its
+    // ML-DSA signature was damaged on the way.
+    const Bytes both_wire = seal(EncryptOptions{.signer = &alice, .pqc_signer = &mldsa.signer});
+    refused(both_wire, DecryptOptions{.expected_signer_ed25519_pk = mallory.pk()}, ErrorCode::SignatureVerifyFailed);
+    const DecryptOptions other_and_mldsa{.expected_signer_ed25519_pk = mallory.pk(), .pqc_verifier = &mldsa.verifier};
+    const auto named = dec(both_wire, other_and_mldsa);
+    REQUIRE_FALSE(named.has_value());
+    REQUIRE(named.error().code == ErrorCode::UnexpectedSigner);
+    REQUIRE(named.error().message == signed_by_other(alice.pk(), mallory.pk()));
+    Packet damaged = parse(both_wire);
+    damaged.pqc_sig[100] ^= 0x01;
+    refused(reserialize(damaged), other_and_mldsa, ErrorCode::SignatureVerifyFailed);
     auto unpinned = dec(ed_wire, anonymous());
     REQUIRE(plaintext_of(unpinned) == kPlain);
     REQUIRE_FALSE(unpinned->sender.authenticated());

@@ -213,7 +213,8 @@ struct DecryptOptions {
     /// (@c FLAG_HAS_SIGNER_ED, else @c SignerBindingMismatch) and to carry
     /// a valid classical signature by it. An unsigned packet against a
     /// pinned signer is rejected. A packet validly signed by the other
-    /// Ed25519 key it is bound to gives @c UnexpectedSigner, whose message
+    /// Ed25519 key it is bound to, whose other signatures check out too
+    /// (see @ref decrypt_packet), gives @c UnexpectedSigner, whose message
     /// names both keys by @ref key_fingerprint.
     std::optional<std::array<std::uint8_t, crypto_sign_PUBLICKEYBYTES>>
         expected_signer_ed25519_pk;
@@ -380,12 +381,17 @@ struct DecryptedPacket {
 ///   - a pinned signer: the packet is bound to it and its signature
 ///     verifies against the pin;
 ///   - a pinned Ed25519 signer whose signature does not verify: when the
-///     packet is bound to another Ed25519 key and the signature verifies
-///     under that key, another key signed the packet
-///     (@c UnexpectedSigner, naming both keys); otherwise the signature is
-///     damaged or forged (@c SignatureVerifyFailed). A pinned PQC signer
-///     has no such distinction: the packet carries only the PQC key id,
-///     so a signature by another PQC key is @c SignatureVerifyFailed;
+///     packet is bound to another Ed25519 key, the signature verifies
+///     under that key, and the packet either carries no PQC signature and
+///     no PQC binding, or is bound to the pinned PQC signer and carries a
+///     PQC signature that verifies under it, another key signed the packet
+///     (@c UnexpectedSigner, naming both keys). Otherwise it is
+///     @c SignatureVerifyFailed: a damaged or forged signature, a PQC
+///     signature stripped or added on the way (the signature blocks are
+///     outside what the Ed25519 signature and the AEAD cover), or a PQC
+///     signature the receiver cannot verify. A pinned PQC signer has no
+///     such distinction: the packet carries only the PQC key id, so a
+///     signature by another PQC key is @c SignatureVerifyFailed;
 ///   - an Ed25519 signature that is not pinned (AllowAnonymous, or only a
 ///     PQC pin): it verifies against the bound key in the packet;
 ///   - a PQC signature that is not pinned cannot be verified (the packet
@@ -414,9 +420,13 @@ struct DecryptedPacket {
 ///         - @c ErrorCode::SignatureVerifyFailed /
 ///           @c SignatureTypeMismatch — a signature does not verify,
 ///         - @c ErrorCode::UnexpectedSigner — the pinned Ed25519 signer did
-///           not sign the packet, the other Ed25519 key it is bound to did;
-///           the message names both keys. Like every sender error it is
-///           decided before the AEAD, from the signature alone,
+///           not sign the packet, the other Ed25519 key it is bound to did,
+///           and its other signatures check out; the message names both
+///           keys. Like every sender error it is decided before the AEAD,
+///           from the signatures alone, so it does not mean the packet
+///           would decrypt: one that key's holder made for another
+///           receiver, signed over a damaged ciphertext, or re-signed after
+///           binding another sender's packet to its key gives it too,
 ///         - @c ErrorCode::SignatureUnverifiable — a PQC signature
 ///           without a pinned PQC verifier,
 ///         - @c ErrorCode::RotationStale — @c rotation_id below

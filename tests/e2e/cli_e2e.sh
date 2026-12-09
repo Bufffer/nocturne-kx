@@ -927,6 +927,49 @@ if [ "$PQC" = "--pqc" ]; then
         "$BIN" encrypt --rx-pk pq/receiver_hybrid_pk.bin --kem hybrid \
         --pqc-sign-key pqs/sender_mldsa87_sk.bin --pqc-sign-pk pqm/sender_mldsa87_pk.bin \
         --pqc-sig-type mldsa --in msg.txt --out t.bin
+
+    # A packet signed with an Ed25519 and an ML-DSA-87 key, under another
+    # key's --expect-signer. Neither the Ed25519 signature nor the AEAD
+    # associated data covers the signature blocks, so its Ed25519 signature
+    # verifies whatever happened to the ML-DSA block on the way. It names the
+    # Ed25519 key that signed it only when the ML-DSA signature checks out
+    # too, under --expect-pqc-signer; damaged, stripped or added on the way,
+    # or not verifiable for want of that pin, it is SignatureVerifyFailed.
+    "$BIN" encrypt --rx-pk keys/receiver_x25519_pk.bin --sign-hsm-uri "file://$WORK/keys/sender_ed25519_sk.bin" \
+        --pqc-sign-key pqs/sender_mldsa87_sk.bin --pqc-sign-pk pqs/sender_mldsa87_pk.bin \
+        --pqc-sig-type mldsa --in msg.txt --out d1.bin >/dev/null
+    dec_x25519 --expect-signer keys/sender_ed25519_pk.bin --expect-pqc-signer pqs/sender_mldsa87_pk.bin \
+        --pqc-sig-type mldsa --in d1.bin --out pd1.txt >/dev/null || fail "dual-signed round trip"
+    cmp -s msg.txt pd1.txt || fail "dual-signed round trip mismatch"
+    # The ML-DSA block, [1B type][4B LE length][4627B signature], comes
+    # right before the 64-byte Ed25519 signature; flag 0x08 announces it.
+    mldsa_block='n = 4627; b = len(s) - 64 - 5 - n; assert s[b + 1:b + 5] == n.to_bytes(4, "little")'
+    edit_packet d1.bin d1_pqflip.bin "s = d; $mldsa_block; d[b + 5 + 100] ^= 0x01"
+    edit_packet d1.bin d1_pqstripped.bin "s = d; $mldsa_block; del d[b:b + 5 + n]; d[1] &= 0xF7"
+    edit_packet s1.bin s1_pqadded.bin "s = open('d1.bin', 'rb').read(); $mldsa_block; d[-64:-64] = s[b:b + 5 + n]; d[1] |= 0x08"
+    dec_other_pin() {   # dec_other_pin <packet> [<options>...]: under another key's --expect-signer
+        local f="$1"; shift
+        dec_x25519 --expect-signer mallory/sender_ed25519_pk.bin "$@" --in "$f" --out other.txt
+    }
+    sig_failed="ERR: SignatureVerifyFailed: signature verification failed"
+    rm -f other.txt
+    for f in d1.bin d1_pqflip.bin d1_pqstripped.bin s1_pqadded.bin; do
+        for pqc_pin in no yes; do
+            want="$sig_failed"
+            [ "$f/$pqc_pin" != d1.bin/yes ] || want="$other_signer_err"
+            set +e
+            if [ "$pqc_pin" = yes ]; then
+                out="$(dec_other_pin "$f" --expect-pqc-signer pqs/sender_mldsa87_pk.bin --pqc-sig-type mldsa 2>&1)"; rc=$?
+            else
+                out="$(dec_other_pin "$f" 2>&1)"; rc=$?
+            fi
+            set -e
+            [ "$rc" -eq 2 ] && [ "$out" = "$want" ] \
+                || { echo "$out" >&2; fail "$f under another key's --expect-signer (PQC pin: $pqc_pin): exit code $rc, expected: $want"; }
+        done
+    done
+    [ ! -e other.txt ] || fail "a rejected dual-signed packet created --out"
+    pass "a dual-signed packet names another signer only when its ML-DSA signature checks out too"
 fi
 
 echo "== $PASS checks passed =="

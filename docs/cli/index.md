@@ -131,7 +131,7 @@ the integer is carried in `nocturne::Error` for library callers.
 | 305 | `SignerBindingMismatch` | The packet is bound to another signer, carries a signature without a binding, or (at encrypt) a signer's public key does not match its secret key. |
 | 306 | `SenderPolicyInvalid` | Library only: `DecryptOptions` pins no signer under the default policy, or combines a pin with `SenderPolicy::AllowAnonymous`. The CLI reports these as usage errors (exit 1). |
 | 307 | `SignatureUnverifiable` | The packet carries a PQC signature and no `--expect-pqc-signer` is given. |
-| 308 | `UnexpectedSigner` | The packet carries a valid Ed25519 signature by the key bound in it, which is not the `--expect-signer` key; the message names both keys by fingerprint. Never given for `--expect-pqc-signer`, whose packets carry only a key id. |
+| 308 | `UnexpectedSigner` | The packet carries a valid Ed25519 signature by the key bound in it, which is not the `--expect-signer` key, and its PQC signature, if any, verifies under `--expect-pqc-signer`; the message names both keys by fingerprint. Decided before the AEAD, so it does not mean the packet would decrypt. Never given for `--expect-pqc-signer`, whose packets carry only a key id. |
 | 400 | `KemEncapsulateFailed` | KEM encapsulation failed. |
 | 401 | `KemDecapsulateFailed` | KEM decapsulation failed. |
 | 403 | `KemSizeMismatch` | Key or ciphertext size does not match the KEM mode. |

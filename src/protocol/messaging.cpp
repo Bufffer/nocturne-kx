@@ -228,11 +228,22 @@ class SecretGuard {
 
 /// Receiver side, once the packet's Ed25519 signature failed to verify
 /// under the pinned key (@c opts.expected_signer_ed25519_pk is set): the
-/// key the packet is bound to, when that key made the signature and is not
-/// the pin. The signature covers the binding and everything else but the
-/// signature blocks, so only that key's holder can make one that verifies
-/// under it: a packet damaged or forged on the way verifies under no key
-/// and never names one here.
+/// key the packet is bound to, when that key is not the pin, made the
+/// Ed25519 signature, and the rest of the packet's signatures check out.
+/// Only then is the packet reported as signed by another key.
+///
+/// The Ed25519 signature covers the binding and everything else but the
+/// signature blocks and their flags, so only the bound key's holder can
+/// make one that verifies under it, and nothing it covers changed since.
+/// The PQC block is outside it (and outside the AEAD associated data), so
+/// it must check out on its own: absent, or bound to the pinned PQC key
+/// with a signature that verifies under that key. A PQC binding without
+/// its signature (stripped on the way), a PQC signature without a binding
+/// (added on the way) and a PQC signature the receiver cannot verify (no
+/// PQC pin, or bound to another PQC key: only the key id travels, so a
+/// damaged signature cannot be told from another key's) each mean the
+/// packet may have changed on the way, and name nobody. These checks need
+/// no key, so they run before the signatures are verified.
 [[nodiscard]] std::optional<std::array<std::uint8_t, crypto_sign_PUBLICKEYBYTES>>
 other_ed25519_signer(const Packet& p, const DecryptOptions& opts) {
     if ((p.flags & FLAG_HAS_SIGNER_ED) == 0 || !p.signer_ed25519_pk.has_value() ||
@@ -240,7 +251,22 @@ other_ed25519_signer(const Packet& p, const DecryptOptions& opts) {
                       crypto_sign_PUBLICKEYBYTES) == 0) {
         return std::nullopt;
     }
+    const bool pq_sig  = (p.flags & FLAG_HAS_PQC_SIG) != 0;
+    const bool pq_bind = (p.flags & FLAG_HAS_SIGNER_PQC) != 0 && p.signer_pqc_id.has_value();
+    if (pq_sig || pq_bind) {
+        if (!pq_sig || !pq_bind || opts.pqc_verifier == nullptr) {
+            return std::nullopt;
+        }
+        const auto pinned_id = pqc_signer_id(opts.pqc_verifier->type,
+                                             BytesView{opts.pqc_verifier->public_key});
+        if (sodium_memcmp(p.signer_pqc_id->data(), pinned_id.data(), pinned_id.size()) != 0) {
+            return std::nullopt;
+        }
+    }
     if (!packet_io::verify_classical_signature(p, *p.signer_ed25519_pk, opts.session_id)) {
+        return std::nullopt;
+    }
+    if (pq_sig && !packet_io::verify_pqc_signature(p, *opts.pqc_verifier, opts.session_id)) {
         return std::nullopt;
     }
     return p.signer_ed25519_pk;
@@ -259,13 +285,17 @@ other_ed25519_signer(const Packet& p, const DecryptOptions& opts) {
         if (auto s = packet_io::verify_classical_signature(
                 p, *opts.expected_signer_ed25519_pk, opts.session_id); !s) {
             // Not the pin's signature. When it verifies under the key the
-            // packet is bound to, another key signed the packet: name both,
-            // so that a wrong pin or another sender reads differently from a
-            // damaged or forged packet, which stays SignatureVerifyFailed.
-            // This says only who signed. Like every sender check it runs
-            // before the receiver's key is used, so the AEAD is not
-            // consulted: a packet whose binding was rewritten and re-signed
-            // on the way is signed by whoever re-signed it, and named so.
+            // packet is bound to and the packet's other signatures check out
+            // (other_ed25519_signer), another key signed the packet: name
+            // both, so that a wrong pin or another sender reads differently
+            // from a packet damaged, forged or changed on the way, which
+            // stays SignatureVerifyFailed. This speaks for the signatures
+            // only. Like every sender check it runs before the receiver's key
+            // is used, so the AEAD is not consulted: a packet that the bound
+            // key's holder made for another receiver, signed over a damaged
+            // ciphertext, or took from another sender, bound to its own key
+            // and re-signed, is named the same way, and the AEAD would
+            // reject each of them.
             if (s.error().code == ErrorCode::SignatureVerifyFailed) {
                 if (const auto signer = other_ed25519_signer(p, opts)) {
                     return err(ErrorCode::UnexpectedSigner,

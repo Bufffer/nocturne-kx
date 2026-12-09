@@ -69,7 +69,13 @@ appear to come from Alice.
 public key on the receiver, and `DecryptOptions{}` in the library pins
 nothing and therefore accepts nothing (`ErrorCode::SenderPolicyInvalid`).
 A valid Ed25519 signature by another key is `ErrorCode::UnexpectedSigner`,
-which names that key and the pinned one; any other signature that does
+which names that key and the pinned one, but only when every other
+signature in the packet checks out too: the signature blocks are outside
+what the Ed25519 signature and the AEAD cover, so a PQC signature
+damaged, stripped or added on the way, or one the receiver cannot verify,
+must not let a changed packet pass as another signer's. It is decided
+from the signatures, before the AEAD, so it does not mean the packet
+would decrypt. Any other signature that does
 not verify under the pin, including one by another PQC key (the packet
 carries only the PQC key's id), is `ErrorCode::SignatureVerifyFailed`; a
 packet missing a signature when one is expected is

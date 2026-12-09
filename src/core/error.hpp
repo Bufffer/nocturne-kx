@@ -68,7 +68,7 @@ enum class ErrorCode : std::uint16_t {
     SignerBindingMismatch       = 305,  ///< Packet not bound to the pinned signer, or signer pk ≠ signing key.
     SenderPolicyInvalid         = 306,  ///< Decrypt options unusable: no pinned signer under the default policy, or a pin with AllowAnonymous.
     SignatureUnverifiable       = 307,  ///< A signature is present that cannot be verified (a PQC signature without a pinned verifier).
-    UnexpectedSigner            = 308,  ///< Valid Ed25519 signature by the key the packet is bound to, which is not the pinned one.
+    UnexpectedSigner            = 308,  ///< Valid Ed25519 signature by the key the packet is bound to, which is not the pinned one; its other signatures check out too.
 
     // --- KEM ----------------------------------------------------------
     KemEncapsulateFailed        = 400,
