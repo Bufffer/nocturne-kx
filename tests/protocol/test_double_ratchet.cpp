@@ -16,6 +16,7 @@
 #include <cstring>
 #include <deque>
 #include <filesystem>
+#include <memory>
 #include <optional>
 #include <random>
 #include <set>
@@ -37,6 +38,8 @@
 #    define NOMINMAX
 #  endif
 #  include <windows.h>
+#  include <aclapi.h>
+#  include <sddl.h>
 #  include <winioctl.h>
 #else
 #  include <cerrno>
@@ -1031,6 +1034,19 @@ public:
     [[nodiscard]] bool client_connected() const noexcept {
         return ::WaitForSingleObject(connect_.hEvent, 0) == WAIT_OBJECT_0;
     }
+    /// What the server gets when it impersonates its client: ERROR_SUCCESS
+    /// for a token it can open, which identifies the client or lets the
+    /// server act as it. ERROR_CANNOT_IMPERSONATE: the client left no
+    /// context to impersonate; ERROR_CANT_OPEN_ANONYMOUS: an anonymous one.
+    [[nodiscard]] DWORD impersonation_error() const noexcept {
+        if (!::ImpersonateNamedPipeClient(pipe_)) return ::GetLastError();
+        HANDLE token = nullptr;
+        const DWORD error =
+            ::OpenThreadToken(::GetCurrentThread(), TOKEN_QUERY, TRUE, &token) ? ERROR_SUCCESS : ::GetLastError();
+        ::RevertToSelf();
+        if (token != nullptr) ::CloseHandle(token);
+        return error;
+    }
 
 private:
     std::wstring name_;
@@ -1038,6 +1054,142 @@ private:
     OVERLAPPED connect_{};
     bool waiting_ = false;
 };
+
+/// The error an ordinary reader gets when it opens @p p: CreateFileW for
+/// GENERIC_READ, sharing reading, without backup semantics. ERROR_SUCCESS
+/// when it can open it.
+DWORD ordinary_open_error(const std::filesystem::path& p) {
+    const HANDLE h = ::CreateFileW(p.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                                   FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return ::GetLastError();
+    ::CloseHandle(h);
+    return ERROR_SUCCESS;
+}
+
+/// While in scope, @p p has a protected DACL that lets everyone read its
+/// attributes and nothing more (its owner keeps READ_CONTROL and
+/// WRITE_DAC): what it is can be examined, its bytes cannot be read. The
+/// earlier DACL is put back when it goes out of scope.
+class AttributesOnlyAcl {
+public:
+    explicit AttributesOnlyAcl(std::filesystem::path p) : path_(std::move(p)) {
+        PSECURITY_DESCRIPTOR saved = nullptr;
+        REQUIRE(::GetNamedSecurityInfoW(path_.c_str(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr,
+                                        nullptr, &saved_dacl_, nullptr, &saved) == ERROR_SUCCESS);
+        saved_.reset(saved);
+        SECURITY_DESCRIPTOR_CONTROL control = 0;
+        DWORD revision = 0;
+        REQUIRE(::GetSecurityDescriptorControl(saved, &control, &revision));
+        saved_protected_ = (control & SE_DACL_PROTECTED) != 0;
+        // Everyone (WD): FILE_READ_ATTRIBUTES | SYNCHRONIZE.
+        PSECURITY_DESCRIPTOR sd = nullptr;
+        REQUIRE(::ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:P(A;;0x00100080;;;WD)", SDDL_REVISION_1,
+                                                                       &sd, nullptr));
+        const LocalMemory attributes_only{sd};
+        BOOL present = FALSE;
+        BOOL defaulted = FALSE;
+        PACL dacl = nullptr;
+        REQUIRE(::GetSecurityDescriptorDacl(sd, &present, &dacl, &defaulted));
+        REQUIRE(set_dacl(dacl, true) == ERROR_SUCCESS);
+    }
+    ~AttributesOnlyAcl() { set_dacl(saved_dacl_, saved_protected_); }
+    AttributesOnlyAcl(const AttributesOnlyAcl&) = delete;
+    AttributesOnlyAcl& operator=(const AttributesOnlyAcl&) = delete;
+
+private:
+    struct LocalFreer {
+        void operator()(void* memory) const noexcept { ::LocalFree(memory); }
+    };
+    using LocalMemory = std::unique_ptr<void, LocalFreer>;
+
+    DWORD set_dacl(PACL dacl, bool protect) const {
+        std::wstring name = path_.wstring();  // SetNamedSecurityInfoW takes a mutable name
+        return ::SetNamedSecurityInfoW(name.data(), SE_FILE_OBJECT,
+                                       DACL_SECURITY_INFORMATION | (protect ? PROTECTED_DACL_SECURITY_INFORMATION
+                                                                            : UNPROTECTED_DACL_SECURITY_INFORMATION),
+                                       nullptr, nullptr, dacl, nullptr);
+    }
+
+    std::filesystem::path path_;
+    LocalMemory saved_;          // owns the security descriptor that holds saved_dacl_
+    PACL saved_dacl_ = nullptr;
+    bool saved_protected_ = false;
+};
+
+/// While in scope, SeBackupPrivilege is enabled in this process's token
+/// where the token holds it, as an elevated administrator's does (Cygwin
+/// enables it in such processes). Its earlier state is put back when it
+/// goes out of scope.
+class BackupPrivilege {
+public:
+    BackupPrivilege() {
+        if (!::OpenProcessToken(::GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &token_)) {
+            token_ = nullptr;
+            return;
+        }
+        TOKEN_PRIVILEGES enable{};
+        enable.PrivilegeCount = 1;
+        enable.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+        if (!::LookupPrivilegeValueW(nullptr, L"SeBackupPrivilege", &enable.Privileges[0].Luid)) return;
+        DWORD size = 0;
+        // It succeeds with ERROR_NOT_ALL_ASSIGNED where the token does not
+        // hold the privilege. previous_ lists what it changed: nothing, if
+        // the privilege was enabled already.
+        enabled_ = ::AdjustTokenPrivileges(token_, FALSE, &enable, sizeof previous_, &previous_, &size) &&
+                   ::GetLastError() == ERROR_SUCCESS;
+    }
+    ~BackupPrivilege() {
+        if (enabled_) ::AdjustTokenPrivileges(token_, FALSE, &previous_, 0, nullptr, nullptr);
+        if (token_ != nullptr) ::CloseHandle(token_);
+    }
+    BackupPrivilege(const BackupPrivilege&) = delete;
+    BackupPrivilege& operator=(const BackupPrivilege&) = delete;
+
+    [[nodiscard]] bool enabled() const noexcept { return enabled_; }
+
+private:
+    HANDLE token_ = nullptr;
+    TOKEN_PRIVILEGES previous_{};
+    bool enabled_ = false;
+};
+
+/// That inspect_session_file() calls @p file Unreadable, and leaves it
+/// unchanged, where an ordinary reader is refused too: while another handle
+/// holds it and shares nothing, while another handle may write it, and
+/// while its ACL lets this process read its attributes alone. Each case
+/// also checks that an ordinary reader is refused; where it is not, the
+/// case cannot tell anything about the inspector.
+void check_unreadable_where_an_ordinary_reader_is_refused(const std::filesystem::path& file,
+                                                         const nocturne::SecretBytes& legacy,
+                                                         std::filesystem::file_time_type mtime) {
+    SECTION("another handle holds it and shares nothing") {
+        const HANDLE held = ::CreateFileW(file.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING,
+                                          FILE_ATTRIBUTE_NORMAL, nullptr);
+        REQUIRE(held != INVALID_HANDLE_VALUE);
+        const DWORD ordinary = ordinary_open_error(file);
+        const nocturne::SessionFileRefusal refusal = RatchetSessionManager::inspect_session_file(file);
+        ::CloseHandle(held);
+        CHECK(ordinary == ERROR_SHARING_VIOLATION);
+        CHECK(refusal.status == SessionFileStatus::Unreadable);
+    }
+    SECTION("another handle may write it") {
+        // It shares reading, but a reader that shares no writing is refused.
+        const HANDLE writer = ::CreateFileW(file.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        REQUIRE(writer != INVALID_HANDLE_VALUE);
+        const DWORD ordinary = ordinary_open_error(file);
+        const nocturne::SessionFileRefusal refusal = RatchetSessionManager::inspect_session_file(file);
+        ::CloseHandle(writer);
+        CHECK(ordinary == ERROR_SHARING_VIOLATION);
+        CHECK(refusal.status == SessionFileStatus::Unreadable);
+    }
+    SECTION("its ACL lets this process read its attributes alone") {
+        const AttributesOnlyAcl acl{file};
+        CHECK(ordinary_open_error(file) == ERROR_ACCESS_DENIED);
+        CHECK(RatchetSessionManager::inspect_session_file(file).status == SessionFileStatus::Unreadable);
+    }
+    CHECK(unchanged(file, legacy, mtime));
+}
 #endif
 
 }  // namespace
@@ -1259,12 +1411,7 @@ TEST_CASE("DR: a session file that cannot be opened is reported unreadable", "[d
     // Readable, the same file is a plaintext session file.
     REQUIRE(RatchetSessionManager::inspect_session_file(file).status == SessionFileStatus::PlaintextRefused);
 #if defined(_WIN32)
-    // Another handle holds the file open and shares nothing.
-    const HANDLE held = ::CreateFileW(file.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING,
-                                      FILE_ATTRIBUTE_NORMAL, nullptr);
-    REQUIRE(held != INVALID_HANDLE_VALUE);
-    const nocturne::SessionFileRefusal refusal = RatchetSessionManager::inspect_session_file(file);
-    ::CloseHandle(held);
+    check_unreadable_where_an_ordinary_reader_is_refused(file, legacy, mtime);
 #else
     // No read permission. That proves nothing where the process may read
     // the file anyway: as root, with CAP_DAC_OVERRIDE or
@@ -1280,10 +1427,36 @@ TEST_CASE("DR: a session file that cannot be opened is reported unreadable", "[d
     }
     const nocturne::SessionFileRefusal refusal = RatchetSessionManager::inspect_session_file(file);
     REQUIRE(::chmod(file.c_str(), 0600) == 0);
-#endif
     CHECK(refusal.status == SessionFileStatus::Unreadable);
     CHECK(unchanged(file, legacy, mtime));
+#endif
 }
+
+#if defined(_WIN32)
+TEST_CASE("DR: with SeBackupPrivilege enabled, the inspector reads no more than an ordinary reader",
+          "[dr][security][storage]") {
+    // Backup semantics let a process with SeBackupPrivilege enabled read a
+    // file past its ACL. On an elevated GitHub Windows runner, under an
+    // MSYS2 shell, the inspector so opened also read a file that another
+    // handle held without sharing. Without the privilege (no elevation)
+    // backup semantics change nothing, so this case cannot tell.
+    const BackupPrivilege backup;
+    if (!backup.enabled()) {
+        SKIP("this process cannot enable SeBackupPrivilege: its token does not hold it (not elevated)");
+    }
+    init_sodium();
+    const TempPath dir;
+    std::filesystem::create_directories(dir.path);
+    auto [alice, bob] = make_peers();
+    REQUIRE(bob.decrypt_message(alice.encrypt_message(text("m"))) == text("m"));
+    const nocturne::SecretBytes legacy = legacy_session_file(bob);
+    const auto file = dir.path / "00112233445566778899aabbccddeeff.dr";
+    write_fixture(file, legacy);
+    const auto mtime = std::filesystem::last_write_time(file);
+    REQUIRE(RatchetSessionManager::inspect_session_file(file).status == SessionFileStatus::PlaintextRefused);
+    check_unreadable_where_an_ordinary_reader_is_refused(file, legacy, mtime);
+}
+#endif
 
 TEST_CASE("DR: a link or special file at the session-file path is Foreign and never followed",
           "[dr][security][storage]") {
@@ -1315,9 +1488,16 @@ TEST_CASE("DR: a link or special file at the session-file path is Foreign and ne
         CHECK(refused_as_not_regular(to_nothing.path()));
     }
     SECTION("a named pipe") {
+        // Given directly, a pipe path is opened: its server learns that a
+        // client came, and the client's process id. It gets no token that
+        // identifies the client, let alone one to act as it.
         const PipeServer server{L"\\\\.\\pipe\\" + dir.path.filename().wstring()};
         REQUIRE(server.waiting());
         CHECK(refused_as_not_regular(server.name()));
+        REQUIRE(server.client_connected());
+        const DWORD impersonation = server.impersonation_error();
+        CAPTURE(impersonation);
+        CHECK((impersonation == ERROR_CANNOT_IMPERSONATE || impersonation == ERROR_CANT_OPEN_ANONYMOUS));
     }
     SECTION("a junction in a parent directory is followed") {
         const Junction parent{dir.path / "parent", real};

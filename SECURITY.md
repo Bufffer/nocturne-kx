@@ -61,7 +61,12 @@ audit. What it implements, and where it stops:
   still hold key material until you remove them: `<id>.dr`, and any
   `<id>.dr.tmp` that an interrupted save left behind, which is refused as
   corrupt when torn and as plaintext when complete; remove such a
-  `<id>.dr.tmp` either way.
+  `<id>.dr.tmp` either way. `RatchetSessionManager::inspect_session_file()`
+  follows no link at the file's own path, but it follows links in the
+  directories above it: on Windows, whoever may write an empty session
+  directory can turn it into a junction, without any privilege, and lead
+  the path elsewhere, and a named-pipe path is opened (its server learns
+  the process id, though no token that identifies the user).
 - Opt-in replay protection (`--replay-db`): per-signer monotonic counters in
   an encrypted on-disk DB; needs a pinned signer. Restoring an older DB copy
   is detected only with `--tpm-counter`, a plain counter file (not a TPM)

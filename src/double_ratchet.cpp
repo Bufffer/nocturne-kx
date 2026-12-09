@@ -54,12 +54,18 @@ bool is_symlink_refusal(int err) noexcept {
 /// the path is never followed, so whoever may write the directory cannot
 /// point the inspector at another file, a device or a named pipe:
 ///   - POSIX: lstat() examines the path's own entry first, and a symbolic
-///     link, directory, FIFO, socket or device is refused without being
-///     opened. The regular file is then opened with O_NOFOLLOW, and fstat()
-///     must find the very file (device and inode) that lstat() saw.
-///   - Windows: FILE_FLAG_OPEN_REPARSE_POINT opens a symbolic link,
-///     junction or other reparse point at the path itself, never its
-///     target, and it is refused, as is anything but a disk file.
+///     link, directory, FIFO, socket or device found there is refused
+///     without being opened. The regular file is then opened with
+///     O_NOFOLLOW, and fstat() must find the very file (device and inode)
+///     that lstat() saw. A FIFO or a hard-linked device swapped in between
+///     is opened before it is refused.
+///   - Windows: the path's own entry is opened for its attributes alone,
+///     with FILE_FLAG_OPEN_REPARSE_POINT, so a symbolic link, junction or
+///     other reparse point is examined itself, never its target, and
+///     refused, as is anything but a disk file. A regular file is then
+///     reopened through that handle for reading, without backup semantics:
+///     its ACL and the sharing modes of other handles decide, as for any
+///     other reader.
 /// The type, the size and the bytes read all belong to the one file opened.
 class DrInspectedFile {
 public:
@@ -72,25 +78,35 @@ public:
 
     explicit DrInspectedFile(const std::filesystem::path& p) noexcept {
 #if defined(_WIN32)
-        // FILE_SHARE_READ alone: while the handle is open nobody can write,
-        // truncate, rename or delete the file, so its size and its bytes
-        // agree. FILE_FLAG_BACKUP_SEMANTICS opens a directory too, so that
-        // a directory is told apart from an unreadable file.
+        // Two opens of one file: the first examines what is at the path,
+        // the second reads it.
+        //
+        // The first asks for the attributes alone: it can read no data,
+        // and an open that neither reads, writes nor deletes takes no part
+        // in sharing, so the share flags it passes change nothing.
+        // FILE_FLAG_BACKUP_SEMANTICS opens a directory too, so that a
+        // directory is told apart from an unreadable file.
         // FILE_FLAG_OPEN_REPARSE_POINT: a reparse point at the path is
         // opened itself, never followed, so the open cannot reach a named
         // pipe (whose server would see this process connect), a device, or
         // a UNC path (an SMB connection that authenticates as this user).
-        // SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS: should the path still
-        // name a named pipe (given as \\.\pipe\..., or reached through a
-        // reparse point in a parent directory, which is followed), its
-        // server gets an anonymous token and can neither impersonate nor
-        // identify this process. SECURITY_IDENTIFICATION would hand it an
-        // identification token, with this user's SID, at once. No security
-        // attributes: the handle is not inherited by child processes.
-        handle_ = ::CreateFileW(p.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-                                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT |
-                                    SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS,
-                                nullptr);
+        // A named pipe that the path still names (given as \\.\pipe\...,
+        // or reached through a reparse point in a parent directory, which
+        // is followed) is connected to, and its server learns this
+        // process's id. It gets no client context to impersonate after an
+        // open for attributes alone (ERROR_CANNOT_IMPERSONATE, measured on
+        // Windows 11 26300), and SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS
+        // would leave it an anonymous token at most, never one that
+        // identifies this user. CreateFile2 takes those in a field of
+        // their own: in CreateFileW's flags, SECURITY_SQOS_PRESENT is the
+        // bit of FILE_FLAG_OPEN_NO_RECALL (winbase.h). No security
+        // attributes: no child process inherits either handle.
+        CREATEFILE2_EXTENDED_PARAMETERS examine{};
+        examine.dwSize = sizeof examine;
+        examine.dwFileFlags = FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT;
+        examine.dwSecurityQosFlags = SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS;
+        handle_ = ::CreateFile2(p.c_str(), FILE_READ_ATTRIBUTES,
+                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, OPEN_EXISTING, &examine);
         if (handle_ == INVALID_HANDLE_VALUE) {
             const DWORD err = ::GetLastError();
             kind_ = err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND ? Kind::Missing
@@ -109,10 +125,32 @@ public:
             kind_ = Kind::NotRegular;
             return;
         }
-        FILE_STANDARD_INFO info{};
-        if (!::GetFileInformationByHandleEx(handle_, FileStandardInfo, &info, sizeof info)) return;
-        if (info.EndOfFile.QuadPart < 0) return;
-        size_ = static_cast<std::uint64_t>(info.EndOfFile.QuadPart);
+        BY_HANDLE_FILE_INFORMATION examined{};
+        if (!::GetFileInformationByHandle(handle_, &examined)) return;
+        // The second reopens that file through the first handle, for
+        // reading. Without backup semantics, so that the file's ACL and the
+        // sharing modes of other handles decide as for any other reader,
+        // also for a caller with SeBackupPrivilege enabled (Cygwin enables
+        // it in an elevated administrator's processes), whom backup
+        // semantics would let read a file its ACL denies it.
+        // FILE_SHARE_READ alone: the open fails while another handle may
+        // write the file or shares no reading, and while it is open nobody
+        // can write, truncate, rename or delete the file, so its size and
+        // its bytes agree. FILE_FLAG_OPEN_REPARSE_POINT: a reparse point
+        // set on the file meanwhile is not followed either. A local reopen
+        // looks no path up; should a network redirector look it up again,
+        // the volume and the file index must still be the ones examined.
+        const HANDLE reader = ::ReOpenFile(handle_, GENERIC_READ, FILE_SHARE_READ, FILE_FLAG_OPEN_REPARSE_POINT);
+        ::CloseHandle(handle_);
+        handle_ = reader;
+        if (handle_ == INVALID_HANDLE_VALUE) return;  // denied, or held by another handle
+        BY_HANDLE_FILE_INFORMATION info{};
+        if (!::GetFileInformationByHandle(handle_, &info)) return;
+        if (info.dwVolumeSerialNumber != examined.dwVolumeSerialNumber ||
+            info.nFileIndexHigh != examined.nFileIndexHigh || info.nFileIndexLow != examined.nFileIndexLow) {
+            return;
+        }
+        size_ = (std::uint64_t{info.nFileSizeHigh} << 32) | info.nFileSizeLow;
 #else
         // The path's own entry, without following a symbolic link there and
         // without opening anything. Whatever is not a regular file is

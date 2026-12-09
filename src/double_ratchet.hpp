@@ -953,26 +953,36 @@ public:
     /// and on Windows a junction or any other reparse point, is Foreign, so
     /// whoever may write the file's directory cannot point the inspector at
     /// another file, a device or a named pipe. On POSIX the path's own
-    /// entry is examined first (lstat), and none of those is even opened;
-    /// the regular file is then opened with O_NOFOLLOW, and whatever
-    /// replaced it meanwhile is not examined either: Foreign if it is not a
-    /// regular file, Unreadable if it is another one (device and inode
-    /// differ). On Windows the entry itself is opened
-    /// (FILE_FLAG_OPEN_REPARSE_POINT), with SECURITY_SQOS_PRESENT |
-    /// SECURITY_ANONYMOUS, so that should the path name a named pipe, its
-    /// server can neither impersonate nor identify the caller. Links in the
-    /// directories above the file are followed: whoever may change those
-    /// directories decides where the path leads. The file is opened
-    /// read-only with the OS's own calls (no stdio buffer), through a
-    /// handle that no child process inherits, and is examined through that
-    /// handle. Only header fields are read, each as an exact byte range,
-    /// into stack buffers that are wiped: the magic, the length and, for
-    /// DRS2, the state magic, flags and skipped-key count. No byte of key
-    /// material is read, and the file is never modified, renamed or
-    /// deleted. On Windows the handle shares only reading, so the file
-    /// cannot change while it is examined, and a file that another handle
-    /// holds open for writing is Unreadable. Failures are reported in the
-    /// result (Unreadable), not thrown.
+    /// entry is examined first (lstat), and none of those found there is
+    /// opened; the regular file is then opened with O_NOFOLLOW, and
+    /// whatever replaced it meanwhile is not examined either: Foreign if it
+    /// is not a regular file, Unreadable if it is another one (device and
+    /// inode differ). A FIFO or a hard-linked device swapped in between
+    /// lstat() and open() is opened before it is refused, which releases a
+    /// writer waiting on the FIFO or runs the device's open routine. On
+    /// Windows the entry itself (FILE_FLAG_OPEN_REPARSE_POINT) is opened
+    /// for its attributes alone, and a regular file is then reopened
+    /// through that handle for reading, without backup semantics: its ACL
+    /// and the sharing modes of other handles decide, as for any other
+    /// reader, also for a caller with SeBackupPrivilege enabled. A file
+    /// that this process may not read, or that another handle may write or
+    /// holds without sharing reading, is Unreadable, and while it is
+    /// examined nobody can change it. Links in the directories above the
+    /// file are followed. On POSIX, replacing such a directory takes write
+    /// access to its parent. On Windows, whoever may write an empty
+    /// directory can turn it into a junction without any privilege and so
+    /// lead the path elsewhere, with an object-manager link even to a named
+    /// pipe or a UNC path (not tested). A named-pipe path, given directly
+    /// or so reached, is opened: its server learns that a client came and
+    /// its process id, but gets no token that identifies the caller. The
+    /// file is opened read-only with the OS's own calls (no stdio buffer),
+    /// through handles that no child process inherits, and its type, its
+    /// size and the bytes read all belong to the one file opened. Only
+    /// header fields are read, each as an exact byte range, into stack
+    /// buffers that are wiped: the magic, the length and, for DRS2, the
+    /// state magic, flags and skipped-key count. No byte of key material is
+    /// read, and the file is never modified, renamed or deleted. Failures
+    /// are reported in the result (Unreadable), not thrown.
     /// Defined in src/double_ratchet.cpp, which a target that calls it
     /// compiles: the OS headers it needs stay out of this header.
     [[nodiscard]] static SessionFileRefusal inspect_session_file(const std::filesystem::path& file) noexcept;
