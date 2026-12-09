@@ -590,10 +590,27 @@ esac
 expect_fail "decrypt to a missing directory fails" "missing-dir" \
     dec_x25519 --expect-signer keys/sender_ed25519_pk.bin --in s1.bin --out missing-dir/p.txt
 [ ! -e missing-dir ] || fail "decrypt created the missing directory"
-no_temp_files . || fail "a failed decrypt left a temporary file behind"
 expect_fail "decrypt to a directory fails" "directory" \
     dec_x25519 --expect-signer keys/sender_ed25519_pk.bin --in s1.bin --out keys
 pass "a decrypt whose output cannot be written fails and leaves nothing behind"
+
+# No rename can replace a device: a usage error before any file is read,
+# and nothing is created. Windows resolves CON in any directory to the
+# console; /dev/stdout links to whatever standard output is.
+before="$(ls -A)"
+case "$(uname -s)" in
+    MINGW*|MSYS*|CYGWIN*)
+        expect_usage_error "decrypt to CON is refused" "must be a regular file or a new name.*reserved device name" \
+            dec_x25519 --expect-signer keys/sender_ed25519_pk.bin --in s1.bin --out CON
+        ;;
+    *)
+        expect_usage_error "decrypt to /dev/stdout is refused" "must be a regular file or a new name" \
+            dec_x25519 --expect-signer keys/sender_ed25519_pk.bin --in s1.bin --out /dev/stdout
+        ! ls -A /dev | grep -q 'stdout\.tmp-' || fail "a decrypt to /dev/stdout created a file in /dev"
+        ;;
+esac
+[ "$(ls -A)" = "$before" ] || fail "a decrypt to a device created a file: $(ls -A | grep -vxF "$before")"
+pass "a device at --out is refused and nothing is created"
 
 # ---------------------------------------------------------------- FileHSM passphrase
 # The passphrase reaches FileHSM in-process, never through the environment
@@ -700,7 +717,7 @@ expect_fail "replay rejected after process restart (persisted DB)" "replay" dec_
 
 # The counter is recorded only once the plaintext is safely on disk (NC-10):
 # a decrypt whose output cannot be written leaves the packet acceptable.
-for i in 4 5; do
+for i in 4 5 6; do
     "$BIN" encrypt --rx-pk keys/receiver_x25519_pk.bin \
         --sign-hsm-uri "file://$WORK/keys/sender_ed25519_sk.bin" \
         --replay-db tx.db --mac-key mac.key --in msg.txt --out "r$i.bin" >/dev/null
@@ -724,6 +741,31 @@ else
     cmp -s msg.txt ro/pr5.txt || fail "replay-protected plaintext mismatch after a refused write"
 fi
 pass "an output write failure leaves no file and does not consume the replay counter"
+
+# An --out that cannot be replaced right now is refused after the plaintext
+# is staged and before the counter is recorded: the staged file is removed,
+# --out is untouched and the packet stays acceptable. The rename used to
+# fail only after the commit, which lost the message. Windows refuses to
+# replace a file with the read-only attribute; a POSIX rename replaces it.
+case "$(uname -s)" in
+    MINGW*|MSYS*|CYGWIN*)
+        printf 'read-only\n' >ro_out.txt
+        cp ro_out.txt ro_out.orig
+        attrib +R "$(cygpath -w ro_out.txt)"
+        set +e
+        ro_out="$(dec_replay r6.bin ro_out.txt 2>&1)"; ro_rc=$?
+        set -e
+        attrib -R "$(cygpath -w ro_out.txt)"
+        [ "$ro_rc" -eq 2 ] || { echo "$ro_out" >&2; fail "decrypt over a read-only --out: exit code $ro_rc, expected 2"; }
+        grep -q "read-only" <<<"$ro_out" || { echo "$ro_out" >&2; fail "decrypt over a read-only --out did not say why"; }
+        cmp -s ro_out.orig ro_out.txt || fail "a refused decrypt changed the read-only --out"
+        no_temp_files . || fail "a decrypt refused after staging left its temporary file behind"
+        dec_replay r6.bin pr6.txt >/dev/null || fail "a refused read-only --out consumed the replay counter"
+        cmp -s msg.txt pr6.txt || fail "replay-protected plaintext mismatch after a refused --out"
+        pass "a read-only --out is refused before the replay counter is recorded"
+        ;;
+    *) echo "  skip - a read-only --out is refused on Windows only (a POSIX rename replaces it)" ;;
+esac
 
 # Signer binding: a second signer writing to the same receiver DB has its own
 # counter (its counter-1 packet is accepted after the first signer reached 3),

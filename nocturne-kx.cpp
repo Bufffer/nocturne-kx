@@ -423,26 +423,6 @@ class ScopeExit {
 
 static void wipe_secret(std::span<std::uint8_t> s) noexcept { sodium_memzero(s.data(), s.size()); }
 
-// --out is written to a new sibling file that is then renamed over it
-// (NC-10). A directory or a device at --out cannot be replaced that way, and
-// replacing a device node would be worse than failing, so both are refused
-// before any work is done. A regular file, a symlink (replaced, not
-// followed) or a new name is fine.
-static bool output_path_replaceable(const std::filesystem::path& out) {
-    std::error_code ec;  // Any other error is reported when the file is written.
-    switch (std::filesystem::symlink_status(out, ec).type()) {
-        case std::filesystem::file_type::directory:
-        case std::filesystem::file_type::block:
-        case std::filesystem::file_type::character:
-        case std::filesystem::file_type::fifo:
-        case std::filesystem::file_type::socket:
-        case std::filesystem::file_type::unknown:
-            return false;
-        default:
-            return true;
-    }
-}
-
 // cli_unwrap() for a Status (a Result without a value).
 static void cli_check(const nocturne::Status& s) {
     if (!s) {
@@ -845,11 +825,15 @@ int main(int argc, char** argv) {
                                    "--allow-unauthenticated");
             }
             // The plaintext replaces --out by a rename after the replay
-            // counter is recorded; a directory or device there would fail
-            // that rename and lose the message, so it is refused up front.
-            if (!output_path_replaceable(out)) {
-                return usage_error("--out must be a regular file or a new name, not a directory "
-                                   "or device: " + out.string());
+            // counter is recorded (NC-10). A target no rename can replace
+            // (a directory, a device, a FIFO, a standard stream) is a usage
+            // error, refused before any file is read; whether an existing
+            // --out can be replaced right now is checked once the plaintext
+            // is staged.
+            try {
+                nocturne::check_replaceable_target(out);
+            } catch (const nocturne::UnusableTargetError& e) {
+                return usage_error(std::string{"--out must be a regular file or a new name: "} + e.what());
             }
             if (allow_unauthenticated) {
                 std::cerr << "WARN: --allow-unauthenticated: the sender is not authenticated; "
@@ -931,16 +915,20 @@ int main(int argc, char** argv) {
             }
 
             // Output (NC-10): stage the plaintext in a new owner-only file
-            // next to --out (written, flushed, closed), record the replay
-            // counter only then, and rename the file over --out last. The
-            // ReplayDB holds its inter-process lock all the while, so no
-            // other process can accept this packet in between. Any failure
-            // removes the staged file, records nothing and leaves an existing
-            // --out as it was. A crash between the commit and the rename
-            // loses this one message (its counter is used up); it is never
-            // replayed.
+            // next to --out (written, flushed, closed), check that the
+            // rename can replace --out (on Windows an existing --out is held
+            // open from here on, so no program can lock it), record the
+            // replay counter only then, and rename the file over --out last.
+            // The ReplayDB holds its inter-process lock all the while, so no
+            // other process can accept this packet in between. A failure up
+            // to the counter removes the staged file, records nothing and
+            // leaves an existing --out as it was. After it, only a race
+            // (another program changing --out or its directory) or a crash
+            // can stop the rename; that one message is then lost (its
+            // counter is used up) and never replayed.
             nocturne::StagedFile staged{out, nocturne::FileAccess::OwnerOnly,
                                         nocturne::BytesView{dec->plaintext.data(), dec->plaintext.size()}};
+            staged.prepare_commit();
             cli_check(dec->replay.commit());
             staged.commit();
 
@@ -1058,9 +1046,12 @@ int main(int argc, char** argv) {
             if (cert.empty() || key.empty() || out.empty()) {
                 throw std::runtime_error("tls-recv requires --cert, --key and --out");
             }
-            if (!output_path_replaceable(out)) {
-                throw std::runtime_error("--out must be a regular file or a new name, not a "
-                                         "directory or device: " + out.string());
+            // As for decrypt, a target no rename can replace is refused
+            // before anything is received.
+            try {
+                nocturne::check_replaceable_target(out);
+            } catch (const nocturne::UnusableTargetError& e) {
+                throw std::runtime_error(std::string{"--out must be a regular file or a new name: "} + e.what());
             }
             // Clients are served one at a time, and each is expected to carry
             // one packet: DATA, then CLOSE. A connection that stalls,

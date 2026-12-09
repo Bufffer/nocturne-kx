@@ -6,8 +6,10 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <fstream>
 #include <memory>
 #include <optional>
@@ -100,6 +102,10 @@ class TempFileGuard {
     bool                         armed_ = false;
 };
 
+[[noreturn]] void throw_unusable(const std::filesystem::path& p, std::string_view what) {
+    throw UnusableTargetError{"'" + p.string() + "' " + std::string{what}};
+}
+
 #ifdef _WIN32
 
 [[noreturn]] void throw_os_error(std::string_view what, std::error_code ec) {
@@ -110,6 +116,64 @@ struct HandleCloser {
     void operator()(HANDLE h) const noexcept { ::CloseHandle(h); }
 };
 using UniqueHandle = std::unique_ptr<void, HandleCloser>;
+
+/// The absolute path Win32 makes of @p p: "." and ".." resolved, trailing
+/// dots and spaces dropped, and a reserved device name (CON, NUL, COM1,
+/// ...) turned into "\\.\NAME", the device itself, where this Windows
+/// version treats it as one.
+std::wstring full_path_name(const std::filesystem::path& p) {
+    std::wstring full(MAX_PATH, L'\0');
+    for (;;) {
+        const DWORD n = ::GetFullPathNameW(p.c_str(), static_cast<DWORD>(full.size()), full.data(), nullptr);
+        if (n == 0) throw_os_error("resolve", p, last_os_error());
+        if (n < full.size()) {  // Done: n is the length.
+            full.resize(n);
+            return full;
+        }
+        full.resize(n);  // Too small: n is the size needed, terminator included.
+    }
+}
+
+/// Whether @p p itself names the device namespace ("\\.\..." or "//./...").
+bool in_device_namespace(const std::wstring& p) noexcept {
+    const auto sep = [](wchar_t c) { return c == L'\\' || c == L'/'; };
+    return p.size() >= 4 && sep(p[0]) && sep(p[1]) && p[2] == L'.' && sep(p[3]);
+}
+
+/// Rename @p from over @p to, its sibling, with POSIX semantics: a target
+/// that is open is replaced too, as long as every handle to it shares
+/// delete (StagedFile::prepare_commit() holds it that way). The file is
+/// opened as MoveFileEx opens its source: DELETE access, the link itself,
+/// written through (MOVEFILE_WRITE_THROUGH).
+/// @return false when the file system or Windows has no POSIX rename
+///         (FAT, exFAT, most network shares, Windows before 10 1607).
+bool rename_with_posix_semantics(const std::filesystem::path& from, const std::filesystem::path& to) {
+    HANDLE raw = ::CreateFileW(from.c_str(), DELETE | SYNCHRONIZE,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                               OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_WRITE_THROUGH, nullptr);
+    if (raw == INVALID_HANDLE_VALUE) throw_os_error("replace", to, last_os_error());
+    const UniqueHandle file{raw};
+
+    // The full path: a relative one would be taken from the current
+    // directory, not from the file's.
+    const std::wstring     name       = full_path_name(to);
+    const std::size_t      name_bytes = name.size() * sizeof(wchar_t);
+    std::vector<std::byte> buf(sizeof(FILE_RENAME_INFO) + name_bytes);  // Zeroed: the name ends in L'\0'.
+    auto* const            info = reinterpret_cast<FILE_RENAME_INFO*>(buf.data());
+    info->Flags          = FILE_RENAME_FLAG_REPLACE_IF_EXISTS | FILE_RENAME_FLAG_POSIX_SEMANTICS;
+    info->RootDirectory  = nullptr;
+    info->FileNameLength = static_cast<DWORD>(name_bytes);
+    std::memcpy(buf.data() + offsetof(FILE_RENAME_INFO, FileName), name.data(), name_bytes);
+    if (::SetFileInformationByHandle(file.get(), FileRenameInfoEx, info, static_cast<DWORD>(buf.size()))) {
+        return true;
+    }
+    const std::error_code ec = last_os_error();
+    if (ec.value() == ERROR_INVALID_PARAMETER || ec.value() == ERROR_NOT_SUPPORTED ||
+        ec.value() == ERROR_INVALID_FUNCTION) {
+        return false;
+    }
+    throw_os_error("replace", to, ec);
+}
 
 /// The TOKEN_USER of this process, which holds the SID of its user.
 std::vector<std::byte> current_token_user() {
@@ -420,6 +484,66 @@ void sync_parent_directory(const std::filesystem::path& target) noexcept {
 }  // namespace
 #endif
 
+void check_replaceable_target(const std::filesystem::path& target) {
+#ifdef _WIN32
+    // Win32 turns a reserved name (CON, NUL, COM1, ...; once a directory is
+    // in front, only NUL on Windows 11) into the device "\\.\NAME", whether
+    // or not such a device exists. A path that names the device namespace
+    // itself is left to the checks below, and to staging, which cannot
+    // create a file there.
+    if (!in_device_namespace(target.native())) {
+        const std::wstring full = full_path_name(target);
+        if (full.starts_with(LR"(\\.\)")) throw_unusable(target, "is a reserved device name");
+        // "file:stream" names a stream of "file", which no rename replaces.
+        if (full.find(L':', full.find_last_of(L'\\') + 1) != std::wstring::npos) {
+            throw_unusable(target, "names an alternate data stream");
+        }
+    }
+    // Opened for its attributes only, which no sharing mode refuses; a link
+    // is judged as itself, as the rename replaces it.
+    HANDLE raw = ::CreateFileW(target.c_str(), FILE_READ_ATTRIBUTES,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                               OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+                               nullptr);
+    if (raw == INVALID_HANDLE_VALUE) {
+        const std::error_code ec = last_os_error();
+        // A new name; a missing directory fails when the file is staged.
+        if (ec.value() == ERROR_FILE_NOT_FOUND || ec.value() == ERROR_PATH_NOT_FOUND) return;
+        throw_os_error("inspect", target, ec);
+    }
+    const UniqueHandle file{raw};
+    if (::GetFileType(file.get()) != FILE_TYPE_DISK) throw_unusable(target, "is a device");
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (!::GetFileInformationByHandle(file.get(), &info)) throw_os_error("inspect", target, last_os_error());
+    if ((info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) throw_unusable(target, "is a directory");
+#else
+    struct stat st{};
+    if (::stat(target.c_str(), &st) != 0) {  // Follows a symlink.
+        // A new name or a link to nothing; a missing directory fails when
+        // the file is staged.
+        if (errno == ENOENT || errno == ENOTDIR) return;
+        throw_os_error("inspect", target, last_os_error());
+    }
+    struct stat link{};
+    const std::string verb = ::lstat(target.c_str(), &link) == 0 && S_ISLNK(link.st_mode) ? "links to " : "is ";
+    if (!S_ISREG(st.st_mode)) {
+        throw_unusable(target, verb + (S_ISDIR(st.st_mode)                        ? "a directory"
+                                       : S_ISCHR(st.st_mode) || S_ISBLK(st.st_mode) ? "a device"
+                                       : S_ISFIFO(st.st_mode)                     ? "a FIFO"
+                                       : S_ISSOCK(st.st_mode)                     ? "a socket"
+                                                                                  : "something other than a regular file"));
+    }
+    // /dev/stdout and its kin resolve to the stream itself, which can be a
+    // regular file: the rename would replace the name, not write to it.
+    for (int fd = 0; fd <= 2; ++fd) {
+        struct stat stream{};
+        if (::fstat(fd, &stream) == 0 && stream.st_dev == st.st_dev && stream.st_ino == st.st_ino) {
+            throw_unusable(target, verb + "the standard input, output or error of this process");
+        }
+    }
+#endif
+}
+
 StagedFile::StagedFile(std::filesystem::path target, FileAccess access, BytesView data)
     : target_{std::move(target)}, tmp_{temp_sibling(target_)} {
     // Removes the file if anything below fails; the destructor takes over
@@ -474,20 +598,86 @@ StagedFile::StagedFile(std::filesystem::path target, FileAccess access, BytesVie
 }
 
 StagedFile::~StagedFile() {
+    release_target();
     if (staged_) {
         std::error_code ec;
         std::filesystem::remove(tmp_, ec);  // Best effort: the original error is reported.
     }
 }
 
+void StagedFile::release_target() noexcept {
+#ifdef _WIN32
+    if (held_target_ != nullptr) ::CloseHandle(std::exchange(held_target_, nullptr));
+#endif
+}
+
+void StagedFile::prepare_commit() {
+    if (!staged_) throw IOError{"nothing staged for '" + target_.string() + "'"};
+    release_target();
+    check_replaceable_target(target_);
+#ifdef _WIN32
+    // DELETE access is granted only when every handle open on the target
+    // shares delete, and while ours is open a program can open it only that
+    // way too. commit()'s rename, with POSIX semantics, replaces a target
+    // held like that.
+    HANDLE raw = ::CreateFileW(target_.c_str(), DELETE | FILE_READ_ATTRIBUTES,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                               OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (raw == INVALID_HANDLE_VALUE) {
+        const std::error_code ec = last_os_error();
+        if (ec.value() == ERROR_FILE_NOT_FOUND) return;  // A new name: nothing to hold.
+        if (ec.value() == ERROR_SHARING_VIOLATION) {
+            throw IOError{"'" + target_.string() +
+                          "' is open in another program that does not let it be replaced; close it and try again"};
+        }
+        throw_os_error("open for replacing", target_, ec);
+    }
+    UniqueHandle held{raw};
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (!::GetFileInformationByHandle(held.get(), &info)) throw_os_error("inspect", target_, last_os_error());
+    if ((info.dwFileAttributes & FILE_ATTRIBUTE_READONLY) != 0) {
+        throw IOError{"'" + target_.string() + "' is read-only, so it cannot be replaced"};
+    }
+    held_target_ = held.release();
+#else
+    // rename() needs write and search permission on the directory, and in a
+    // sticky one (such as /tmp) a target owned by us or a directory owned
+    // by us.
+    std::filesystem::path dir = target_.parent_path();
+    if (dir.empty()) dir = ".";
+    if (::access(dir.c_str(), W_OK | X_OK) != 0) throw_os_error("replace a file in", dir, last_os_error());
+    struct stat dir_st{};
+    if (::stat(dir.c_str(), &dir_st) != 0) throw_os_error("inspect", dir, last_os_error());
+    if ((dir_st.st_mode & S_ISVTX) != 0) {
+        struct stat target_st{};
+        if (::lstat(target_.c_str(), &target_st) == 0) {
+            const uid_t me = ::geteuid();
+            if (target_st.st_uid != me && dir_st.st_uid != me) {
+                throw IOError{"'" + target_.string() +
+                              "' belongs to another user in a sticky directory, so it cannot be replaced"};
+            }
+        } else if (errno != ENOENT) {
+            throw_os_error("inspect", target_, last_os_error());
+        }
+    }
+#endif
+}
+
 void StagedFile::commit() {
     if (!staged_) throw IOError{"nothing staged for '" + target_.string() + "'"};
 #ifdef _WIN32
-    // A rename within the volume keeps the file's own DACL.
-    if (!::MoveFileExW(tmp_.c_str(), target_.c_str(),
-                       MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-        throw_os_error("replace", target_, last_os_error());
+    // A rename within the volume keeps the file's own DACL. The target, if
+    // prepare_commit() holds it, stays held until the rename is done.
+    if (!rename_with_posix_semantics(tmp_, target_)) {
+        // MoveFileEx refuses a target that anything holds open, our handle
+        // included, so the target is released first.
+        release_target();
+        if (!::MoveFileExW(tmp_.c_str(), target_.c_str(),
+                           MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            throw_os_error("replace", target_, last_os_error());
+        }
     }
+    release_target();
 #else
     // rename() replaces the target atomically; a symlink there is
     // replaced, not followed.

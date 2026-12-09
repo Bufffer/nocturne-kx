@@ -43,6 +43,38 @@ enum class FileAccess : std::uint8_t {
     Default,
 };
 
+/// @brief A target that no rename can replace with a file (NC-10): a
+///        directory, a device, a pipe or anything else that is not a
+///        regular file. A caller that names one can never succeed, so
+///        `decrypt` reports it as a usage error.
+class UnusableTargetError : public IOError {
+  public:
+    explicit UnusableTargetError(const std::string& m) : IOError{m} {}
+};
+
+/// @brief Refuse a target that a rename can never replace with a regular
+///        file (NC-10).
+///
+/// Throws @ref UnusableTargetError when @p target exists and is a
+/// directory, a device, a FIFO, a socket or anything else but a regular
+/// file.
+///   - POSIX: a symlink is followed for this check, so one that points at a
+///     device (`/dev/null`, `/dev/stdout`) is refused; one that points at a
+///     regular file, or at nothing, is fine (the rename replaces the link
+///     itself). A file that is the process' standard input, output or
+///     error is refused too: `/dev/stdout` resolves to it when standard
+///     output is redirected to a file.
+///   - Windows: the reserved device names (`CON`, `NUL`, `PRN`, `AUX`,
+///     `COM1`, `LPT1`, ..., as Win32 resolves them, also where no such
+///     device exists) and names with an alternate data stream
+///     (`file:stream`) are refused. A link is judged as itself, as the
+///     rename replaces it.
+/// A missing target, or a missing directory, is not an error here.
+/// @par Exception safety: Throws @ref UnusableTargetError as above, and
+///      @ref IOError when @p target cannot be inspected. Nothing on disk
+///      changes.
+void check_replaceable_target(const std::filesystem::path& target);
+
 /// @brief A file written in full next to its target and renamed over the
 ///        target only by @ref commit() (NKX-AUD-017, NC-10).
 ///
@@ -58,18 +90,25 @@ enum class FileAccess : std::uint8_t {
 ///
 /// @ref commit() renames the file over the target: an existing file or
 /// symlink there is replaced, never written through, and keeps none of its
-/// permissions. On Windows the rename is written through
-/// (`MOVEFILE_WRITE_THROUGH`); on POSIX the directory is synced after it,
-/// best effort (see @ref write_secret_file).
+/// permissions. On Windows the rename is written through (as with
+/// `MOVEFILE_WRITE_THROUGH`) and, where the file system supports it, has
+/// POSIX semantics: it replaces a target that others hold open, as long as
+/// they let it be deleted (`FILE_SHARE_DELETE`). On POSIX the directory is
+/// synced after it, best effort (see @ref write_secret_file).
+///
+/// A caller that must not fail after a step of its own between staging and
+/// commit(), such as decrypt recording the replay counter, calls
+/// @ref prepare_commit() before that step.
 ///
 /// A StagedFile destroyed without a successful commit removes its temporary
 /// file. That removal is best effort: one that fails is not reported, and a
 /// crash leaves the temporary file behind.
 ///
 /// Not copyable or movable; use it as a local.
-/// @par Exception safety: The constructor and @ref commit() throw
-///      @ref IOError. The target is then unchanged and the temporary file
-///      is removed (when the object goes out of scope, for commit()).
+/// @par Exception safety: The constructor, @ref prepare_commit() and
+///      @ref commit() throw @ref IOError. The target is then unchanged and
+///      the temporary file is removed (when the object goes out of scope,
+///      for the member functions).
 class StagedFile {
   public:
     StagedFile(std::filesystem::path target, FileAccess access, BytesView data);
@@ -80,13 +119,42 @@ class StagedFile {
     StagedFile(StagedFile&&)                 = delete;
     StagedFile& operator=(StagedFile&&)      = delete;
 
+    /// @brief Check that @ref commit() can replace the target, and keep it
+    ///        so until commit() has run (NC-10).
+    ///
+    /// Throws, changing nothing, for what would make the rename fail:
+    ///   - anything @ref check_replaceable_target refuses
+    ///     (@ref UnusableTargetError);
+    ///   - Windows: a target with the read-only attribute, and one that a
+    ///     program holds open without `FILE_SHARE_DELETE`. An existing
+    ///     target is then held open with DELETE access, sharing everything,
+    ///     until commit() has renamed over it, so no program can open it
+    ///     that way in between;
+    ///   - POSIX: a directory that refuses new entries, and a target in a
+    ///     sticky directory (such as /tmp) that belongs to another user
+    ///     while the directory is not ours either.
+    ///
+    /// What remains: a change by another program after this returns (it
+    /// sets the read-only attribute, changes permissions, or creates the
+    /// target and holds it open), a program running from the target on
+    /// Windows (its image cannot be replaced), and, on Windows file systems
+    /// without POSIX rename semantics (FAT, exFAT, most network shares), a
+    /// program that opens the target in the instant between its release
+    /// and the rename.
+    void prepare_commit();
+
     /// @brief Replace the target with the staged file. Call it once.
     void commit();
 
   private:
+    void release_target() noexcept;
+
     std::filesystem::path target_;
     std::filesystem::path tmp_;
     bool                  staged_ = false;  ///< tmp_ is ours and not renamed yet.
+#ifdef _WIN32
+    void* held_target_ = nullptr;  ///< The target's HANDLE from prepare_commit(), or null.
+#endif
 };
 
 /// The most the one-argument @ref read_all reads (64 MiB). Callers that

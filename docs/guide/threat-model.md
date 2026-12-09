@@ -145,8 +145,11 @@ failure leaves an existing `--out` as it was (NC-10). `tls-recv --out` is
 written the same way.
 
 **Limits:**
-- A crash between recording the replay counter and the rename loses that
-  one message (it is never replayed) and can leave the temporary file.
+- `decrypt` refuses, before it records the replay counter, an `--out`
+  that it can tell the rename could not replace. After that point a
+  crash, a race (another program changing `--out` or its directory in
+  between) or, on Windows, a program running from `--out` loses that one
+  message (it is never replayed) and can leave the temporary file.
 - Replay MAC key files are read without a permission check (planned:
   P2.1-04).
 - Anyone who can open a replay DB's lock file can hold it and stall the

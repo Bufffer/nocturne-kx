@@ -82,12 +82,16 @@ new counter is recorded only **after** the sender is authenticated and
 the AEAD tag verifies, so a forged or corrupted packet can never advance
 the stored counter. The CLI records it later still: only once the
 plaintext is written to a temporary file next to `--out` and flushed to
-disk, and before that file is renamed over `--out` (NC-10). A decrypt
-whose output cannot be written therefore leaves the packet acceptable,
-and the DB stays locked against other processes from the check to the
-commit, so two processes cannot both accept one packet. A crash between
-the commit and the rename loses that one message: it is never accepted
-again. Counters are scoped per (receiver, signer, session id).
+disk and `--out` is known to be replaceable, and before that file is
+renamed over `--out` (NC-10). A decrypt that fails before the commit
+(its output cannot be written, or `--out` cannot be replaced) therefore
+records nothing and leaves the packet acceptable, and the DB stays
+locked against other processes from the check to the commit, so two
+processes cannot both accept one packet. After the commit only a race, a
+crash or, on Windows, a program running from `--out` can stop the rename
+(see [`decrypt`](../cli/decrypt#output)); that one message is then lost:
+it is never accepted again. Counters are scoped per (receiver, signer,
+session id).
 
 **Signer binding.** A signed packet carries its signer's identity (the
 Ed25519 public key and/or a 32-byte PQC key id) inside the AEAD

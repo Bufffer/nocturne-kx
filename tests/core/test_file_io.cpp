@@ -32,8 +32,10 @@
 #  include <windows.h>
 #  include <aclapi.h>
 #else
+#  include <fcntl.h>
 #  include <sys/stat.h>
 #  include <sys/types.h>
+#  include <unistd.h>
 #endif
 
 namespace fs = std::filesystem;
@@ -378,6 +380,237 @@ TEST_CASE("StagedFile replaces a symlink at the target and leaves the file it po
     CHECK_FALSE(fs::is_symlink(link));
     CHECK(file_bytes(link) == Bytes{'n', 'e', 'w'});
     CHECK(owner_only(link));
+}
+#endif
+
+// decrypt records the replay counter between prepare_commit() and commit()
+// (NC-10): whatever would make the rename fail must be refused before.
+TEST_CASE("check_replaceable_target accepts a file or a new name and refuses a directory",
+          "[file_io][staged]") {
+    ScratchDir     dir;
+    const fs::path file = dir.path() / "plain.txt";
+    write_plain_file(file, Bytes{'o', 'l', 'd'});
+
+    CHECK_NOTHROW(nocturne::check_replaceable_target(file));
+    CHECK_NOTHROW(nocturne::check_replaceable_target(dir.path() / "new.txt"));
+    CHECK_NOTHROW(nocturne::check_replaceable_target(dir.path() / "missing" / "new.txt"));  // Staging reports it.
+    CHECK_THROWS_AS(nocturne::check_replaceable_target(dir.path()), nocturne::UnusableTargetError);
+    CHECK(entries_of(dir.path()) == std::vector<std::string>{"plain.txt"});
+}
+
+TEST_CASE("StagedFile::prepare_commit refuses a target that turned into a directory, changing nothing",
+          "[file_io][staged]") {
+    ScratchDir     dir;
+    const fs::path target = dir.path() / "out";
+    {
+        nocturne::StagedFile staged{target, nocturne::FileAccess::OwnerOnly, Bytes{1, 2, 3}};
+        fs::create_directory(target);  // After staging: the check is made again.
+        CHECK_THROWS_AS(staged.prepare_commit(), nocturne::UnusableTargetError);
+    }
+    CHECK(fs::is_directory(target));
+    CHECK(fs::is_empty(target));
+    CHECK(entries_of(dir.path()) == std::vector<std::string>{"out"});
+}
+
+#ifdef _WIN32
+TEST_CASE("check_replaceable_target refuses Windows device names and streams",
+          "[file_io][staged]") {
+    ScratchDir dir;
+    // Win32 resolves these bare names to devices, whether or not the device
+    // exists. With a directory in front only NUL stays a device on Windows
+    // 11 (all of them did before), so that case follows what Win32 says.
+    for (const char* name : {"CON", "con", "NUL", "PRN", "AUX", "COM1", "LPT1"}) {
+        INFO(name);
+        CHECK_THROWS_AS(nocturne::check_replaceable_target(name), nocturne::UnusableTargetError);
+    }
+    CHECK_THROWS_AS(nocturne::check_replaceable_target(dir.path() / "NUL"), nocturne::UnusableTargetError);
+    // Named in the device namespace: refused for not being a disk file.
+    CHECK_THROWS_WITH(nocturne::check_replaceable_target(LR"(\\.\NUL)"), ContainsSubstring("is a device"));
+    write_plain_file(dir.path() / "plain.txt", Bytes{1});
+    CHECK_THROWS_AS(nocturne::check_replaceable_target(dir.path() / "plain.txt:stream"),
+                    nocturne::UnusableTargetError);
+    CHECK(entries_of(dir.path()) == std::vector<std::string>{"plain.txt"});
+}
+
+namespace {
+
+/// Closes a Win32 handle at the end of the scope.
+struct ScopedHandle {
+    HANDLE h;
+    ~ScopedHandle() {
+        if (h != INVALID_HANDLE_VALUE) ::CloseHandle(h);
+    }
+};
+
+/// Opens @p p for reading with the given sharing; INVALID_HANDLE_VALUE on failure.
+HANDLE open_shared(const fs::path& p, DWORD share) {
+    return ::CreateFileW(p.c_str(), GENERIC_READ, share, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+}
+
+}  // namespace
+
+TEST_CASE("StagedFile::prepare_commit refuses a read-only target, changing nothing",
+          "[file_io][staged]") {
+    ScratchDir     dir;
+    const fs::path target = dir.path() / "plain.txt";
+    const Bytes    old{'o', 'l', 'd'};
+    write_plain_file(target, old);
+    REQUIRE(::SetFileAttributesW(target.c_str(), FILE_ATTRIBUTE_READONLY));
+    struct Writable {  // Lets ScratchDir remove it again.
+        const fs::path& p;
+        ~Writable() { ::SetFileAttributesW(p.c_str(), FILE_ATTRIBUTE_NORMAL); }
+    } const writable{target};
+    {
+        nocturne::StagedFile staged{target, nocturne::FileAccess::OwnerOnly, Bytes{'n', 'e', 'w'}};
+        try {
+            staged.prepare_commit();
+            FAIL("prepare_commit accepted a read-only target");
+        } catch (const nocturne::UnusableTargetError& e) {
+            FAIL(std::string{"a read-only target is refused as unusable: "} + e.what());
+        } catch (const nocturne::IOError& e) {
+            CHECK_THAT(e.what(), ContainsSubstring("read-only"));
+        }
+    }
+    CHECK(file_bytes(target) == old);
+    CHECK(entries_of(dir.path()) == std::vector<std::string>{"plain.txt"});
+}
+
+TEST_CASE("StagedFile::prepare_commit refuses a target open without FILE_SHARE_DELETE",
+          "[file_io][staged]") {
+    ScratchDir     dir;
+    const fs::path target = dir.path() / "plain.txt";
+    const Bytes    old{'o', 'l', 'd'};
+    const Bytes    data{'n', 'e', 'w'};
+    write_plain_file(target, old);
+    nocturne::StagedFile staged{target, nocturne::FileAccess::OwnerOnly, data};
+    {
+        // As fopen() opens a file: reading and writing shared, deleting not.
+        const ScopedHandle reader{open_shared(target, FILE_SHARE_READ | FILE_SHARE_WRITE)};
+        REQUIRE(reader.h != INVALID_HANDLE_VALUE);
+        try {
+            staged.prepare_commit();
+            FAIL("prepare_commit accepted a target that cannot be replaced");
+        } catch (const nocturne::UnusableTargetError& e) {
+            FAIL(std::string{"a target in use is refused as unusable: "} + e.what());
+        } catch (const nocturne::IOError& e) {
+            CHECK_THAT(e.what(), ContainsSubstring("open in another program"));
+        }
+        CHECK(file_bytes(target) == old);
+    }
+    // Once the other handle is closed, the same staged file goes through.
+    staged.prepare_commit();
+    staged.commit();
+    CHECK(file_bytes(target) == data);
+    CHECK(entries_of(dir.path()) == std::vector<std::string>{"plain.txt"});
+}
+
+TEST_CASE("StagedFile::prepare_commit holds the target, and commit replaces it although it is open",
+          "[file_io][staged]") {
+    ScratchDir dir;
+    DWORD      fs_flags = 0;
+    {
+        const ScopedHandle d{::CreateFileW(dir.path().c_str(), FILE_READ_ATTRIBUTES,
+                                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                                           OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr)};
+        REQUIRE(d.h != INVALID_HANDLE_VALUE);
+        REQUIRE(::GetVolumeInformationByHandleW(d.h, nullptr, 0, nullptr, nullptr, &fs_flags, nullptr, 0));
+    }
+    if ((fs_flags & FILE_SUPPORTS_POSIX_UNLINK_RENAME) == 0) {
+        SKIP("the temporary directory's file system has no POSIX rename semantics");
+    }
+
+    const fs::path target = dir.path() / "plain.txt";
+    const Bytes    old{'o', 'l', 'd'};
+    const Bytes    data{'n', 'e', 'w'};
+    write_plain_file(target, old);
+    nocturne::StagedFile staged{target, nocturne::FileAccess::OwnerOnly, data};
+    staged.prepare_commit();
+
+    // Held: nothing can open the target without letting it be replaced.
+    {
+        const ScopedHandle blocked{open_shared(target, FILE_SHARE_READ | FILE_SHARE_WRITE)};
+        const DWORD        error = ::GetLastError();
+        CHECK(blocked.h == INVALID_HANDLE_VALUE);
+        CHECK(error == ERROR_SHARING_VIOLATION);
+    }
+    // A reader that shares delete may open it, and does not stop the rename.
+    const ScopedHandle reader{open_shared(target, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)};
+    REQUIRE(reader.h != INVALID_HANDLE_VALUE);
+    staged.commit();
+    CHECK(file_bytes(target) == data);
+    std::array<char, 8> buf{};
+    DWORD               got = 0;
+    REQUIRE(::ReadFile(reader.h, buf.data(), static_cast<DWORD>(buf.size()), &got, nullptr));
+    CHECK(std::string(buf.data(), got) == "old");  // The reader keeps the file it opened.
+
+    // Released after the rename.
+    const ScopedHandle after{open_shared(target, FILE_SHARE_READ)};
+    CHECK(after.h != INVALID_HANDLE_VALUE);
+    CHECK(entries_of(dir.path()) == std::vector<std::string>{"plain.txt"});
+}
+#else
+TEST_CASE("check_replaceable_target refuses devices, FIFOs and links to them",
+          "[file_io][staged]") {
+    ScratchDir dir;
+    CHECK_THROWS_AS(nocturne::check_replaceable_target("/dev/null"), nocturne::UnusableTargetError);
+
+    const fs::path fifo = dir.path() / "fifo";
+    REQUIRE(::mkfifo(fifo.c_str(), 0600) == 0);
+    CHECK_THROWS_AS(nocturne::check_replaceable_target(fifo), nocturne::UnusableTargetError);
+
+    // A link is followed for this check: one to a device is refused, one to
+    // a regular file or to nothing is fine (the rename replaces the link).
+    fs::create_symlink("/dev/null", dir.path() / "to-null");
+    CHECK_THROWS_WITH(nocturne::check_replaceable_target(dir.path() / "to-null"),
+                      ContainsSubstring("links to a device"));
+    write_plain_file(dir.path() / "plain.txt", Bytes{1});
+    fs::create_symlink(dir.path() / "plain.txt", dir.path() / "to-plain");
+    CHECK_NOTHROW(nocturne::check_replaceable_target(dir.path() / "to-plain"));
+    fs::create_symlink(dir.path() / "nothing", dir.path() / "dangling");
+    CHECK_NOTHROW(nocturne::check_replaceable_target(dir.path() / "dangling"));
+}
+
+TEST_CASE("StagedFile::prepare_commit refuses a FIFO at the target and leaves it alone",
+          "[file_io][staged]") {
+    ScratchDir     dir;
+    const fs::path fifo = dir.path() / "fifo";
+    REQUIRE(::mkfifo(fifo.c_str(), 0600) == 0);
+    {
+        nocturne::StagedFile staged{fifo, nocturne::FileAccess::OwnerOnly, Bytes{1, 2, 3}};
+        CHECK_THROWS_AS(staged.prepare_commit(), nocturne::UnusableTargetError);
+    }
+    CHECK(fs::is_fifo(fifo));
+    CHECK(entries_of(dir.path()) == std::vector<std::string>{"fifo"});
+}
+
+TEST_CASE("check_replaceable_target refuses a regular file that is a standard stream",
+          "[file_io][staged]") {
+    // What /dev/stdout resolves to when standard output is redirected to a
+    // file: a rename would replace the name and never reach the stream.
+    ScratchDir     dir;
+    const fs::path file = dir.path() / "stream.txt";
+    write_plain_file(file, Bytes{1});
+    CHECK_NOTHROW(nocturne::check_replaceable_target(file));
+
+    struct StdinFrom {  // Standard input reads `file` until the scope ends.
+        int saved = ::dup(0);
+        explicit StdinFrom(const fs::path& p) {
+            const int fd = ::open(p.c_str(), O_RDONLY | O_CLOEXEC);
+            REQUIRE(saved >= 0);
+            REQUIRE(fd >= 0);
+            REQUIRE(::dup2(fd, 0) == 0);
+            ::close(fd);
+        }
+        ~StdinFrom() {
+            if (saved >= 0) {
+                ::dup2(saved, 0);
+                ::close(saved);
+            }
+        }
+        StdinFrom(const StdinFrom&)            = delete;
+        StdinFrom& operator=(const StdinFrom&) = delete;
+    } const stdin_from{file};
+    CHECK_THROWS_WITH(nocturne::check_replaceable_target(file), ContainsSubstring("standard input"));
 }
 #endif
 

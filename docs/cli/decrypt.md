@@ -53,7 +53,7 @@ combined with a pin or with `--replay-db`.
 | `--rx-pk`  | Receiver KEM public key (used as authenticated context). |
 | `--rx-sk`  | Receiver KEM secret key. |
 | `--in`     | Packet to decrypt, at most 2 MiB. |
-| `--out`    | Destination for the plaintext. Not a directory. |
+| `--out`    | Destination for the plaintext: a regular file, which is replaced, or a new name. Not a directory, a device or a stream; see [Output](#output). |
 
 The CLI checks `--rx-pk` / `--rx-sk` sizes against the detected KEM
 mode and rejects mismatches with `KemSizeMismatch` before attempting
@@ -115,20 +115,42 @@ half-written and a failure leaves nothing usable:
    on POSIX, an owner-only ACL on Windows. It never opens or follows an
    existing file or symlink. The file is written, flushed to disk
    (`fsync`) and closed, and each step is checked.
-2. With `--replay-db`, the packet's counter is recorded only now. The
+2. `decrypt` checks that the rename in step 4 can replace `--out` (see
+   the table below). On Windows an existing `--out` is then held open,
+   sharing everything, until step 4, so no other program can open it in a
+   way that would stop the rename.
+3. With `--replay-db`, the packet's counter is recorded only now. The
    replay DB stays locked against other processes from the replay check
    to this point, so two processes cannot both accept one packet.
-3. The file is renamed over `--out`, and on POSIX the directory is synced.
+4. The file is renamed over `--out`, and on POSIX the directory is synced.
    An existing file or symlink at `--out` is replaced, not written
-   through, and keeps none of its old permissions.
+   through, and keeps none of its old permissions. On Windows the rename
+   has POSIX semantics where the file system supports them (NTFS): a
+   program that has the old `--out` open and shares delete does not stop
+   it.
 
-Any failure (a rejected packet, a full disk, a directory that refuses new
-files) exits non-zero, removes the temporary file, records no counter and
-leaves an existing `--out` exactly as it was.
+`decrypt` refuses an `--out` that the rename could not replace:
 
-One window remains: if the process dies between step 2 and step 3, that
-one message is lost (its counter is used up, so it is never accepted
-again) and the temporary file may be left behind.
+| `--out` | Refused | Exit |
+|---------|---------|------|
+| A directory, a device or anything else that is not a regular file: `/dev/null`, `/dev/stdout`, a FIFO or a socket, or the process' standard input, output or error, on POSIX (a symlink is followed for this check); `CON`, `NUL`, `COM1` and the other reserved names, or a stream (`file:stream`), on Windows | before any file is read | 1 (usage error) |
+| Windows: a file with the read-only attribute, or one that another program holds open without letting it be deleted (`FILE_SHARE_DELETE`; files opened with `fopen`, for example) | in step 2 | 2 |
+| POSIX: a directory that refuses new entries, or another user's file in a sticky directory such as `/tmp` that is not yours either | in step 2 | 2 |
+
+Any failure up to step 3 (a rejected packet, a full disk, a directory
+that refuses new files, an `--out` refused in step 2) exits non-zero,
+removes the temporary file, records no counter and leaves an existing
+`--out` exactly as it was, so the same packet can be decrypted again.
+
+After step 3 only these can still stop the rename: another program
+changing `--out` or its directory in between (setting the read-only
+attribute, changing permissions, creating `--out` and holding it open,
+or, on a Windows file system without POSIX rename semantics such as FAT,
+exFAT or most network shares, opening `--out` at that instant); on
+Windows, a program running from `--out`, whose image cannot be replaced;
+or the process dying. That one message is then lost (its counter is used
+up, so it is never accepted again) and the temporary file may be left
+behind.
 
 ## Examples
 

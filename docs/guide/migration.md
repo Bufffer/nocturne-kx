@@ -98,14 +98,24 @@ everything else succeeded:
   another user, or reads it through a group, needs it handed over
   explicitly (for example `chmod` or `chgrp` after a successful decrypt).
 - A symlink at `--out` is replaced by the new file, not followed.
-- `--out` must be a regular file or a new name. A directory or a device
-  (`/dev/null`, `/dev/stdout`) is refused with a usage error.
+- `--out` must be a regular file or a new name. A directory, a device or
+  a stream (`/dev/null`, `/dev/stdout` even when standard output is a
+  file, a FIFO, `CON` on Windows) is refused with a usage error (exit 1)
+  before anything is read. A script that printed the plaintext with
+  `--out /dev/stdout` must write it to a file and read that instead.
+- On Windows a read-only `--out`, or one that another program holds open
+  without letting it be deleted, is refused (exit 2) before anything is
+  recorded.
 - A failed decrypt never leaves a partial file, and an existing `--out`
   stays exactly as it was. A script that only checks that `--out`
   exists is no longer misled by a stale file from an earlier run, but it
   should check the exit code anyway.
-- With `--replay-db`, a decrypt whose output cannot be written no longer
-  uses up the packet: run it again with a usable `--out`.
+- With `--replay-db`, a decrypt that fails before the counter is
+  recorded no longer uses up the packet: a rejected packet, an output that
+  cannot be written or an `--out` that cannot be replaced. Run it again
+  with a usable `--out`. Only a race, a crash or, on Windows, a program
+  running from `--out` can still lose that one message between recording
+  the counter and the rename; see [`decrypt`](../cli/decrypt#output).
 
 ## Library: `decrypt_packet` / `decrypt_packet_kem`
 
