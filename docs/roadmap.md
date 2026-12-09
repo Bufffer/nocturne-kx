@@ -13,20 +13,26 @@ in `memory/roadmap.md`; this page summarises what's reached `main`.
 ### P1: Blockers (May 2026)
 
 - PKCS#11 mechanism rewire (`CKM_ECDSA` → `CKM_EDDSA`).
-- Full `RatchetSessionManager` + `RatchetProtocol` in
-  `src/double_ratchet.hpp` (~483 LOC). `DRS1` persistence header.
+- `RatchetSessionManager` in `src/double_ratchet.hpp`, used only by
+  tests; its `DRS2` session files held the state in plaintext, so Phase 2
+  disabled persistence until sealed storage lands (NKX-AUD-010). Nothing
+  keys the ratchet from the authenticated handshake: an authenticated
+  session is Phase 3 work.
 - Inline `PKCS11HSM` rewritten as adapter to the enterprise
   `nocturne::hsm::PKCS11HSM` via env vars.
 - CI compile fixes for mutable mutexes, missing CK_TRUE, dlopen.
 - Fuzzer ABI fix (drop `-stdlib=libc++`, libFuzzer is libstdc++ on Ubuntu).
 
-### P2: Production wiring (May 2026)
+### P2: Transport and prototype wiring (May 2026)
 
 - **P2.5** TCP/TLS transport (`TlsAcceptor` + `TcpTlsTransport`)
   with TLS 1.3 only, optional mTLS, 4-byte BE length framing.
-- **P2.6** SIEM real-network sends, UDP / TCP / CEF / LEEF.
-- **P2.7** `AuditLogger::verify_chain()`, full implementation,
-  ~337 LOC; minimal hand-rolled JSON parser tailored to the writer.
+- **P2.6** SIEM syslog senders over UDP / TCP and CEF / LEEF
+  formatters: a prototype used only by tests; the CLI forwards nothing.
+- **P2.7** `AuditLogger::verify_chain()`, ~337 LOC with a minimal
+  hand-rolled JSON parser tailored to the writer. Used only by tests. It
+  checks each signature against the key stored in that record, so it
+  does not detect a log re-signed with another key.
 - **P2.8** PQC KEM in CLI, `FLAG_HAS_PQC_KEM = 0x04`, `--kem`
   flag, auto-detect on decrypt.
 
@@ -38,8 +44,11 @@ in `memory/roadmap.md`; this page summarises what's reached `main`.
 - Delete legacy `src/pkcs11_wrapper.{hpp,cpp}` (−363 lines).
 - Merge `CMakeLists_new.txt` into the canonical one.
 - `audit_log::verify_chain()` (the inline-CLI flavour) + `audit-verify`.
-- `src/hsm/file_hsm.hpp` + `KeyRotationManager` wired.
-- SIEM `SYSLOG_TLS` via OpenSSL.
+- `src/hsm/file_hsm.hpp` and `KeyRotationManager` added; both are
+  used only by tests, and the rotation approvals are unauthenticated
+  names, not dual control.
+- SIEM `SYSLOG_TLS` via OpenSSL (test-only; verifies the server only
+  with a CA bundle).
 
 ### P4: Post-quantum signatures (May 2026)
 
@@ -78,8 +87,9 @@ introduced.
 You're reading it. Phase A delivered the foundation: hero, feature
 grid, quickstart, threat model, architecture, wire format with
 interactive viewer, HSM / replay / audit / TLS guides, PQC overview
-plus per-mode pages, CLI reference for every subcommand. Phase B
-will add Doxygen-backed C++ API ref and deeper how-to content.
+plus per-mode pages, CLI reference for every subcommand. The
+Doxygen C++ API reference is built with the site (`docs.yml`); deeper
+how-to content is still to come.
 
 ## Deferred
 
@@ -99,5 +109,6 @@ Two end-to-end demos run on the maintainer's GitHub Codespace:
 - **`test2.sh`**, "Mallory's Replay Attack": `ReplayDB` rejects a
   re-sent packet; bidirectional replay protection works in practice.
 
-These live on the Codespace, not the repo. They've caught at least
-one bug a CI matrix couldn't (commit `9b5c00b`).
+These live on the Codespace, not the repo, and are not part of CI, so
+their results cannot be checked from here. They've caught at least one
+bug a CI matrix couldn't (commit `9b5c00b`).

@@ -46,7 +46,7 @@ const rows: Row[] = [
     standards: {
       badge: 'Release',
       title: 'Hybrid signature path lands',
-      bullets: ['Ed25519 ⊕ ML-DSA-87', 'PKCS#11 v2.40 validated on SoftHSM2']
+      bullets: ['Ed25519 ⊕ ML-DSA-87', 'PKCS#11 v2.40 tested in CI against SoftHSM2 only']
     },
     threat: {
       badge: 'Snapshot',

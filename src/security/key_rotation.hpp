@@ -44,7 +44,9 @@ struct KeyMetadata {
     std::optional<std::array<uint8_t, 32>> predecessor_key_id; ///< Previous key
 
     std::vector<std::string> approvers;                  ///< List of approver IDs
-    bool dual_control_satisfied = false;                 ///< Dual control requirement met
+    /// Always false. Approvers are unauthenticated labels, so nothing here
+    /// establishes dual control (NKX-AUD-022); kept for source compatibility.
+    bool dual_control_satisfied = false;
 };
 
 /**
@@ -90,16 +92,25 @@ struct RotationEvent {
 };
 
 /**
- * @brief Enterprise-Grade Key Rotation Manager
+ * @brief EXPERIMENTAL key rotation state machine, used only by the tests.
  *
- * Features:
- * - Automatic rotation based on time/count/volume
- * - Dual-control approval workflow
- * - HSM-backed key storage
- * - Comprehensive audit trail
- * - Emergency rotation procedures
- * - Key archival for compliance
- * - NIST SP 800-57 compliant
+ * What it does:
+ * - Tracks key metadata and states. check_rotation_needed() lists active
+ *   keys past their lifetime, operation or byte limit; nothing rotates
+ *   them automatically, the caller calls rotate().
+ * - Generates each new key through the HSMInterface it is given.
+ * - Records rotation events in an in-memory log, plus an optional
+ *   callback.
+ * - Marks a replaced key ARCHIVED or DEACTIVATED (metadata only) and
+ *   offers emergency_revoke().
+ *
+ * What it is not:
+ * - Dual control. With require_dual_approval, approvals are
+ *   unauthenticated name strings, the requester may approve its own
+ *   rotation, the new key is generated before any approval, and the
+ *   COMPROMISE trigger (emergency_revoke) skips approval (NKX-AUD-022).
+ * - Persistent: all state is in memory.
+ * - Assessed against NIST SP 800-57.
  */
 class KeyRotationManager {
 private:
@@ -330,7 +341,7 @@ public:
     }
 
     /**
-     * @brief Approve pending rotation (dual control)
+     * @brief Record an approver name for a pending rotation (unauthenticated; not dual control)
      * @param key_id Pending key ID
      * @param approver Approver ID
      * @return true if rotation completed
@@ -402,7 +413,9 @@ public:
         new_metadata.state = KeyState::ACTIVE;
         new_metadata.activated_at = std::chrono::system_clock::now();
         new_metadata.approvers = approvers;
-        new_metadata.dual_control_satisfied = !approvers.empty();
+        // Never reported as satisfied: one unauthenticated name used to be
+        // enough to set it.
+        new_metadata.dual_control_satisfied = false;
 
         // Update active key
         active_key_id_ = new_key_id;

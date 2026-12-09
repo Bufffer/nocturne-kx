@@ -44,12 +44,12 @@ Post-quantum cryptography is shipping in 2026, but most production stacks
 still pin to X25519 and Ed25519. The window between "harvest now, decrypt
 later" and "lattice-based standards are mandatory" is closing fast.
 
-Nocturne-KX is the answer for teams that need to ship a single binary
-*today* that:
+Nocturne-KX is a research prototype for evaluating hybrid post-quantum
+packet encryption, in a single binary that:
 
-- encrypts with a hybrid X25519 ⊕ ML-KEM-1024 KEM (`--kem hybrid`), so recording traffic today does not help a future quantum attacker,
+- encrypts with a hybrid X25519 ⊕ ML-KEM-1024 KEM (`--kem hybrid`, opt-in: the default `--kem x25519` is classical), so recording that traffic today is meant not to help a future quantum attacker,
 - offers replay detection on an encrypted, MAC-keyed DB (opt-in, and only for packets from a pinned signer),
-- signs with an Ed25519 key held in a PKCS#11 v2.40 token (tested against SoftHSM2; written for Thales, Utimaco, YubiHSM2, AWS CloudHSM),
+- signs with an Ed25519 key held in a PKCS#11 v2.40 token (tested against SoftHSM2 only; untested on hardware tokens),
 - can keep a hash-chained, Ed25519-signed audit log, which today records only replay-DB rollback events,
 - and wipes key material with `sodium_memzero` when it is done with it (not yet every copy, NKX-AUD-017).
 

@@ -521,10 +521,15 @@ if(BUILD_TESTS)
         )
         add_test(NAME protocol-integration-test COMMAND protocol-integration-test)
 
-        # Double Ratchet (header-only) — functional, adversarial and
-        # randomized-network end-to-end tests.
+        # Double Ratchet (header-only, but for the session-file inspector in
+        # double_ratchet.cpp) — functional, adversarial and
+        # randomized-network end-to-end tests, and the refusal of session
+        # storage (NKX-AUD-010), whose legacy session-file fixtures
+        # file_io.cpp writes owner-only.
         add_executable(double-ratchet-test
             tests/protocol/test_double_ratchet.cpp
+            src/double_ratchet.cpp
+            src/core/file_io.cpp
         )
         target_link_libraries(double-ratchet-test PRIVATE
             Catch2::Catch2WithMain
@@ -552,9 +557,11 @@ if(BUILD_TESTS)
         add_test(NAME handshake-test COMMAND handshake-test)
 
         # Packet v4 header authentication + replay-DB semantics, exercised
-        # through the production encrypt/decrypt entry points.
+        # through the production encrypt/decrypt entry points, and the stored
+        # golden packets that decrypt must keep reading.
         add_executable(packet-security-test
             tests/protocol/test_packet_security.cpp
+            tests/protocol/test_packet_golden.cpp
             src/core/side_channel.cpp
             src/core/file_io.cpp
             src/protocol/packet.cpp

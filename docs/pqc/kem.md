@@ -76,20 +76,13 @@ The 32 B combined-secret size is constant, every mode keys the same
 XChaCha20-Poly1305 AEAD. Code downstream of the combiner is
 mode-agnostic.
 
-## Performance ballpark
+## Performance
 
-Measured on an AMD Ryzen 5950X, single-threaded, Release build:
-
-| Operation                  | Classical | Hybrid | Pure ML-KEM |
-|----------------------------|-----------|--------|-------------|
-| `generate_keypair`         | ≈ 50 µs   | ≈ 110 µs | ≈ 80 µs   |
-| `encapsulate`              | ≈ 75 µs   | ≈ 140 µs | ≈ 95 µs   |
-| `decapsulate`              | ≈ 75 µs   | ≈ 140 µs | ≈ 95 µs   |
-
-Hybrid is roughly the sum of X25519 and ML-KEM-1024, there's no
-clever batching. Both halves run sequentially in the current
-implementation; that's a measurable optimisation we haven't taken
-because it would complicate the constant-time analysis.
+No measurements are published yet: an earlier table here had no
+harness, versions or raw data behind it, so it was removed. Hybrid does
+the work of both X25519 and ML-KEM-1024, one after the other, with no
+batching. No constant-time analysis of this project's own code has been
+done.
 
 ## Failure modes
 

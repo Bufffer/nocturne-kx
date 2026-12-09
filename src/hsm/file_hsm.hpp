@@ -50,8 +50,8 @@ public:
 
     ~FileHSM() override {
         // Best-effort wipe of the cached secret key when the HSM goes
-        // away. The on-disk copy is still there; callers who need true
-        // forward secrecy must delete_key() before destruction.
+        // away. The on-disk copy is still there; callers who need the key
+        // gone must delete_key() before destruction.
         nocturne::side_channel::secure_zero_memory(active_sk_.data(), active_sk_.size());
     }
 

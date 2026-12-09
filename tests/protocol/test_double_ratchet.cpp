@@ -5,27 +5,57 @@
 // implementation promises transactional decryption.
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/matchers/catch_matchers_string.hpp>
 
 #include "double_ratchet.hpp"
+#include "core/file_io.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstring>
 #include <deque>
 #include <filesystem>
+#include <memory>
+#include <optional>
 #include <random>
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <system_error>
 #include <type_traits>
 #include <utility>
 #include <vector>
 
 #include <sodium.h>
 
+#if defined(_WIN32)
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  ifndef NOMINMAX
+#    define NOMINMAX
+#  endif
+#  include <windows.h>
+#  include <aclapi.h>
+#  include <sddl.h>
+#  include <winioctl.h>
+#else
+#  include <cerrno>
+#  include <fcntl.h>
+#  include <sys/stat.h>
+#  include <unistd.h>
+#  if defined(__linux__)
+#    include <sys/inotify.h>
+#  endif
+#endif
+
 using nocturne::DoubleRatchet;
 using nocturne::RatchetMessage;
 using nocturne::RatchetSessionManager;
+using nocturne::SessionFileStatus;
+using Catch::Matchers::ContainsSubstring;
 namespace dr = nocturne::dr;
 
 namespace {
@@ -767,43 +797,812 @@ TEST_CASE("DR: sessions keep working while a std::vector reallocates them", "[dr
     }
 }
 
-TEST_CASE("DR: session manager persists and restores live sessions", "[dr][e2e]") {
+TEST_CASE("DR: session managers exchange messages in memory", "[dr][e2e]") {
+    // Managers keep sessions in memory only (NKX-AUD-010). The conversation
+    // that used to cross a save and a restart now stays in memory, with a
+    // late message and its replay.
     init_sodium();
-    std::array<std::uint8_t, 8> tag{};
-    randombytes_buf(tag.data(), tag.size());
-    std::string suffix;
-    for (auto b : tag) suffix += "0123456789abcdef"[b & 0x0F];
-    const auto dir = std::filesystem::temp_directory_path() / ("nocturne-dr-test-" + suffix);
-    const auto dir_a = dir / "alice";
-    const auto dir_b = dir / "bob";
-
     const auto secret = random_secret();
     auto bob_kp = DoubleRatchet::generate_keypair();
     const Bytes ad = text("ad");
-    std::string id_a, id_b;
-    RatchetMessage pending{};
-    {
-        RatchetSessionManager ma(dir_a.string());
-        RatchetSessionManager mb(dir_b.string());
-        id_a = ma.create_session(secret, bob_kp.pk);
-        id_b = mb.create_responder_session(secret, std::move(bob_kp));
-        REQUIRE(mb.decrypt_message(id_b, ma.encrypt_message(id_a, text("one"), ad), ad) == text("one"));
-        REQUIRE(ma.decrypt_message(id_a, mb.encrypt_message(id_b, text("two"), ad), ad) == text("two"));
-        pending = ma.encrypt_message(id_a, text("in flight across restart"), ad);
-        REQUIRE(ma.save_session(id_a));
-        REQUIRE(mb.save_session(id_b));
-    }
-    {
-        RatchetSessionManager ma(dir_a.string());
-        RatchetSessionManager mb(dir_b.string());
-        ma.load_all_sessions();
-        mb.load_all_sessions();
-        REQUIRE(ma.has_session(id_a));
-        REQUIRE(mb.has_session(id_b));
-        REQUIRE(mb.decrypt_message(id_b, pending, ad) == text("in flight across restart"));
-        REQUIRE(ma.decrypt_message(id_a, mb.encrypt_message(id_b, text("three"), ad), ad) == text("three"));
-        REQUIRE_THROWS(mb.decrypt_message(id_b, pending, ad));  // replay after restart
-    }
-    std::error_code ec;
-    std::filesystem::remove_all(dir, ec);
+    RatchetSessionManager ma;
+    RatchetSessionManager mb;
+    const auto id_a = ma.create_session(secret, bob_kp.pk);
+    const auto id_b = mb.create_responder_session(secret, std::move(bob_kp));
+    REQUIRE(mb.decrypt_message(id_b, ma.encrypt_message(id_a, text("one"), ad), ad) == text("one"));
+    REQUIRE(ma.decrypt_message(id_a, mb.encrypt_message(id_b, text("two"), ad), ad) == text("two"));
+    const RatchetMessage late = ma.encrypt_message(id_a, text("delivered late"), ad);
+    REQUIRE(mb.decrypt_message(id_b, ma.encrypt_message(id_a, text("three"), ad), ad) == text("three"));
+    REQUIRE(mb.decrypt_message(id_b, late, ad) == text("delivered late"));
+    REQUIRE_THROWS_AS(mb.decrypt_message(id_b, late, ad), std::runtime_error);  // replay
+    REQUIRE(ma.decrypt_message(id_a, mb.encrypt_message(id_b, text("four"), ad), ad) == text("four"));
+    ma.remove_session(id_a);
+    CHECK_FALSE(ma.has_session(id_a));
+    CHECK_THROWS_AS(ma.encrypt_message(id_a, text("gone")), std::runtime_error);
 }
+
+// ---------------------------------------------------------------------------
+// Session storage (NKX-AUD-010). A manager given a storage path wrote every
+// session, private keys included, to "<id>.dr" in plaintext with default
+// permissions, also from its destructor, and loaded such files back without
+// an integrity check, with one nullopt for every kind of failure.
+// Persistence is disabled until sealed storage lands.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+/// A fresh path under the system temp directory, not created here. The
+/// destructor removes whatever ends up there.
+struct TempPath {
+    std::filesystem::path path;
+
+    TempPath() {
+        std::array<std::uint8_t, 8> tag{};
+        randombytes_buf(tag.data(), tag.size());
+        std::string suffix;
+        for (auto b : tag) {
+            suffix += "0123456789abcdef"[b >> 4];
+            suffix += "0123456789abcdef"[b & 0x0F];
+        }
+        path = std::filesystem::temp_directory_path() / ("nocturne-dr-test-" + suffix);
+    }
+    TempPath(const TempPath&) = delete;
+    TempPath& operator=(const TempPath&) = delete;
+    ~TempPath() {
+        std::error_code ec;
+        std::filesystem::remove_all(path, ec);
+    }
+};
+
+/// The names of the regular files under @p dir, recursively; none when it
+/// does not exist.
+std::vector<std::string> files_under(const std::filesystem::path& dir) {
+    std::vector<std::string> names;
+    if (!std::filesystem::exists(dir)) return names;
+    for (const auto& entry : std::filesystem::recursive_directory_iterator(dir)) {
+        if (entry.is_regular_file()) names.push_back(entry.path().filename().string());
+    }
+    return names;
+}
+
+/// A session file as RatchetSessionManager wrote it until NKX-AUD-010:
+/// "DRS2" | u32le length | the NDR2 state blob, all in plaintext. Key
+/// material, so it stays in a SecretBytes.
+nocturne::SecretBytes legacy_session_file(const DoubleRatchet& r) {
+    const nocturne::SecretBytes blob{r.serialize_state()};
+    const auto n = static_cast<std::uint32_t>(blob.size());
+    const std::array<std::uint8_t, 8> header{
+        'D', 'R', 'S', '2',
+        static_cast<std::uint8_t>(n), static_cast<std::uint8_t>(n >> 8),
+        static_cast<std::uint8_t>(n >> 16), static_cast<std::uint8_t>(n >> 24)};
+    nocturne::SecretBytes file(header.size() + blob.size());
+    std::memcpy(file.data(), header.data(), header.size());
+    std::memcpy(file.data() + header.size(), blob.data(), blob.size());
+    return file;
+}
+
+/// The first @p n bytes of @p bytes, padded with zero bytes when @p n is
+/// larger.
+nocturne::SecretBytes resized(const nocturne::SecretBytes& bytes, std::size_t n) {
+    nocturne::SecretBytes out(n);
+    if (n != 0 && !bytes.empty()) std::memcpy(out.data(), bytes.data(), std::min(n, bytes.size()));
+    return out;
+}
+
+/// Fixtures are written the way any remaining writer of session state must
+/// write: write_secret_file() creates an owner-only temporary file
+/// exclusively, flushes it and renames it into place, with no
+/// remove-then-rename fallback.
+void write_fixture(const std::filesystem::path& p, const nocturne::SecretBytes& bytes) {
+    nocturne::write_secret_file(p, nocturne::as_view(bytes));
+}
+
+/// Whether @p p still holds exactly @p expected, with the same modification
+/// time.
+bool unchanged(const std::filesystem::path& p, const nocturne::SecretBytes& expected,
+               std::filesystem::file_time_type mtime) {
+    const nocturne::SecretBytes now{nocturne::read_all(p)};
+    return now == expected && std::filesystem::last_write_time(p) == mtime;
+}
+
+// A default-constructed refusal claims nothing about any file.
+static_assert(nocturne::SessionFileRefusal{}.status == SessionFileStatus::Unreadable);
+static_assert(nocturne::SessionFileRefusal{}.message.empty());
+
+/// Whether @p p is refused as Foreign for not being a regular file, which
+/// the inspector neither follows nor reads.
+bool refused_as_not_regular(const std::filesystem::path& p) {
+    const nocturne::SessionFileRefusal refusal = RatchetSessionManager::inspect_session_file(p);
+    UNSCOPED_INFO(p.filename().string() << ": status " << static_cast<int>(refusal.status) << ", \""
+                                        << refusal.message << '"');
+    return refusal.status == SessionFileStatus::Foreign &&
+           refusal.message.find("not a regular file") != std::string_view::npos;
+}
+
+#if defined(_WIN32)
+/// A junction at @p link that leads to @p target: a mount-point reparse
+/// point, which anyone who may create a directory can set, no privilege
+/// needed. Removed, never followed, when it goes out of scope.
+class Junction {
+public:
+    Junction(std::filesystem::path link, const std::filesystem::path& target) : path_(std::move(link)) {
+        std::filesystem::create_directory(path_);
+        // REPARSE_DATA_BUFFER's mount-point form (ntifs.h, which user-mode
+        // headers lack): tag | u16 data length | u16 reserved | u16 offset
+        // and length of the substitute name, then of the print name | both
+        // names, each ending in a NUL.
+        const std::wstring print = std::filesystem::absolute(target).wstring();
+        const std::wstring subst = L"\\??\\" + print;
+        const std::size_t subst_bytes = subst.size() * sizeof(wchar_t);
+        const std::size_t print_bytes = print.size() * sizeof(wchar_t);
+        const std::size_t names = subst_bytes + sizeof(wchar_t) + print_bytes + sizeof(wchar_t);
+        std::vector<std::uint8_t> buf(16 + names);
+        const auto put16 = [&buf](std::size_t at, std::size_t v) {
+            const auto w = static_cast<WORD>(v);
+            std::memcpy(buf.data() + at, &w, sizeof w);
+        };
+        const DWORD tag = IO_REPARSE_TAG_MOUNT_POINT;
+        std::memcpy(buf.data(), &tag, sizeof tag);
+        put16(4, 8 + names);
+        put16(8, 0);
+        put16(10, subst_bytes);
+        put16(12, subst_bytes + sizeof(wchar_t));
+        put16(14, print_bytes);
+        std::memcpy(buf.data() + 16, subst.c_str(), subst_bytes + sizeof(wchar_t));
+        std::memcpy(buf.data() + 16 + subst_bytes + sizeof(wchar_t), print.c_str(), print_bytes + sizeof(wchar_t));
+        const HANDLE dir = ::CreateFileW(path_.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
+                                         FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        REQUIRE(dir != INVALID_HANDLE_VALUE);
+        DWORD unused = 0;
+        const BOOL set = ::DeviceIoControl(dir, FSCTL_SET_REPARSE_POINT, buf.data(),
+                                           static_cast<DWORD>(buf.size()), nullptr, 0, &unused, nullptr);
+        ::CloseHandle(dir);
+        REQUIRE(set);
+    }
+    ~Junction() { ::RemoveDirectoryW(path_.c_str()); }
+    Junction(const Junction&) = delete;
+    Junction& operator=(const Junction&) = delete;
+
+    [[nodiscard]] const std::filesystem::path& path() const noexcept { return path_; }
+
+private:
+    std::filesystem::path path_;
+};
+
+/// A file symbolic link at @p link to @p target, removed, never followed,
+/// when it goes out of scope. error() is ERROR_PRIVILEGE_NOT_HELD where
+/// this process may not create one: without SeCreateSymbolicLinkPrivilege
+/// that takes Developer Mode.
+class Symlink {
+public:
+    Symlink(std::filesystem::path link, const std::wstring& target) : path_(std::move(link)) {
+        // Windows before 10 1703 rejects the flag as an invalid parameter.
+        for (const DWORD flags : {DWORD{SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE}, DWORD{0}}) {
+            if (::CreateSymbolicLinkW(path_.c_str(), target.c_str(), flags)) {
+                error_ = ERROR_SUCCESS;
+                return;
+            }
+            error_ = ::GetLastError();
+            if (error_ != ERROR_INVALID_PARAMETER) return;
+        }
+    }
+    ~Symlink() {
+        if (error_ == ERROR_SUCCESS) ::DeleteFileW(path_.c_str());
+    }
+    Symlink(const Symlink&) = delete;
+    Symlink& operator=(const Symlink&) = delete;
+
+    [[nodiscard]] const std::filesystem::path& path() const noexcept { return path_; }
+    [[nodiscard]] DWORD error() const noexcept { return error_; }
+
+private:
+    std::filesystem::path path_;
+    DWORD error_ = ERROR_SUCCESS;
+};
+
+/// A named-pipe server waiting for its first client, to tell whether
+/// anything connected.
+class PipeServer {
+public:
+    explicit PipeServer(std::wstring name) : name_(std::move(name)) {
+        pipe_ = ::CreateNamedPipeW(name_.c_str(),
+                                   PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                                   PIPE_TYPE_BYTE | PIPE_REJECT_REMOTE_CLIENTS, 1, 0, 0, 0, nullptr);
+        connect_.hEvent = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (pipe_ != INVALID_HANDLE_VALUE && connect_.hEvent != nullptr) {
+            waiting_ = !::ConnectNamedPipe(pipe_, &connect_) && ::GetLastError() == ERROR_IO_PENDING;
+        }
+    }
+    ~PipeServer() {
+        if (waiting_) {
+            // The pending connect writes to connect_ until it completes.
+            ::CancelIoEx(pipe_, &connect_);
+            DWORD unused = 0;
+            ::GetOverlappedResult(pipe_, &connect_, &unused, TRUE);
+        }
+        if (pipe_ != INVALID_HANDLE_VALUE) ::CloseHandle(pipe_);
+        if (connect_.hEvent != nullptr) ::CloseHandle(connect_.hEvent);
+    }
+    PipeServer(const PipeServer&) = delete;
+    PipeServer& operator=(const PipeServer&) = delete;
+
+    [[nodiscard]] const std::wstring& name() const noexcept { return name_; }
+    /// Whether the server is waiting for a client: false when it could not
+    /// be set up.
+    [[nodiscard]] bool waiting() const noexcept { return waiting_; }
+    /// Whether a client has connected, if only for a moment.
+    [[nodiscard]] bool client_connected() const noexcept {
+        return ::WaitForSingleObject(connect_.hEvent, 0) == WAIT_OBJECT_0;
+    }
+    /// What the server gets when it impersonates its client: ERROR_SUCCESS
+    /// for a token it can open, which identifies the client or lets the
+    /// server act as it. ERROR_CANNOT_IMPERSONATE: the client left no
+    /// context to impersonate; ERROR_CANT_OPEN_ANONYMOUS: an anonymous one.
+    [[nodiscard]] DWORD impersonation_error() const noexcept {
+        if (!::ImpersonateNamedPipeClient(pipe_)) return ::GetLastError();
+        HANDLE token = nullptr;
+        const DWORD error =
+            ::OpenThreadToken(::GetCurrentThread(), TOKEN_QUERY, TRUE, &token) ? ERROR_SUCCESS : ::GetLastError();
+        ::RevertToSelf();
+        if (token != nullptr) ::CloseHandle(token);
+        return error;
+    }
+
+private:
+    std::wstring name_;
+    HANDLE pipe_ = INVALID_HANDLE_VALUE;
+    OVERLAPPED connect_{};
+    bool waiting_ = false;
+};
+
+/// The error an ordinary reader gets when it opens @p p: CreateFileW for
+/// GENERIC_READ, sharing reading, without backup semantics. ERROR_SUCCESS
+/// when it can open it.
+DWORD ordinary_open_error(const std::filesystem::path& p) {
+    const HANDLE h = ::CreateFileW(p.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                                   FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return ::GetLastError();
+    ::CloseHandle(h);
+    return ERROR_SUCCESS;
+}
+
+/// While in scope, @p p has a protected DACL that lets everyone read its
+/// attributes and nothing more (its owner keeps READ_CONTROL and
+/// WRITE_DAC): what it is can be examined, its bytes cannot be read. The
+/// earlier DACL is put back when it goes out of scope.
+class AttributesOnlyAcl {
+public:
+    explicit AttributesOnlyAcl(std::filesystem::path p) : path_(std::move(p)) {
+        PSECURITY_DESCRIPTOR saved = nullptr;
+        REQUIRE(::GetNamedSecurityInfoW(path_.c_str(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr,
+                                        nullptr, &saved_dacl_, nullptr, &saved) == ERROR_SUCCESS);
+        saved_.reset(saved);
+        SECURITY_DESCRIPTOR_CONTROL control = 0;
+        DWORD revision = 0;
+        REQUIRE(::GetSecurityDescriptorControl(saved, &control, &revision));
+        saved_protected_ = (control & SE_DACL_PROTECTED) != 0;
+        // Everyone (WD): FILE_READ_ATTRIBUTES | SYNCHRONIZE.
+        PSECURITY_DESCRIPTOR sd = nullptr;
+        REQUIRE(::ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:P(A;;0x00100080;;;WD)", SDDL_REVISION_1,
+                                                                       &sd, nullptr));
+        const LocalMemory attributes_only{sd};
+        BOOL present = FALSE;
+        BOOL defaulted = FALSE;
+        PACL dacl = nullptr;
+        REQUIRE(::GetSecurityDescriptorDacl(sd, &present, &dacl, &defaulted));
+        REQUIRE(set_dacl(dacl, true) == ERROR_SUCCESS);
+    }
+    ~AttributesOnlyAcl() { set_dacl(saved_dacl_, saved_protected_); }
+    AttributesOnlyAcl(const AttributesOnlyAcl&) = delete;
+    AttributesOnlyAcl& operator=(const AttributesOnlyAcl&) = delete;
+
+private:
+    struct LocalFreer {
+        void operator()(void* memory) const noexcept { ::LocalFree(memory); }
+    };
+    using LocalMemory = std::unique_ptr<void, LocalFreer>;
+
+    DWORD set_dacl(PACL dacl, bool protect) const {
+        std::wstring name = path_.wstring();  // SetNamedSecurityInfoW takes a mutable name
+        return ::SetNamedSecurityInfoW(name.data(), SE_FILE_OBJECT,
+                                       DACL_SECURITY_INFORMATION | (protect ? PROTECTED_DACL_SECURITY_INFORMATION
+                                                                            : UNPROTECTED_DACL_SECURITY_INFORMATION),
+                                       nullptr, nullptr, dacl, nullptr);
+    }
+
+    std::filesystem::path path_;
+    LocalMemory saved_;          // owns the security descriptor that holds saved_dacl_
+    PACL saved_dacl_ = nullptr;
+    bool saved_protected_ = false;
+};
+
+/// While in scope, SeBackupPrivilege is enabled in this process's token
+/// where the token holds it, as an elevated administrator's does (Cygwin
+/// enables it in such processes). Its earlier state is put back when it
+/// goes out of scope.
+class BackupPrivilege {
+public:
+    BackupPrivilege() {
+        if (!::OpenProcessToken(::GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &token_)) {
+            token_ = nullptr;
+            return;
+        }
+        TOKEN_PRIVILEGES enable{};
+        enable.PrivilegeCount = 1;
+        enable.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+        if (!::LookupPrivilegeValueW(nullptr, L"SeBackupPrivilege", &enable.Privileges[0].Luid)) return;
+        DWORD size = 0;
+        // It succeeds with ERROR_NOT_ALL_ASSIGNED where the token does not
+        // hold the privilege. previous_ lists what it changed: nothing, if
+        // the privilege was enabled already.
+        enabled_ = ::AdjustTokenPrivileges(token_, FALSE, &enable, sizeof previous_, &previous_, &size) &&
+                   ::GetLastError() == ERROR_SUCCESS;
+    }
+    ~BackupPrivilege() {
+        if (enabled_) ::AdjustTokenPrivileges(token_, FALSE, &previous_, 0, nullptr, nullptr);
+        if (token_ != nullptr) ::CloseHandle(token_);
+    }
+    BackupPrivilege(const BackupPrivilege&) = delete;
+    BackupPrivilege& operator=(const BackupPrivilege&) = delete;
+
+    [[nodiscard]] bool enabled() const noexcept { return enabled_; }
+
+private:
+    HANDLE token_ = nullptr;
+    TOKEN_PRIVILEGES previous_{};
+    bool enabled_ = false;
+};
+
+/// That inspect_session_file() calls @p file Unreadable, and leaves it
+/// unchanged, where an ordinary reader is refused too: while another handle
+/// holds it and shares nothing, while another handle may write it, and
+/// while its ACL lets this process read its attributes alone. Each case
+/// also checks that an ordinary reader is refused; where it is not, the
+/// case cannot tell anything about the inspector.
+void check_unreadable_where_an_ordinary_reader_is_refused(const std::filesystem::path& file,
+                                                         const nocturne::SecretBytes& legacy,
+                                                         std::filesystem::file_time_type mtime) {
+    SECTION("another handle holds it and shares nothing") {
+        const HANDLE held = ::CreateFileW(file.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING,
+                                          FILE_ATTRIBUTE_NORMAL, nullptr);
+        REQUIRE(held != INVALID_HANDLE_VALUE);
+        const DWORD ordinary = ordinary_open_error(file);
+        const nocturne::SessionFileRefusal refusal = RatchetSessionManager::inspect_session_file(file);
+        ::CloseHandle(held);
+        CHECK(ordinary == ERROR_SHARING_VIOLATION);
+        CHECK(refusal.status == SessionFileStatus::Unreadable);
+    }
+    SECTION("another handle may write it") {
+        // It shares reading, but a reader that shares no writing is refused.
+        const HANDLE writer = ::CreateFileW(file.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        REQUIRE(writer != INVALID_HANDLE_VALUE);
+        const DWORD ordinary = ordinary_open_error(file);
+        const nocturne::SessionFileRefusal refusal = RatchetSessionManager::inspect_session_file(file);
+        ::CloseHandle(writer);
+        CHECK(ordinary == ERROR_SHARING_VIOLATION);
+        CHECK(refusal.status == SessionFileStatus::Unreadable);
+    }
+    SECTION("its ACL lets this process read its attributes alone") {
+        const AttributesOnlyAcl acl{file};
+        CHECK(ordinary_open_error(file) == ERROR_ACCESS_DENIED);
+        CHECK(RatchetSessionManager::inspect_session_file(file).status == SessionFileStatus::Unreadable);
+    }
+    CHECK(unchanged(file, legacy, mtime));
+}
+#endif
+
+}  // namespace
+
+TEST_CASE("DR: a storage path without a storage-key provider is refused", "[dr][security][storage]") {
+    // Sealed storage needs a storage-key provider, and there is none yet,
+    // so any storage path is refused, before anything is created on disk.
+    init_sodium();
+    const TempPath dir;
+    REQUIRE_THROWS_AS(RatchetSessionManager(dir.path.string()), std::invalid_argument);
+    REQUIRE_THROWS_WITH(RatchetSessionManager(dir.path.string()),
+                        ContainsSubstring("storage-key provider") && ContainsSubstring("NKX-AUD-010"));
+    CHECK_FALSE(std::filesystem::exists(dir.path));
+}
+
+TEST_CASE("DR: should a storage path be accepted again, destroying the manager writes no session state",
+          "[dr][security][storage]") {
+    // The destructor saved every session to "<id>.dr" in plaintext: the DH
+    // ratchet private key, the root and chain keys and the skipped message
+    // keys; at c0c267d this check failed on the <id>.dr it left. Today the
+    // constructor refuses every storage path (see the test above), so the
+    // body below does not run and the check holds trivially. The test
+    // guards the destructor for when a storage path is accepted again:
+    // destroying a manager must still write no session state.
+    init_sodium();
+    const TempPath dir;
+    const auto secret = random_secret();
+    auto bob_kp = DoubleRatchet::generate_keypair();
+    {
+        std::optional<RatchetSessionManager> alice;
+        try {
+            alice.emplace(dir.path.string());
+        } catch (const std::invalid_argument&) {
+            // Refused, as the test above requires.
+        }
+        if (alice) {
+            RatchetSessionManager bob;
+            const auto id_a = alice->create_session(secret, bob_kp.pk);
+            const auto id_b = bob.create_responder_session(secret, std::move(bob_kp));
+            REQUIRE(bob.decrypt_message(id_b, alice->encrypt_message(id_a, text("m"))) == text("m"));
+            REQUIRE(alice->decrypt_message(id_a, bob.encrypt_message(id_b, text("r"))) == text("r"));
+        }
+    }
+    CHECK(files_under(dir.path).empty());
+}
+
+TEST_CASE("DR: a plaintext session file is refused explicitly and left untouched",
+          "[dr][security][storage]") {
+    init_sodium();
+    const TempPath dir;
+    std::filesystem::create_directories(dir.path);
+    auto [alice, bob] = make_peers();
+    // Mid-conversation, with a skipped message key stored: the first
+    // message is never delivered.
+    static_cast<void>(alice.encrypt_message(text("skipped")));
+    REQUIRE(bob.decrypt_message(alice.encrypt_message(text("later"))) == text("later"));
+    REQUIRE(bob.get_skipped_message_count() == 1);
+    const nocturne::SecretBytes legacy = legacy_session_file(bob);
+    const auto file = dir.path / "00112233445566778899aabbccddeeff.dr";
+    write_fixture(file, legacy);
+    const auto mtime = std::filesystem::last_write_time(file);
+
+    const nocturne::SessionFileRefusal refusal = RatchetSessionManager::inspect_session_file(file);
+    CHECK(refusal.status == SessionFileStatus::PlaintextRefused);
+    const std::string message{refusal.message};
+    CHECK_THAT(message, ContainsSubstring("plaintext session files are no longer read"));
+    CHECK_THAT(message, ContainsSubstring("migration"));
+    CHECK_THAT(message, ContainsSubstring("NKX-AUD-010"));
+    CHECK(unchanged(file, legacy, mtime));
+}
+
+TEST_CASE("DR: missing, foreign, corrupt and plaintext session files are told apart",
+          "[dr][security][storage]") {
+    // The loader returned the same nullopt for all of them.
+    using namespace std::string_view_literals;
+    init_sodium();
+    const TempPath dir;
+    std::filesystem::create_directories(dir.path);
+    auto [alice, bob] = make_peers();
+    REQUIRE(bob.decrypt_message(alice.encrypt_message(text("m"))) == text("m"));
+    const nocturne::SecretBytes legacy = legacy_session_file(bob);
+    const std::size_t len = legacy.size();
+    const auto inspect = [](const std::filesystem::path& p) {
+        return RatchetSessionManager::inspect_session_file(p).status;
+    };
+    // Writes the fixture, examines it, and requires it to be left as it was.
+    // A damaged file with a session-file magic may still hold plaintext
+    // keys, and its message must say so; a shorter one holds none.
+    const auto check = [&](const std::string& name, const nocturne::SecretBytes& bytes,
+                           SessionFileStatus expected) {
+        INFO("fixture: " << name);
+        const auto p = dir.path / name;
+        write_fixture(p, bytes);
+        const auto mtime = std::filesystem::last_write_time(p);
+        const nocturne::SessionFileRefusal refusal = RatchetSessionManager::inspect_session_file(p);
+        CHECK(refusal.status == expected);
+        if (expected == SessionFileStatus::Corrupt) {
+            const bool magic = bytes.size() >= 4 && (std::memcmp(bytes.data(), "DRS1", 4) == 0 ||
+                                                     std::memcmp(bytes.data(), "DRS2", 4) == 0);
+            CHECK((refusal.message.find("may still contain plaintext key material") !=
+                   std::string_view::npos) == magic);
+        }
+        CHECK(unchanged(p, bytes, mtime));
+    };
+    // serialize_state()'s layout: a fixed part, then one entry per skipped
+    // message key. Bob holds none.
+    constexpr std::size_t kFixed = 4 + 1 + 6 * 32 + 4 * 4;  // 213
+    constexpr std::size_t kEntry = 32 + 4 + 32;
+    constexpr std::size_t kCountAt = 8 + kFixed - 4;        // 217: the skipped-key count
+    REQUIRE(len == 8 + kFixed);
+    // @p bytes with the u32le field at @p offset set to @p value.
+    const auto with_u32 = [](nocturne::SecretBytes bytes, std::size_t offset, std::size_t value) {
+        for (std::size_t i = 0; i < 4; ++i) {
+            bytes.data()[offset + i] = static_cast<std::uint8_t>(value >> (8 * i));
+        }
+        return bytes;
+    };
+    // Bob's file with @p k skipped-key entries (zero bytes) appended, and
+    // the length and the count to match.
+    const auto with_entries = [&](std::size_t k) {
+        const std::size_t n = kFixed + k * kEntry;
+        return with_u32(with_u32(resized(legacy, 8 + n), 4, n), kCountAt, k);
+    };
+    const auto bytes_of = [](std::string_view s) {
+        nocturne::SecretBytes out(s.size());
+        if (!s.empty()) std::memcpy(out.data(), s.data(), s.size());
+        return out;
+    };
+    const auto edited = [&legacy](std::size_t offset, std::uint8_t value) {
+        nocturne::SecretBytes copy = legacy.clone();
+        copy.data()[offset] = value;
+        return copy;
+    };
+
+    SECTION("missing") {
+        CHECK(inspect(dir.path / "absent.dr") == SessionFileStatus::Missing);
+        CHECK(inspect(dir.path / "no-such-dir" / "absent.dr") == SessionFileStatus::Missing);
+    }
+    SECTION("foreign") {
+        check("text.dr", bytes_of("not a session file\n"), SessionFileStatus::Foreign);
+        const auto subdir = dir.path / "directory.dr";
+        std::filesystem::create_directory(subdir);
+        CHECK(inspect(subdir) == SessionFileStatus::Foreign);
+        CHECK(std::filesystem::is_directory(subdir));
+    }
+    SECTION("corrupt") {
+        check("empty.dr", nocturne::SecretBytes{}, SessionFileStatus::Corrupt);
+        check("short.dr", bytes_of("DR"), SessionFileStatus::Corrupt);
+        check("magic-only.dr", bytes_of("DRS2"), SessionFileStatus::Corrupt);
+        check("header-only.dr", resized(legacy, 8), SessionFileStatus::Corrupt);
+        check("truncated.dr", resized(legacy, len - 1), SessionFileStatus::Corrupt);
+        check("trailing-byte.dr", resized(legacy, len + 1), SessionFileStatus::Corrupt);
+        check("length.dr", edited(4, static_cast<std::uint8_t>(legacy.data()[4] + 1)),
+              SessionFileStatus::Corrupt);
+        check("state-magic.dr", edited(8, 'X'), SessionFileStatus::Corrupt);
+        check("unknown-flag.dr", edited(12, static_cast<std::uint8_t>(legacy.data()[12] | 0x10)),
+              SessionFileStatus::Corrupt);
+        // The skipped-key count (offset 8 + 209) disagrees with the length.
+        check("count.dr", edited(217, static_cast<std::uint8_t>(legacy.data()[217] + 1)),
+              SessionFileStatus::Corrupt);
+        // A length that matches the file size but not the NDR2 layout:
+        // zero, shorter than the fixed part, not a whole number of entries,
+        // more entries than MAX_SKIPPED_KEYS.
+        check("length-0.dr", with_u32(resized(legacy, 8), 4, 0), SessionFileStatus::Corrupt);
+        check("length-5.dr", with_u32(resized(legacy, 8 + 5), 4, 5), SessionFileStatus::Corrupt);
+        check("length-214.dr", with_u32(resized(legacy, 8 + kFixed + 1), 4, kFixed + 1),
+              SessionFileStatus::Corrupt);
+        check("count-1001.dr", with_entries(dr::MAX_SKIPPED_KEYS + 1), SessionFileStatus::Corrupt);
+        // An <id>.dr.tmp that an interrupted save left behind: torn, with
+        // most of the plaintext state still in it.
+        const std::string tmp = "00112233445566778899aabbccddeeff.dr.tmp";
+        check(tmp, resized(legacy, len / 2), SessionFileStatus::Corrupt);
+        CHECK_THAT(std::string{RatchetSessionManager::inspect_session_file(dir.path / tmp).message},
+                   ContainsSubstring("Remove it"));
+    }
+    SECTION("flags") {
+        // Exactly the flags that deserialize_state() accepts make a
+        // plaintext session file; every other combination of the four flag
+        // bits, and an unknown bit, is Corrupt.
+        for (unsigned f = 0; f <= 0x1F; ++f) {
+            const auto flags = static_cast<std::uint8_t>(f);
+            nocturne::SecretBytes blob{bob.serialize_state()};
+            blob.data()[4] = flags;
+            const bool parsed = DoubleRatchet::deserialize_state(blob.bytes()).has_value();
+            INFO("flags " << f);
+            CHECK(parsed == (flags == 0x01 || flags == 0x07 || flags == 0x0F));
+            check("flags-" + std::to_string(f) + ".dr", edited(12, flags),
+                  parsed ? SessionFileStatus::PlaintextRefused : SessionFileStatus::Corrupt);
+        }
+    }
+    SECTION("plaintext") {
+        check("legacy.dr", legacy, SessionFileStatus::PlaintextRefused);
+        // v1.0.0-alpha wrote "DRS1" | u32le length | state.
+        check("alpha.dr", bytes_of("DRS1\x03\x00\x00\x00" "abc"sv), SessionFileStatus::PlaintextRefused);
+        // The most skipped message keys a state holds.
+        check("count-1000.dr", with_entries(dr::MAX_SKIPPED_KEYS), SessionFileStatus::PlaintextRefused);
+        // A complete <id>.dr.tmp: an earlier version's save wrote it whole,
+        // then its rename failed or the process stopped before the rename.
+        // It holds the whole plaintext state, and its message says to
+        // remove it, as a torn one's does.
+        const std::string tmp = "00112233445566778899aabbccddeeff.dr.tmp";
+        check(tmp, legacy, SessionFileStatus::PlaintextRefused);
+        CHECK_THAT(std::string{RatchetSessionManager::inspect_session_file(dir.path / tmp).message},
+                   ContainsSubstring("<id>.dr.tmp") && ContainsSubstring("remove it"));
+    }
+}
+
+TEST_CASE("DR: a session file that cannot be opened is reported unreadable", "[dr][security][storage]") {
+    // An open or read failure is neither a missing nor a corrupt file.
+    init_sodium();
+    const TempPath dir;
+    std::filesystem::create_directories(dir.path);
+    auto [alice, bob] = make_peers();
+    REQUIRE(bob.decrypt_message(alice.encrypt_message(text("m"))) == text("m"));
+    const nocturne::SecretBytes legacy = legacy_session_file(bob);
+    const auto file = dir.path / "00112233445566778899aabbccddeeff.dr";
+    write_fixture(file, legacy);
+    const auto mtime = std::filesystem::last_write_time(file);
+    // Readable, the same file is a plaintext session file.
+    REQUIRE(RatchetSessionManager::inspect_session_file(file).status == SessionFileStatus::PlaintextRefused);
+#if defined(_WIN32)
+    check_unreadable_where_an_ordinary_reader_is_refused(file, legacy, mtime);
+#else
+    // No read permission. That proves nothing where the process may read
+    // the file anyway: as root, with CAP_DAC_OVERRIDE or
+    // CAP_DAC_READ_SEARCH, or on a file system that ignores modes (some
+    // FUSE and drvfs mounts, MSYS2's noacl mounts). A probe open says which.
+    REQUIRE(::chmod(file.c_str(), 0) == 0);
+    const int probe = ::open(file.c_str(), O_RDONLY | O_CLOEXEC);
+    if (probe >= 0) {
+        ::close(probe);
+        REQUIRE(::chmod(file.c_str(), 0600) == 0);
+        SKIP("mode 000 does not stop this process from reading the file: root, CAP_DAC_OVERRIDE or "
+             "CAP_DAC_READ_SEARCH, or a file system that ignores modes");
+    }
+    const nocturne::SessionFileRefusal refusal = RatchetSessionManager::inspect_session_file(file);
+    REQUIRE(::chmod(file.c_str(), 0600) == 0);
+    CHECK(refusal.status == SessionFileStatus::Unreadable);
+    CHECK(unchanged(file, legacy, mtime));
+#endif
+}
+
+#if defined(_WIN32)
+TEST_CASE("DR: with SeBackupPrivilege enabled, the inspector reads no more than an ordinary reader",
+          "[dr][security][storage]") {
+    // Backup semantics let a process with SeBackupPrivilege enabled read a
+    // file past its ACL. Observed on GitHub's build-windows job at 43acf21
+    // (run 48248826136), which runs ctest under an MSYS2 shell: while
+    // another handle held the file without sharing, the inspector of that
+    // commit, which opened the file for GENERIC_READ with backup
+    // semantics, returned PlaintextRefused instead of Unreadable. The
+    // working hypothesis, unproven: the test ran elevated with
+    // SeBackupPrivilege enabled, and backup semantics took that open past
+    // the sharing mode. The run logged neither the privilege state nor how
+    // the open got past. If the runner lets every reader past a handle
+    // that shares nothing, the ordinary-reader checks fail as well.
+    // Without the privilege (no elevation) backup semantics change
+    // nothing, so this case cannot tell.
+    const BackupPrivilege backup;
+    if (!backup.enabled()) {
+        SKIP("this process cannot enable SeBackupPrivilege: its token does not hold it (not elevated)");
+    }
+    init_sodium();
+    const TempPath dir;
+    std::filesystem::create_directories(dir.path);
+    auto [alice, bob] = make_peers();
+    REQUIRE(bob.decrypt_message(alice.encrypt_message(text("m"))) == text("m"));
+    const nocturne::SecretBytes legacy = legacy_session_file(bob);
+    const auto file = dir.path / "00112233445566778899aabbccddeeff.dr";
+    write_fixture(file, legacy);
+    const auto mtime = std::filesystem::last_write_time(file);
+    REQUIRE(RatchetSessionManager::inspect_session_file(file).status == SessionFileStatus::PlaintextRefused);
+    check_unreadable_where_an_ordinary_reader_is_refused(file, legacy, mtime);
+}
+#endif
+
+TEST_CASE("DR: a link or special file at the session-file path is Foreign and never followed",
+          "[dr][security][storage]") {
+    // Whoever may write the directory can put a link or a special file
+    // where a session file is looked for. Followed or opened, it took the
+    // inspector to another file, a device or a named pipe. Only the path's
+    // last component is checked: links in the directories above it are
+    // followed.
+    init_sodium();
+    const TempPath dir;
+    std::filesystem::create_directories(dir.path);
+    auto [alice, bob] = make_peers();
+    REQUIRE(bob.decrypt_message(alice.encrypt_message(text("m"))) == text("m"));
+    const nocturne::SecretBytes legacy = legacy_session_file(bob);
+    const auto target = dir.path / "00112233445566778899aabbccddeeff.dr";
+    write_fixture(target, legacy);
+    const auto mtime = std::filesystem::last_write_time(target);
+    REQUIRE(RatchetSessionManager::inspect_session_file(target).status == SessionFileStatus::PlaintextRefused);
+    const auto real = dir.path / "real";
+    std::filesystem::create_directory(real);
+    write_fixture(real / target.filename(), legacy);
+
+#if defined(_WIN32)
+    SECTION("a junction to a directory, and one to nothing") {
+        // Followed, the junction to nothing was Missing.
+        const Junction to_directory{dir.path / "junction.dr", real};
+        const Junction to_nothing{dir.path / "dangling-junction.dr", dir.path / "absent"};
+        CHECK(refused_as_not_regular(to_directory.path()));
+        CHECK(refused_as_not_regular(to_nothing.path()));
+    }
+    SECTION("a named pipe") {
+        // Given directly, a pipe path is opened: its server learns that a
+        // client came, and the client's process id. It gets no token that
+        // identifies the client, let alone one to act as it.
+        const PipeServer server{L"\\\\.\\pipe\\" + dir.path.filename().wstring()};
+        REQUIRE(server.waiting());
+        CHECK(refused_as_not_regular(server.name()));
+        REQUIRE(server.client_connected());
+        const DWORD impersonation = server.impersonation_error();
+        CAPTURE(impersonation);
+        CHECK((impersonation == ERROR_CANNOT_IMPERSONATE || impersonation == ERROR_CANT_OPEN_ANONYMOUS));
+    }
+    SECTION("a junction in a parent directory is followed") {
+        const Junction parent{dir.path / "parent", real};
+        CHECK(RatchetSessionManager::inspect_session_file(parent.path() / target.filename()).status ==
+              SessionFileStatus::PlaintextRefused);
+    }
+#else
+    SECTION("a symbolic link to a session file, and a dangling one") {
+        // Followed, they were PlaintextRefused and Missing.
+        std::filesystem::create_symlink(target, dir.path / "link.dr");
+        std::filesystem::create_symlink(dir.path / "absent.dr", dir.path / "dangling.dr");
+        CHECK(refused_as_not_regular(dir.path / "link.dr"));
+        CHECK(refused_as_not_regular(dir.path / "dangling.dr"));
+    }
+    SECTION("a FIFO, and a symbolic link to one, without waiting for a writer") {
+        // Opened for reading without O_NONBLOCK, a FIFO blocks until a
+        // writer comes; the ctest timeout catches such a hang.
+        const auto fifo = dir.path / "fifo.dr";
+        REQUIRE(::mkfifo(fifo.c_str(), 0600) == 0);
+        std::filesystem::create_symlink(fifo, dir.path / "link-to-fifo.dr");
+        CHECK(refused_as_not_regular(fifo));
+        CHECK(refused_as_not_regular(dir.path / "link-to-fifo.dr"));
+    }
+    SECTION("a symbolic link to a device") {
+        std::filesystem::create_symlink("/dev/null", dir.path / "link-to-device.dr");
+        CHECK(refused_as_not_regular(dir.path / "link-to-device.dr"));
+    }
+    SECTION("a symbolic link in a parent directory is followed") {
+        std::filesystem::create_directory_symlink(real, dir.path / "parent");
+        CHECK(RatchetSessionManager::inspect_session_file(dir.path / "parent" / target.filename()).status ==
+              SessionFileStatus::PlaintextRefused);
+    }
+#endif
+    CHECK(unchanged(target, legacy, mtime));
+}
+
+#if defined(_WIN32)
+TEST_CASE("DR: a Windows symbolic link at the session-file path is Foreign and never followed",
+          "[dr][security][storage]") {
+    init_sodium();
+    const TempPath dir;
+    std::filesystem::create_directories(dir.path);
+    auto [alice, bob] = make_peers();
+    REQUIRE(bob.decrypt_message(alice.encrypt_message(text("m"))) == text("m"));
+    const nocturne::SecretBytes legacy = legacy_session_file(bob);
+    const auto target = dir.path / "00112233445566778899aabbccddeeff.dr";
+    write_fixture(target, legacy);
+
+    const Symlink link{dir.path / "link.dr", target.wstring()};
+    if (link.error() == ERROR_PRIVILEGE_NOT_HELD) {
+        SKIP("this process may not create symbolic links: it lacks SeCreateSymbolicLinkPrivilege, "
+             "and Developer Mode is off");
+    }
+    REQUIRE(link.error() == ERROR_SUCCESS);
+    // Followed, it was PlaintextRefused.
+    CHECK(refused_as_not_regular(link.path()));
+
+    // Followed, a link to a named pipe connected to the pipe's server, which
+    // learns when this process looked and its process id.
+    const PipeServer server{L"\\\\.\\pipe\\" + dir.path.filename().wstring()};
+    REQUIRE(server.waiting());
+    const Symlink pipe_link{dir.path / "pipe-link.dr", server.name()};
+    REQUIRE(pipe_link.error() == ERROR_SUCCESS);
+    CHECK(refused_as_not_regular(pipe_link.path()));
+    CHECK_FALSE(server.client_connected());
+}
+#endif
+
+#if defined(__linux__)
+TEST_CASE("DR: a FIFO at the session-file path, or a symbolic link to one, is never opened",
+          "[dr][security][storage]") {
+    // Opening is not harmless: it releases a writer waiting on a FIFO, and
+    // on a device it runs the driver's open routine. inotify reports every
+    // open of the FIFO.
+    init_sodium();
+    const TempPath dir;
+    std::filesystem::create_directories(dir.path);
+    const auto fifo = dir.path / "fifo.dr";
+    const auto link = dir.path / "link.dr";
+    REQUIRE(::mkfifo(fifo.c_str(), 0600) == 0);
+    std::filesystem::create_symlink(fifo, link);
+    const int watch = ::inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    if (watch < 0) SKIP("inotify is not available here: " << std::strerror(errno));
+    struct Closer {
+        int fd;
+        ~Closer() { ::close(fd); }
+    } const closer{watch};
+    REQUIRE(::inotify_add_watch(watch, fifo.c_str(), IN_OPEN) >= 0);
+
+    CHECK(refused_as_not_regular(fifo));
+    CHECK(refused_as_not_regular(link));
+
+    // No IN_OPEN event is queued: neither inspection opened the FIFO.
+    alignas(inotify_event) char events[4096];
+    const ::ssize_t got = ::read(watch, events, sizeof events);
+    const int err = errno;
+    CHECK(got == -1);
+    CHECK(err == EAGAIN);
+}
+#endif

@@ -136,7 +136,7 @@ struct AuditLoggerConfig {
     // File output
     std::optional<std::filesystem::path> log_file;        ///< Main log file (JSON Lines)
     std::optional<std::filesystem::path> chain_file;      ///< Chain state file
-    std::optional<std::filesystem::path> worm_dir;        ///< WORM directory (write-once)
+    std::optional<std::filesystem::path> worm_dir;        ///< Mirror directory: copies with the owner-write bit cleared; not WORM
 
     // Signing
     bool enable_signing = false;                          ///< Enable Ed25519 signatures
@@ -166,19 +166,30 @@ struct AuditLoggerConfig {
 };
 
 /**
- * @brief Enterprise-Grade Audit Logger
+ * @brief EXPERIMENTAL JSONL audit logger, used only by the tests.
  *
- * Features:
- * - Hash-chained tamper-evident logging (BLAKE2b)
- * - Ed25519 digital signatures per record
- * - WORM (Write-Once-Read-Many) storage
- * - SIEM integration (syslog, CEF, Splunk, ELK)
- * - RFC 3161 external timestamp anchoring
- * - SOC 2 Type II / FISMA / HIPAA / PCI-DSS compliance
- * - Thread-safe with minimal lock contention
- * - Async buffering for high throughput
- * - Automatic log rotation and compression
- * - Chain integrity verification
+ * What it does:
+ * - Appends one JSON record per line, hash-chained with BLAKE2b-256.
+ * - Signs each record with Ed25519 when enable_signing is set.
+ * - With worm_dir, also writes each record to its own file there and
+ *   clears that file's owner-write bit. That is not WORM storage: the
+ *   owner can set the bit again.
+ * - Hands each record to a callback set with set_siem_sender(); it has
+ *   no SIEM transport of its own.
+ * - verify_chain() recomputes the chain and checks each signature
+ *   against the public key stored in that same record. It takes no
+ *   expected key, so a log re-signed with another key verifies: a
+ *   consistency check, not an authenticity check (NKX-AUD-024).
+ * - With enable_async, buffers records in memory and writes them
+ *   synchronously when the buffer fills or the flush interval passes.
+ *
+ * What it does not do, although some fields suggest it: RFC 3161
+ * timestamps (tsa_token and tsa_anchor_file are never read), log
+ * rotation or compression (enable_rotation, enable_compression, max_age
+ * and max_size_bytes are never read), or compliance with any framework
+ * (ComplianceFramework values are only tags on a record). One mutex
+ * guards everything and is held during file I/O and while callbacks run
+ * (NKX-AUD-024).
  */
 class AuditLogger {
 private:
@@ -201,8 +212,8 @@ private:
     std::deque<AuditRecord> buffer_;
     std::chrono::steady_clock::time_point last_flush_;
 
-    // SIEM connector (placeholder)
-    // In production, this would be a real SIEM client
+    // SIEM forwarding is only this caller-supplied callback
+    // (set_siem_sender); nothing here sends over the network.
     std::function<void(const AuditRecord&)> siem_sender_;
 
     // Callbacks
@@ -696,7 +707,7 @@ private:
     }
 
     /**
-     * @brief Write record to WORM storage
+     * @brief Copy the record into the mirror directory (best effort; not WORM)
      */
     void write_to_worm(const AuditRecord& record) {
         if (!config_.worm_dir) return;

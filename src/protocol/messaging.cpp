@@ -331,7 +331,18 @@ Result<Bytes> encrypt_packet(
         p.counter = next_clock_counter();
     }
 
-    if (opts.use_ratchet) {
+    // use_ratchet is deprecated (NKX-AUD-007) but honored until the next
+    // packet version; this is the library's only read of it. The extra DH
+    // is with the receiver's long-term key: no forward secrecy.
+#if defined(__GNUC__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+#endif
+    const bool extra_dh = opts.use_ratchet;
+#if defined(__GNUC__)
+#pragma GCC diagnostic pop
+#endif
+    if (extra_dh) {
         p.flags |= FLAG_HAS_RATCHET;
         auto ratk = gen_x25519();
         SecretGuard ratk_guard{ratk.sk.data(), ratk.sk.size()};
@@ -345,7 +356,7 @@ Result<Bytes> encrypt_packet(
         if (!mixed) {
             return std::unexpected{mixed.error()};
         }
-        // key_guard wipes the ratcheted *key at function exit; wipe the
+        // key_guard wipes the mixed *key at function exit; wipe the
         // intermediate copy ratchet_mix handed back right after we adopt it.
         *key = *mixed;
         side_channel::secure_zero_memory(mixed->data(), mixed->size());
@@ -423,6 +434,9 @@ Result<Bytes> decrypt_packet(
     }
     SecretGuard key_guard{key->data(), key->size()};
 
+    // v4 packets made with the deprecated --ratchet / use_ratchet stay
+    // readable until the next packet version (NKX-AUD-007). The extra DH
+    // uses only the receiver's long-term key: no forward secrecy.
     if ((p.flags & FLAG_HAS_RATCHET) != 0) {
         if (!p.ratchet_pk.has_value()) {
             return err(ErrorCode::PacketFlagInconsistent, "ratchet pk missing");
@@ -437,7 +451,7 @@ Result<Bytes> decrypt_packet(
         if (!mixed) {
             return std::unexpected{mixed.error()};
         }
-        // key_guard wipes the ratcheted *key at function exit; wipe the
+        // key_guard wipes the mixed *key at function exit; wipe the
         // intermediate copy ratchet_mix handed back right after we adopt it.
         *key = *mixed;
         side_channel::secure_zero_memory(mixed->data(), mixed->size());

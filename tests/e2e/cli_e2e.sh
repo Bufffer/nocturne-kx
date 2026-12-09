@@ -73,6 +73,12 @@ echo "== nocturne-kx CLI end-to-end tests =="
 "$BIN" dr-demo >dr.out 2>&1 || { cat dr.out; fail "dr-demo exit code"; }
 grep -q "all decrypted and verified" dr.out || fail "dr-demo did not verify messages"
 pass "dr-demo exchanges and verifies messages"
+# The demo's ratchet is keyed without authentication and nothing has reviewed
+# it: the demo must not pass for an authenticated session (NKX-AUD-007).
+grep -qi "keyed from an unauthenticated X25519 exchange" dr.out \
+    || fail "dr-demo must say its ratchet is keyed from an unauthenticated exchange"
+grep -qi "has not been reviewed" dr.out || fail "dr-demo must say the Double Ratchet is not reviewed"
+pass "dr-demo says it is unauthenticated and unreviewed"
 
 "$BIN" hs-demo >/dev/null 2>&1 || fail "hs-demo"
 pass "hs-demo completes"
@@ -80,10 +86,29 @@ pass "hs-demo completes"
 # ---------------------------------------------------------------- CLI text (NKX-AUD-027)
 # usage(), self-test and security-check must not claim more than the code does.
 "$BIN" help >usage.out 2>&1 || true   # usage exits 1 by design
-grep -qi "no forward secrecy" usage.out || fail "usage must say --ratchet gives no forward secrecy"
+grep -qi "no forward secrecy" usage.out || fail "usage must say packets have no forward secrecy"
+grep -qi "encrypt refuses --ratchet" usage.out || fail "usage must say encrypt refuses --ratchet"
+grep -qF "[--ratchet]" usage.out && fail "usage still lists --ratchet as an encrypt option"
 grep -qi "not a TPM" usage.out || fail "usage must say --tpm-counter is a plain file"
 grep -qi "simple DH-based mixing step" usage.out && fail "usage still describes --ratchet as a ratchet"
 pass "usage describes --ratchet and --tpm-counter as they are"
+
+# A replay DB is bound only to its MAC key (NKX-AUD-004), and without a
+# pinned signer decrypt checks no signature at all (NKX-AUD-006).
+grep -qi "its own MAC key: a DB is bound only to its key" usage.out \
+    || fail "usage must say every replay DB needs its own MAC key"
+grep -qi "no signature in the packet is" usage.out \
+    || fail "usage must say an unpinned decrypt checks no signature"
+pass "usage states the replay-DB key rule and the opt-in sender check"
+
+# audit-log prints a fixed summary; it must claim only what the code does
+# (NKX-AUD-019, NKX-AUD-027).
+"$BIN" audit-log >auditlog.out 2>&1 || { cat auditlog.out; fail "audit-log exit code"; }
+grep -q "XChaCha20-Poly1305" auditlog.out || fail "audit-log must name the AEAD the packets use"
+grep -qi "Sender authentication is opt-in" auditlog.out || fail "audit-log must say sender authentication is opt-in"
+grep -qE "Key rotation enforcement|secure allocator|Double Ratchet scaffolding|ChaCha20-Poly1305 AEAD encryption" auditlog.out \
+    && fail "audit-log still prints claims the code does not back"
+pass "audit-log prints only what the build does and does not do"
 
 "$BIN" self-test >selftest.out 2>&1 || { cat selftest.out; fail "self-test exit code"; }
 grep -qi "ML-KEM, ML-DSA, HSMs and TLS are not exercised" selftest.out \
@@ -193,6 +218,20 @@ pass "unsigned X25519 round trip"
 
 [ "$(head -c 1 c1.bin | od -An -tu1 | tr -d ' ')" = "4" ] || fail "wire version byte is not 4"
 pass "packets carry wire version 4"
+
+# ---------------------------------------------------------------- --ratchet (NKX-AUD-007)
+# --ratchet never gave forward secrecy: its extra DH used the receiver's same
+# long-term key. encrypt refuses it as a usage error and writes nothing, so a
+# script that still passes it fails loudly instead of believing it got more.
+rm -f rt.bin
+expect_usage_error "encrypt --ratchet is refused" "ratchet.*removed.*never provided forward secrecy" \
+    "$BIN" encrypt --rx-pk keys/receiver_x25519_pk.bin --ratchet --in msg.txt --out rt.bin
+[ ! -e rt.bin ] || fail "a refused encrypt --ratchet created its output file"
+printf 'old output\n' >rt.bin
+expect_usage_error "encrypt --ratchet is refused when --out exists" "NKX-AUD-007" \
+    "$BIN" encrypt --rx-pk keys/receiver_x25519_pk.bin --in msg.txt --out rt.bin --ratchet
+[ "$(cat rt.bin)" = "old output" ] || fail "a refused encrypt --ratchet changed an existing output file"
+pass "a refused --ratchet creates no output file and leaves an existing one untouched"
 
 # ---------------------------------------------------------------- global options
 # Global options work before the subcommand as well as after it (NKX-AUD-019).

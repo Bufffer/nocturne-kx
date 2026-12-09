@@ -38,9 +38,35 @@ audit. What it implements, and where it stops:
 ### Protocol Security
 - No forward secrecy for packets: every packet is encrypted to the receiver's
   long-term key, so whoever obtains that key can decrypt every recorded
-  packet. `--ratchet` does not change this (NKX-AUD-007). The Double Ratchet
-  in `src/double_ratchet.hpp` has forward secrecy, but it is a library and a
-  demo (`dr-demo`); packets do not use it.
+  packet. `encrypt` refuses `--ratchet`, whose extra DH used that same key
+  and so never changed this (NKX-AUD-007); `decrypt` still reads packets
+  made with it.
+- The Double Ratchet in `src/double_ratchet.hpp` implements the Double
+  Ratchet algorithm, which is designed for forward secrecy. Here that is a
+  design goal, not an established property: nothing keys it from an
+  authenticated handshake (`dr-demo` uses an unauthenticated exchange),
+  there are no conformance vectors, and it has not been reviewed. Packets
+  do not use it. An authenticated session is planned for Phase 3.
+- Double Ratchet session persistence is disabled (fail closed) until
+  sealed storage lands (NKX-AUD-010). `RatchetSessionManager` used to
+  write each session, including its ratchet private key, root and chain
+  keys and skipped message keys, to `<id>.dr` in plaintext with default
+  permissions, also from its destructor, and to load such files back
+  without an integrity check: whoever could read a file had the session's
+  keys, and whoever could replace it could substitute keys of their own.
+  Sessions now stay in memory. A storage path is refused, nothing is
+  written, and plaintext session files are refused, never read as state,
+  changed or deleted. An opt-in migration to sealed storage is planned;
+  until then, re-establish those sessions. Files left by earlier versions
+  still hold key material until you remove them: `<id>.dr`, and any
+  `<id>.dr.tmp` that an interrupted save left behind, which is refused as
+  corrupt when torn and as plaintext when complete; remove such a
+  `<id>.dr.tmp` either way. `RatchetSessionManager::inspect_session_file()`
+  follows no link at the file's own path, but it follows links in the
+  directories above it: on Windows, whoever may write an empty session
+  directory can turn it into a junction, without any privilege, and lead
+  the path elsewhere, and a named-pipe path is opened (its server learns
+  the process id, though no token that identifies the user).
 - Opt-in replay protection (`--replay-db`): per-signer monotonic counters in
   an encrypted on-disk DB; needs a pinned signer. Restoring an older DB copy
   is detected only with `--tpm-counter`, a plain counter file (not a TPM)
@@ -86,7 +112,9 @@ What CI (GitHub Actions) runs on pushes and pull requests to `main`:
   ThreadSanitizer on Linux
 - ✅ Two minutes of libFuzzer on the packet parser
 - ✅ cppcheck (a finding fails the run); clang-tidy and CodeQL (reported)
-- ✅ Dependency and container scans: Grype and Trivy (reported, never fail the run)
+- ✅ Dependency and container scans: Grype fails the run on a high or critical
+  finding and Dockle on a FATAL one; Trivy only reports. A FOSSA analysis
+  runs, and can fail the run, only when a FOSSA API key is configured
 - ❌ No Valgrind runs and no coverage measurement
 
 ## Security Best Practices
@@ -112,15 +140,24 @@ What CI (GitHub Actions) runs on pushes and pull requests to `main`:
 
 ### For Developers
 
+Current practice, as it is (`AI_USAGE.md` describes how AI tools are
+used in this project):
+
 1. **Code Review**
-   - All cryptographic code requires 2+ reviewers
-   - Use static analysis tools before commit
-   - Run fuzzer on new parsing code
+   - AI agents (Claude Code) write most changes under the maintainer's
+     direction, and AI review agents check them; the maintainer decides
+     and merges. No independent human review is on record, and no rule
+     requires one.
+   - Static analysis runs in CI: the cppcheck step in `cmake.yml` fails
+     the run on a finding; clang-tidy and CodeQL only report
+   - Run the fuzzer on new parsing code
 
 2. **Testing**
-   - Maintain >80% test coverage
-   - Run sanitizers in CI/CD
-   - Test with different HSM vendors
+   - Test coverage is not measured
+   - CI runs the tests under AddressSanitizer, UndefinedBehaviorSanitizer
+     and ThreadSanitizer
+   - The PKCS#11 code is tested against SoftHSM2 only; no hardware token
+     or other vendor is tested
 
 3. **Dependencies**
    - Pin dependency versions

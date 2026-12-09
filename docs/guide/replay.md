@@ -22,6 +22,9 @@ idea in two ways:
    XChaCha20-Poly1305 and authenticated together with its version (a
    count of its writes), so swapping in an attacker-made DB or
    truncating the file fails at load time, not at first false-accept.
+   A DB sealed under the same MAC key does load in its place, though:
+   until the format binds a DB to its identity (planned, P2.2-01), a DB
+   is bound only to its key. Give every DB its own key.
 
 ## Creating a replay DB
 
@@ -30,8 +33,8 @@ a missing one instead of silently restarting every counter at zero:
 deleting the file used to make every old packet acceptable again.
 
 ```bash
-head -c 32 /dev/urandom > replay.mac   # the DB's MAC key: exactly 32 bytes, keep it secret
-./build/nocturne-kx replay-db-init --replay-db ./replay.db --mac-key ./replay.mac
+(umask 077 && mkdir -p keys && head -c 32 /dev/urandom > keys/replay.macsk)   # this DB's own MAC key: 32 bytes, owner-only, not next to the DB
+./build/nocturne-kx replay-db-init --replay-db ./replay.db --mac-key ./keys/replay.macsk
 ```
 
 `--replay-db` always needs `--mac-key`, and the key file must hold
@@ -49,7 +52,7 @@ most a stray `<path>.tmp-<hex>`. Run the init again.
   --rx-pk ./keys/receiver_hybrid_pk.bin \
   --rx-sk ./keys/receiver_hybrid_sk.bin \
   --expect-signer ./keys/sender_ed25519_pk.bin \
-  --replay-db ./replay.db --mac-key ./replay.mac \
+  --replay-db ./replay.db --mac-key ./keys/replay.macsk \
   --in msg.pkt --out plaintext
 # ok
 
@@ -58,7 +61,7 @@ most a stray `<path>.tmp-<hex>`. Run the init again.
   --rx-pk ./keys/receiver_hybrid_pk.bin \
   --rx-sk ./keys/receiver_hybrid_sk.bin \
   --expect-signer ./keys/sender_ed25519_pk.bin \
-  --replay-db ./replay.db --mac-key ./replay.mac \
+  --replay-db ./replay.db --mac-key ./keys/replay.macsk \
   --in msg.pkt --out /dev/null
 # ERR: ReplayDetected: replay detected: counter too small
 # exit 2
@@ -203,9 +206,9 @@ An external counter file catches that:
 
 ```bash
 ./build/nocturne-kx --tpm-counter /mnt/witness/replay.ctr \
-  replay-db-init --replay-db /var/lib/nocturne/replay.db --mac-key ./replay.mac
+  replay-db-init --replay-db /var/lib/nocturne/replay.db --mac-key ./keys/replay.macsk
 ./build/nocturne-kx decrypt ... \
-  --replay-db /var/lib/nocturne/replay.db --mac-key ./replay.mac \
+  --replay-db /var/lib/nocturne/replay.db --mac-key ./keys/replay.macsk \
   --tpm-counter /mnt/witness/replay.ctr
 ```
 
