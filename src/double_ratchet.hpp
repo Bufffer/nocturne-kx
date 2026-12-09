@@ -1,9 +1,9 @@
 #pragma once
 
 #include <array>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
-#include <cstdio>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -19,6 +19,23 @@
 #include <filesystem>
 #include <stdexcept>
 #include <sodium.h>
+
+// OS file calls for RatchetSessionManager::load_session_file(), which reads
+// session files as file_io.cpp reads key files: never through stdio.
+#if defined(_WIN32)
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  ifndef NOMINMAX
+#    define NOMINMAX
+#  endif
+#  include <windows.h>
+#else
+#  include <fcntl.h>
+#  include <sys/stat.h>
+#  include <sys/types.h>
+#  include <unistd.h>
+#endif
 
 #include "core/secret.hpp"
 
@@ -834,10 +851,12 @@ inline std::optional<DoubleRatchet> DoubleRatchet::deserialize_state(const std::
 enum class SessionFileStatus : std::uint8_t {
     /// Nothing exists at the path.
     Missing,
-    /// Something exists but could not be examined (permissions, I/O error).
+    /// Something exists but could not be opened or read: permissions, a
+    /// sharing violation on Windows, an I/O error, or a file that shrank
+    /// while it was read.
     Unreadable,
-    /// Not a session file: not a regular file, or its first four bytes are
-    /// not a session-file magic.
+    /// Not a session file: not a regular file (a directory, FIFO, device or
+    /// socket), or its first four bytes are not a session-file magic.
     Foreign,
     /// A damaged or incomplete session file: too short to hold a magic, or
     /// a DRS1 / DRS2 header that does not match the file (a torn write,
@@ -921,10 +940,16 @@ public:
     /// loaded: this never restores a session (NKX-AUD-010). Plaintext
     /// session files (DRS2, and DRS1 from v1.0.0-alpha) are refused with
     /// SessionFileStatus::PlaintextRefused, whose message names the planned
-    /// migration. The file is opened read-only and unbuffered, and only
-    /// header fields are read: the magic, the length and, for DRS2, the
-    /// state magic, flags and skipped-key count. No key material is read,
-    /// and the file is never modified, renamed or deleted.
+    /// migration. The file is opened read-only with the OS's own calls (no
+    /// stdio buffer), through a handle that no child process inherits, and
+    /// is then examined through that handle: a symbolic link is followed,
+    /// and anything but a regular file is Foreign. Only header fields are
+    /// read, each as an exact byte range, into stack buffers that are
+    /// wiped: the magic, the length and, for DRS2, the state magic, flags
+    /// and skipped-key count. No byte of key material is read, and the file
+    /// is never modified, renamed or deleted. On Windows the handle shares
+    /// only reading, so the file cannot change while it is examined, and a
+    /// file that another handle holds open for writing is Unreadable.
     /// Failures are reported in the result (Unreadable), not thrown.
     static SessionFileRefusal load_session_file(const std::filesystem::path& file) noexcept;
 
@@ -1028,9 +1053,142 @@ inline std::string dr_session_id_hex(const uint8_t* p, size_t n) {
     return s;
 }
 
-/// Closes a std::FILE when it goes out of scope.
-struct DrFileCloser {
-    void operator()(std::FILE* f) const noexcept { std::fclose(f); }
+/// A session file opened read-only for inspection with the OS's own calls,
+/// as file_io.cpp opens key files: no stdio buffer sits in between, so the
+/// bytes read reach only the caller's buffer (NKX-AUD-017), and no child
+/// process inherits the handle. It is opened first and then examined, so
+/// the type, the size and the bytes read all belong to the one file opened.
+class DrInspectedFile {
+public:
+    enum class Kind : std::uint8_t {
+        Regular,     ///< A regular file; size() holds its size.
+        Missing,     ///< Nothing exists at the path.
+        NotRegular,  ///< A directory, FIFO, device, socket, ...
+        Failed,      ///< It could not be opened or examined.
+    };
+
+    explicit DrInspectedFile(const std::filesystem::path& p) noexcept {
+#if defined(_WIN32)
+        // FILE_SHARE_READ alone: while the handle is open nobody can write,
+        // truncate, rename or delete the file, so its size and its bytes
+        // agree. FILE_FLAG_BACKUP_SEMANTICS opens a directory too, so that
+        // a directory is told apart from an unreadable file. No security
+        // attributes: the handle is not inherited by child processes.
+        handle_ = ::CreateFileW(p.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                                FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+        if (handle_ == INVALID_HANDLE_VALUE) {
+            const DWORD err = ::GetLastError();
+            kind_ = err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND ? Kind::Missing
+                                                                                : Kind::Failed;
+            return;
+        }
+        if (::GetFileType(handle_) != FILE_TYPE_DISK) {
+            kind_ = Kind::NotRegular;
+            return;
+        }
+        FILE_STANDARD_INFO info{};
+        if (!::GetFileInformationByHandleEx(handle_, FileStandardInfo, &info, sizeof info)) return;
+        if (info.Directory) {
+            kind_ = Kind::NotRegular;
+            return;
+        }
+        if (info.EndOfFile.QuadPart < 0) return;
+        size_ = static_cast<std::uint64_t>(info.EndOfFile.QuadPart);
+#else
+        // O_NONBLOCK: a FIFO in the file's place opens at once instead of
+        // waiting for a writer; reads of a regular file are unaffected.
+        do {
+            fd_ = ::open(p.c_str(), O_RDONLY | O_CLOEXEC | O_NOCTTY | O_NONBLOCK);
+        } while (fd_ < 0 && errno == EINTR);
+        if (fd_ < 0) {
+            const int err = errno;
+            // ENXIO: a socket, or a device with nothing behind it.
+            kind_ = err == ENOENT || err == ENOTDIR ? Kind::Missing
+                  : err == ENXIO                    ? Kind::NotRegular
+                                                    : Kind::Failed;
+            return;
+        }
+        struct stat st{};
+        if (::fstat(fd_, &st) != 0) return;
+        if (!S_ISREG(st.st_mode)) {
+            kind_ = Kind::NotRegular;
+            return;
+        }
+        if (st.st_size < 0) return;
+        size_ = static_cast<std::uint64_t>(st.st_size);
+#endif
+        kind_ = Kind::Regular;
+    }
+
+    ~DrInspectedFile() {
+#if defined(_WIN32)
+        if (handle_ != INVALID_HANDLE_VALUE) ::CloseHandle(handle_);
+#else
+        if (fd_ >= 0) ::close(fd_);
+#endif
+    }
+
+    DrInspectedFile(const DrInspectedFile&) = delete;
+    DrInspectedFile& operator=(const DrInspectedFile&) = delete;
+
+    [[nodiscard]] Kind kind() const noexcept { return kind_; }
+    /// The size of a Regular file when it was examined.
+    [[nodiscard]] std::uint64_t size() const noexcept { return size_; }
+
+    /// Read exactly @p n bytes at @p offset into @p out: those bytes and no
+    /// others. False on an error, or when the file ends first (it shrank
+    /// after it was examined).
+    [[nodiscard]] bool read_at(std::uint64_t offset, std::uint8_t* out, std::size_t n) const noexcept {
+        std::size_t got = 0;
+        while (got < n) {
+            const std::uint64_t at = offset + got;
+#if defined(_WIN32)
+            // On a synchronous handle the OVERLAPPED only names the offset.
+            OVERLAPPED ov{};
+            ov.Offset = static_cast<DWORD>(at & 0xFFFFFFFFu);
+            ov.OffsetHigh = static_cast<DWORD>(at >> 32);
+            DWORD r = 0;
+            // n is a few bytes of header, far inside DWORD's range.
+            if (!::ReadFile(handle_, out + got, static_cast<DWORD>(n - got), &r, &ov)) return false;
+#else
+            const ::ssize_t r = ::pread(fd_, out + got, n - got, static_cast<::off_t>(at));
+            if (r < 0) {
+                if (errno == EINTR) continue;
+                return false;
+            }
+#endif
+            if (r == 0) return false;
+            got += static_cast<std::size_t>(r);
+        }
+        return true;
+    }
+
+private:
+#if defined(_WIN32)
+    HANDLE handle_ = INVALID_HANDLE_VALUE;
+#else
+    int fd_ = -1;
+#endif
+    Kind kind_ = Kind::Failed;
+    std::uint64_t size_ = 0;
+};
+
+/// The header fields load_session_file() reads, in stack buffers that are
+/// wiped when it returns. They hold no key material, but nothing read from
+/// a session file is left behind.
+struct DrSessionFileHeader {
+    std::array<std::uint8_t, 8> head{};        // magic | u32le length
+    std::array<std::uint8_t, 5> state_head{};  // DRS2: "NDR2" | flags
+    std::array<std::uint8_t, 4> count{};       // DRS2: skipped-key count
+
+    DrSessionFileHeader() = default;
+    DrSessionFileHeader(const DrSessionFileHeader&) = delete;
+    DrSessionFileHeader& operator=(const DrSessionFileHeader&) = delete;
+    ~DrSessionFileHeader() {
+        sodium_memzero(head.data(), head.size());
+        sodium_memzero(state_head.data(), state_head.size());
+        sodium_memzero(count.data(), count.size());
+    }
 };
 
 inline constexpr SessionFileRefusal kDrFileMissing{
@@ -1179,58 +1337,47 @@ RatchetSessionManager::get_session_info(const std::string& session_id) const {
 
 inline SessionFileRefusal RatchetSessionManager::load_session_file(
     const std::filesystem::path& file) noexcept {
-    namespace fs = std::filesystem;
-    std::error_code ec;
-    const fs::file_status st = fs::status(file, ec);
-    // libstdc++ sets ec for a missing file too, so test the type first.
-    if (st.type() == fs::file_type::not_found) return detail::kDrFileMissing;
-    if (ec) return detail::kDrFileUnreadable;
-    if (st.type() != fs::file_type::regular) return detail::kDrFileForeign;
-    const std::uintmax_t size = fs::file_size(file, ec);
-    if (ec) return detail::kDrFileUnreadable;
+    // Open first, then classify from the open handle: no separate lookup of
+    // the path can let another file be swapped in between.
+    const detail::DrInspectedFile f{file};
+    switch (f.kind()) {
+    case detail::DrInspectedFile::Kind::Missing: return detail::kDrFileMissing;
+    case detail::DrInspectedFile::Kind::Failed: return detail::kDrFileUnreadable;
+    case detail::DrInspectedFile::Kind::NotRegular: return detail::kDrFileForeign;
+    case detail::DrInspectedFile::Kind::Regular: break;
+    }
+    const std::uint64_t size = f.size();
     if (size < 4) return detail::kDrFileCorrupt;  // e.g. emptied by a torn write
 
-    // Read-only, and unbuffered: stdio then reads exactly the header bytes
-    // asked for, never the key material behind them into a buffer that
-    // fclose() would free unwiped.
-#if defined(_WIN32)
-    const std::unique_ptr<std::FILE, detail::DrFileCloser> f{::_wfopen(file.c_str(), L"rb")};
-#else
-    const std::unique_ptr<std::FILE, detail::DrFileCloser> f{std::fopen(file.c_str(), "rb")};
-#endif
-    if (!f || std::setvbuf(f.get(), nullptr, _IONBF, 0) != 0) return detail::kDrFileUnreadable;
-    const auto read_at = [&f](long offset, std::uint8_t* out, std::size_t n) noexcept {
-        return std::fseek(f.get(), offset, SEEK_SET) == 0 && std::fread(out, 1, n, f.get()) == n;
-    };
-
+    // Only the header fields are read, each as an exact byte range: the
+    // key material behind them is never read, into any buffer.
+    detail::DrSessionFileHeader h;
     // Both formats: magic | u32le length | that many bytes of state.
-    std::array<std::uint8_t, 8> head{};
-    if (!read_at(0, head.data(), 4)) return detail::kDrFileUnreadable;
-    const bool drs1 = std::memcmp(head.data(), "DRS1", 4) == 0;
-    if (!drs1 && std::memcmp(head.data(), "DRS2", 4) != 0) return detail::kDrFileForeign;
-    if (size < head.size()) return detail::kDrFileCorrupt;
-    if (!read_at(4, head.data() + 4, 4)) return detail::kDrFileUnreadable;
-    const std::uint32_t n = dr::get_u32le(head.data() + 4);
-    if (size != head.size() + std::uintmax_t{n} || n == 0) return detail::kDrFileCorrupt;
+    if (!f.read_at(0, h.head.data(), 4)) return detail::kDrFileUnreadable;
+    const bool drs1 = std::memcmp(h.head.data(), "DRS1", 4) == 0;
+    if (!drs1 && std::memcmp(h.head.data(), "DRS2", 4) != 0) return detail::kDrFileForeign;
+    if (size < h.head.size()) return detail::kDrFileCorrupt;
+    if (!f.read_at(4, h.head.data() + 4, 4)) return detail::kDrFileUnreadable;
+    const std::uint32_t n = dr::get_u32le(h.head.data() + 4);
+    if (size != h.head.size() + std::uint64_t{n} || n == 0) return detail::kDrFileCorrupt;
     if (drs1) return detail::kDrFilePlaintext;
 
     // DRS2 holds an NDR2 blob (serialize_state()): "NDR2" | u8 flags | six
     // 32-byte keys | Ns | Nr | PN | u32 count | count x (dh 32 | n 4 | mk 32).
+    // Read: "NDR2" | flags (file offsets 8-12) and the count (217-220).
     constexpr std::size_t kFixed = 4 + 1 + 6 * 32 + 4 * 4;
     constexpr std::size_t kEntry = 32 + 4 + 32;
     if (n < kFixed || (n - kFixed) % kEntry != 0 || (n - kFixed) / kEntry > dr::MAX_SKIPPED_KEYS) {
         return detail::kDrFileCorrupt;
     }
-    std::array<std::uint8_t, 5> state_head{};  // "NDR2" | flags
-    std::array<std::uint8_t, 4> count{};
-    if (!read_at(static_cast<long>(head.size()), state_head.data(), state_head.size()) ||
-        !read_at(static_cast<long>(head.size() + kFixed - count.size()), count.data(), count.size())) {
+    if (!f.read_at(h.head.size(), h.state_head.data(), h.state_head.size()) ||
+        !f.read_at(h.head.size() + kFixed - h.count.size(), h.count.data(), h.count.size())) {
         return detail::kDrFileUnreadable;
     }
-    const unsigned flags = state_head[4];
-    if (std::memcmp(state_head.data(), dr::kStateMagic, 4) != 0 ||
+    const unsigned flags = h.state_head[4];
+    if (std::memcmp(h.state_head.data(), dr::kStateMagic, 4) != 0 ||
         (flags & ~0x0Fu) != 0 || (flags & 0x01u) == 0 ||  // unknown bits, or not initialized
-        dr::get_u32le(count.data()) != (n - kFixed) / kEntry) {
+        dr::get_u32le(h.count.data()) != (n - kFixed) / kEntry) {
         return detail::kDrFileCorrupt;
     }
     return detail::kDrFilePlaintext;
