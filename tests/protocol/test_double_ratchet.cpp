@@ -896,6 +896,10 @@ bool unchanged(const std::filesystem::path& p, const nocturne::SecretBytes& expe
     return now == expected && std::filesystem::last_write_time(p) == mtime;
 }
 
+// A default-constructed refusal claims nothing about any file.
+static_assert(nocturne::SessionFileRefusal{}.status == SessionFileStatus::Unreadable);
+static_assert(nocturne::SessionFileRefusal{}.message.empty());
+
 }  // namespace
 
 TEST_CASE("DR: a storage path without a storage-key provider is refused", "[dr][security][storage]") {
@@ -951,7 +955,7 @@ TEST_CASE("DR: a plaintext session file is refused explicitly and left untouched
     write_fixture(file, legacy);
     const auto mtime = std::filesystem::last_write_time(file);
 
-    const nocturne::SessionFileRefusal refusal = RatchetSessionManager::load_session_file(file);
+    const nocturne::SessionFileRefusal refusal = RatchetSessionManager::inspect_session_file(file);
     CHECK(refusal.status == SessionFileStatus::PlaintextRefused);
     const std::string message{refusal.message};
     CHECK_THAT(message, ContainsSubstring("plaintext session files are no longer read"));
@@ -973,8 +977,8 @@ TEST_CASE("DR: missing, foreign, corrupt and plaintext session files are told ap
     REQUIRE(bob.decrypt_message(alice.encrypt_message(text("m"))) == text("m"));
     const nocturne::SecretBytes legacy = legacy_session_file(bob);
     const std::size_t len = legacy.size();
-    const auto load = [](const std::filesystem::path& p) {
-        return RatchetSessionManager::load_session_file(p).status;
+    const auto inspect = [](const std::filesystem::path& p) {
+        return RatchetSessionManager::inspect_session_file(p).status;
     };
     // Writes the fixture, examines it, and requires it to be left as it was.
     // A damaged file with a session-file magic may still hold plaintext
@@ -985,7 +989,7 @@ TEST_CASE("DR: missing, foreign, corrupt and plaintext session files are told ap
         const auto p = dir.path / name;
         write_fixture(p, bytes);
         const auto mtime = std::filesystem::last_write_time(p);
-        const nocturne::SessionFileRefusal refusal = RatchetSessionManager::load_session_file(p);
+        const nocturne::SessionFileRefusal refusal = RatchetSessionManager::inspect_session_file(p);
         CHECK(refusal.status == expected);
         if (expected == SessionFileStatus::Corrupt) {
             const bool magic = bytes.size() >= 4 && (std::memcmp(bytes.data(), "DRS1", 4) == 0 ||
@@ -1026,14 +1030,14 @@ TEST_CASE("DR: missing, foreign, corrupt and plaintext session files are told ap
     };
 
     SECTION("missing") {
-        CHECK(load(dir.path / "absent.dr") == SessionFileStatus::Missing);
-        CHECK(load(dir.path / "no-such-dir" / "absent.dr") == SessionFileStatus::Missing);
+        CHECK(inspect(dir.path / "absent.dr") == SessionFileStatus::Missing);
+        CHECK(inspect(dir.path / "no-such-dir" / "absent.dr") == SessionFileStatus::Missing);
     }
     SECTION("foreign") {
         check("text.dr", bytes_of("not a session file\n"), SessionFileStatus::Foreign);
         const auto subdir = dir.path / "directory.dr";
         std::filesystem::create_directory(subdir);
-        CHECK(load(subdir) == SessionFileStatus::Foreign);
+        CHECK(inspect(subdir) == SessionFileStatus::Foreign);
         CHECK(std::filesystem::is_directory(subdir));
     }
     SECTION("corrupt") {
@@ -1100,19 +1104,19 @@ TEST_CASE("DR: a session file that cannot be opened is reported unreadable", "[d
     write_fixture(file, legacy);
     const auto mtime = std::filesystem::last_write_time(file);
     // Readable, the same file is a plaintext session file.
-    REQUIRE(RatchetSessionManager::load_session_file(file).status == SessionFileStatus::PlaintextRefused);
+    REQUIRE(RatchetSessionManager::inspect_session_file(file).status == SessionFileStatus::PlaintextRefused);
 #if defined(_WIN32)
     // Another handle holds the file open and shares nothing.
     const HANDLE held = ::CreateFileW(file.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING,
                                       FILE_ATTRIBUTE_NORMAL, nullptr);
     REQUIRE(held != INVALID_HANDLE_VALUE);
-    const nocturne::SessionFileRefusal refusal = RatchetSessionManager::load_session_file(file);
+    const nocturne::SessionFileRefusal refusal = RatchetSessionManager::inspect_session_file(file);
     ::CloseHandle(held);
 #else
     // No read permission, which root does not need.
     if (::geteuid() == 0) SKIP("running as root, which reads a file of mode 000 anyway");
     REQUIRE(::chmod(file.c_str(), 0) == 0);
-    const nocturne::SessionFileRefusal refusal = RatchetSessionManager::load_session_file(file);
+    const nocturne::SessionFileRefusal refusal = RatchetSessionManager::inspect_session_file(file);
     REQUIRE(::chmod(file.c_str(), 0600) == 0);
 #endif
     CHECK(refusal.status == SessionFileStatus::Unreadable);

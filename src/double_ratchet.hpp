@@ -20,7 +20,7 @@
 #include <stdexcept>
 #include <sodium.h>
 
-// OS file calls for RatchetSessionManager::load_session_file(), which reads
+// OS file calls for RatchetSessionManager::inspect_session_file(), which reads
 // session files as file_io.cpp reads key files: never through stdio.
 #if defined(_WIN32)
 #  ifndef WIN32_LEAN_AND_MEAN
@@ -95,8 +95,12 @@ namespace nocturne {
  * storage lands (NKX-AUD-010). RatchetSessionManager keeps sessions in
  * memory only: it refuses a storage path, writes nothing to disk, and
  * refuses the plaintext session files of earlier versions (see its class
- * comment). serialize_state() still exports a session's state, for a caller
- * that protects it at rest itself.
+ * comment). serialize_state() still exports a session's state, but
+ * persisting it yourself is unsupported and EXPERIMENTAL:
+ * deserialize_state() authenticates nothing (no AEAD, no session id, no
+ * identity, no generation) and accepts any well-formed blob, so a stored
+ * state that is replaced, swapped with another session's or rolled back to
+ * an older copy is restored as it is.
  *
  * Thread safety: a DoubleRatchet instance is NOT thread-safe; serialize
  * access externally (RatchetSessionManager does so).
@@ -410,9 +414,15 @@ public:
     void clear_skipped_messages();
 
     /// Versioned ("NDR2"), little-endian state blob. Contains secrets:
-    /// the caller must protect it at rest and wipe it after use.
+    /// the caller must protect it at rest and wipe it after use. Persisting
+    /// sessions through it is unsupported and EXPERIMENTAL (NKX-AUD-010):
+    /// see deserialize_state().
     std::vector<uint8_t> serialize_state() const;
     /// Strict parser; returns nullopt on any malformed or inconsistent input.
+    /// It authenticates nothing: no AEAD, no session id, no identity, no
+    /// generation. Any well-formed blob is accepted, so a stored state that
+    /// was replaced, swapped with another session's or rolled back to an
+    /// older copy is restored as it is.
     static std::optional<DoubleRatchet> deserialize_state(const std::vector<uint8_t>& data);
 
 private:
@@ -844,10 +854,11 @@ inline std::optional<DoubleRatchet> DoubleRatchet::deserialize_state(const std::
     }
 }
 
-/// Why RatchetSessionManager::load_session_file() restored no session.
-/// Session persistence is disabled until sealed storage lands
-/// (NKX-AUD-010), so no outcome restores one. The loader used to return the
-/// same nullopt for a missing, a foreign and a corrupt file.
+/// Why RatchetSessionManager::inspect_session_file() says a session file
+/// cannot be loaded. Session persistence is disabled until sealed storage
+/// lands (NKX-AUD-010), so no outcome restores a session. The loader it
+/// replaced returned the same nullopt for a missing, a foreign and a
+/// corrupt file.
 enum class SessionFileStatus : std::uint8_t {
     /// Nothing exists at the path.
     Missing,
@@ -871,12 +882,14 @@ enum class SessionFileStatus : std::uint8_t {
     PlaintextRefused,
 };
 
-/// The typed refusal RatchetSessionManager::load_session_file() returns.
+/// The typed refusal RatchetSessionManager::inspect_session_file() returns.
+/// A default-constructed one claims nothing about any file: Unreadable,
+/// with an empty message.
 struct SessionFileRefusal {
-    SessionFileStatus status;
+    SessionFileStatus status = SessionFileStatus::Unreadable;
     /// Fixed text for logs and users, in static storage. Never file
     /// contents or key material.
-    std::string_view message;
+    std::string_view message{};
 };
 
 /**
@@ -895,10 +908,13 @@ struct SessionFileRefusal {
  *     there is none yet, so a non-empty storage_path makes the constructor
  *     throw; nothing is created on disk;
  *   - nothing is ever written, and destruction saves nothing;
- *   - load_session_file() examines an existing file and returns a typed
+ *   - inspect_session_file() examines an existing file and returns a typed
  *     refusal: plaintext session files are refused, never loaded. No file
  *     is ever modified or deleted. An opt-in migration that seals DRS2
  *     files is planned with the sealed store.
+ * Persisting sessions yourself through DoubleRatchet::serialize_state() is
+ * unsupported and EXPERIMENTAL as well: deserialize_state() authenticates
+ * nothing (see the file comment).
  */
 class RatchetSessionManager {
 public:
@@ -941,7 +957,7 @@ public:
     
     // Persistence (EXPERIMENTAL, disabled until sealed storage lands)
     /// Examine the session file at @p file and say why it cannot be
-    /// loaded: this never restores a session (NKX-AUD-010). Plaintext
+    /// loaded: it never loads or restores a session (NKX-AUD-010). Plaintext
     /// session files (DRS2, and DRS1 from v1.0.0-alpha) are refused with
     /// SessionFileStatus::PlaintextRefused, whose message names the planned
     /// migration. The file is opened read-only with the OS's own calls (no
@@ -955,7 +971,7 @@ public:
     /// only reading, so the file cannot change while it is examined, and a
     /// file that another handle holds open for writing is Unreadable.
     /// Failures are reported in the result (Unreadable), not thrown.
-    static SessionFileRefusal load_session_file(const std::filesystem::path& file) noexcept;
+    [[nodiscard]] static SessionFileRefusal inspect_session_file(const std::filesystem::path& file) noexcept;
 
     // Cleanup
     void cleanup_inactive_sessions(std::chrono::hours max_inactive_time = std::chrono::hours(24));
@@ -1177,7 +1193,7 @@ private:
     std::uint64_t size_ = 0;
 };
 
-/// The header fields load_session_file() reads, in stack buffers that are
+/// The header fields inspect_session_file() reads, in stack buffers that are
 /// wiped when it returns. They hold no key material, but nothing read from
 /// a session file is left behind.
 struct DrSessionFileHeader {
@@ -1345,7 +1361,7 @@ RatchetSessionManager::get_session_info(const std::string& session_id) const {
     return info;
 }
 
-inline SessionFileRefusal RatchetSessionManager::load_session_file(
+inline SessionFileRefusal RatchetSessionManager::inspect_session_file(
     const std::filesystem::path& file) noexcept {
     // Open first, then classify from the open handle: no separate lookup of
     // the path can let another file be swapped in between.
