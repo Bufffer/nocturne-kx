@@ -57,7 +57,7 @@ most a stray `<path>.tmp-<hex>`. Run the init again.
   --replay-db ./replay.db --mac-key ./keys/replay.macsk \
   --in msg.pkt --out plaintext
 # Decrypted (PQC/KEM) -> "plaintext" (...)
-# sender: Ed25519 key fingerprint ... (pinned, signature verified)
+# sender: Ed25519 (--expect-signer) key fingerprint ... (pinned, signature verified)
 
 # Second decrypt of the same packet: rejected, and plaintext2 is not created
 ./build/nocturne-kx decrypt \

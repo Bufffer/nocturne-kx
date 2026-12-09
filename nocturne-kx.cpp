@@ -933,19 +933,20 @@ int main(int argc, char** argv) {
             staged.commit();
 
             // Success is reported last, with the sender: each pinned signer
-            // that verified, or UNAUTHENTICATED.
+            // that verified, named by the option that pinned it, or
+            // UNAUTHENTICATED.
             std::cout << "Decrypted (" << (is_pqc ? "PQC/KEM" : "X25519") << ") -> " << out
                       << " (" << dec->plaintext.size() << " bytes)\n";
             if (!dec->sender.authenticated()) {
                 std::cout << "sender: UNAUTHENTICATED\n";
             }
             if (dec->sender.ed25519_pk) {
-                std::cout << "sender: Ed25519 key fingerprint " << key_fingerprint(*dec->sender.ed25519_pk)
-                          << " (pinned, signature verified)\n";
+                std::cout << "sender: Ed25519 (--expect-signer) key fingerprint "
+                          << key_fingerprint(*dec->sender.ed25519_pk) << " (pinned, signature verified)\n";
             }
             if (dec->sender.pqc && pqc_vptr != nullptr) {
                 std::cout << "sender: " << nocturne::pqc::sig_type_to_string(dec->sender.pqc->type)
-                          << " key fingerprint " << key_fingerprint(pqc_vptr->public_key)
+                          << " (--expect-pqc-signer) key fingerprint " << key_fingerprint(pqc_vptr->public_key)
                           << " (pinned, signature verified)\n";
             }
             return 0;

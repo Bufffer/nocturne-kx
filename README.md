@@ -124,7 +124,7 @@ The packet carries a 70-byte fixed header, the 32-byte signer key id, the 1601 B
   --replay-db ./rx.db --mac-key ./keys/rx.macsk \
   --in msg.pkt --out plaintext
 # Decrypted (PQC/KEM) -> "plaintext" (17 bytes)
-# sender: Hybrid-Ed25519-ML-DSA-87 key fingerprint <BLAKE2b-256 of sender_hybrid_sig_pk.bin> (pinned, signature verified)
+# sender: Hybrid-Ed25519-ML-DSA-87 (--expect-pqc-signer) key fingerprint <BLAKE2b-256 of sender_hybrid_sig_pk.bin> (pinned, signature verified)
 
 cat plaintext
 # meet at midnight

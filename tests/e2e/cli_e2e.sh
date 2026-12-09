@@ -503,7 +503,7 @@ dec_x25519() {   # dec_x25519 <args...>: decrypt with the main receiver keys
     "$BIN" decrypt --rx-pk keys/receiver_x25519_pk.bin --rx-sk keys/receiver_x25519_sk.bin "$@"
 }
 
-[ "$(tail -n 1 ps1.out)" = "sender: Ed25519 key fingerprint $(fingerprint keys/sender_ed25519_pk.bin) (pinned, signature verified)" ] \
+[ "$(tail -n 1 ps1.out)" = "sender: Ed25519 (--expect-signer) key fingerprint $(fingerprint keys/sender_ed25519_pk.bin) (pinned, signature verified)" ] \
     || { cat ps1.out >&2; fail "a pinned decrypt must end with the verified signer's fingerprint"; }
 grep -q "sender: UNAUTHENTICATED" ps1.out && fail "a pinned decrypt printed UNAUTHENTICATED"
 pass "a pinned decrypt reports the verified signer's fingerprint last"
@@ -843,7 +843,7 @@ if [ "$PQC" = "--pqc" ]; then
         --expect-pqc-signer pqs/sender_mldsa87_pk.bin --pqc-sig-type mldsa \
         --in ks1.bin --out pks1.txt >pks1.out
     cmp -s msg.txt pks1.txt || fail "PQC-signed round trip mismatch"
-    [ "$(tail -n 1 pks1.out)" = "sender: ML-DSA-87 key fingerprint $(fingerprint pqs/sender_mldsa87_pk.bin) (pinned, signature verified)" ] \
+    [ "$(tail -n 1 pks1.out)" = "sender: ML-DSA-87 (--expect-pqc-signer) key fingerprint $(fingerprint pqs/sender_mldsa87_pk.bin) (pinned, signature verified)" ] \
         || { cat pks1.out >&2; fail "a PQC-pinned decrypt must end with the verified signer's fingerprint"; }
     pass "hybrid KEM + ML-DSA-87 signed round trip"
     # The packet carries only the ML-DSA key id, so without the pinned key

@@ -98,12 +98,15 @@ On success `decrypt` prints, last:
 
 ```
 Decrypted (X25519) -> "note.txt" (44 bytes)
-sender: Ed25519 key fingerprint 6f1c…e2 (pinned, signature verified)
+sender: Ed25519 (--expect-signer) key fingerprint 6f1c…e2 (pinned, signature verified)
 ```
 
-There is one `sender:` line per pinned signer that verified (for a PQC
-pin it names the scheme, for example `sender: ML-DSA-87 key fingerprint …`),
-or `sender: UNAUTHENTICATED` with `--allow-unauthenticated`. The
+There is one `sender:` line per pinned signer that verified, or
+`sender: UNAUTHENTICATED` with `--allow-unauthenticated`. Each line names
+the scheme and the option that pinned the key, for example
+`sender: ML-DSA-87 (--expect-pqc-signer) key fingerprint …`, so an Ed25519
+key pinned with `--expect-pqc-signer --pqc-sig-type ed25519` reads
+`sender: Ed25519 (--expect-pqc-signer) …`. The
 fingerprint is the BLAKE2b-256 hash of the pinned public key file, as
 `b2sum -l 256 <pk-file>` prints it.
 

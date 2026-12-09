@@ -33,8 +33,9 @@ could make a packet it accepted. Now:
   (`SignerBindingMismatch`), also with `--allow-unauthenticated`.
 - A successful decrypt ends with one `sender:` line per verified signer,
   for example
-  `sender: Ed25519 key fingerprint <hex> (pinned, signature verified)`.
-  The fingerprint is the BLAKE2b-256 hash of the pinned key file, as
+  `sender: Ed25519 (--expect-signer) key fingerprint <hex> (pinned, signature verified)`.
+  The option in parentheses is the one that pinned the key, and the
+  fingerprint is the BLAKE2b-256 hash of the pinned key file, as
   `b2sum -l 256 <pk-file>` prints it. The first line no longer says
   `+ <scheme> verified`; it reads `Decrypted (X25519) -> "<out>" (<n> bytes)`
   or `Decrypted (PQC/KEM) -> ...`.
@@ -76,7 +77,7 @@ is invalid, unverifiable (a PQC signature) or stripped is still rejected.
 
 **Your script parses the output.** Read the sender from the last lines
 instead of the first: `sender: UNAUTHENTICATED`, or one
-`sender: <scheme> key fingerprint <hex> (pinned, signature verified)` line
+`sender: <scheme> (<pin option>) key fingerprint <hex> (pinned, signature verified)` line
 per pinned signer. Compare the fingerprint with
 `b2sum -l 256 <pk-file>` if you want to check which key verified.
 
