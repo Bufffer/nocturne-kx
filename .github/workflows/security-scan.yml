@@ -310,6 +310,9 @@ jobs:
   supply-chain:
     name: Supply Chain Security
     runs-on: ubuntu-latest
+    # Scorecard rates the repository's settings and default branch; it says
+    # nothing about a pull request's diff, so it runs on push and schedule.
+    if: github.event_name != 'pull_request'
     permissions:
       security-events: write
       actions: read
@@ -323,7 +326,9 @@ jobs:
     # Scorecard (OpenSSF)
     # ------------------------------------------------------------------------
     - name: Run Scorecard
-      uses: ossf/scorecard-action@62b2cac7ed8198b15735ed49ab1e5cf35480ba46 # v2.4.0
+      # v2.4.0 pulled its image from gcr.io, which now refuses the pull (NC-36);
+      # v2.6.0 uses ghcr.io.
+      uses: ossf/scorecard-action@23f22cd43608bae7a1f1fa2603d7314dee9538a5 # v2.6.0
       with:
         results_file: scorecard-results.sarif
         results_format: sarif
