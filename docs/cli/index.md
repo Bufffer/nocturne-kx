@@ -32,7 +32,7 @@ position.
 | [`gen-receiver`](./gen-receiver) | Generate a receiver KEM keypair.                          |
 | [`gen-signer`](./gen-signer)     | Generate a signer keypair (Ed25519 / hybrid / ML-DSA-87).|
 | [`encrypt`](./encrypt)           | Encrypt a file into a Nocturne packet.                   |
-| [`decrypt`](./decrypt)           | Decrypt a Nocturne packet back to plaintext.             |
+| [`decrypt`](./decrypt)           | Decrypt a Nocturne packet back to plaintext. Requires a pinned signer, or `--allow-unauthenticated`. |
 | [`tls-send` / `tls-recv`](./tls) | Carry one packet over TLS 1.3.                            |
 | [`audit-verify`](./audit-verify) | Verify the BLAKE2b chain of an audit log.                |
 | `self-test`         | Classical path only: X25519/Ed25519 keygen, key derivation, one X25519 packet round trip, an Ed25519 signature, a replay-DB store/read. No ML-KEM, ML-DSA, HSM or TLS. Writes two scratch files to the current directory. |
@@ -88,8 +88,8 @@ refused past 64 MiB.
 | Code | Meaning                                                       |
 |------|---------------------------------------------------------------|
 | 0    | Success.                                                      |
-| 1    | Some usage errors: no or unknown subcommand (usage is printed), `encrypt` flag errors and missing `--rx-pk` / `--in` files, HSM URI errors, `gen-signer` / `audit-verify` unknown flags, `memory-stats` with extra arguments. |
-| 2    | Every other failure: typed cryptographic / policy errors (`ERR: <Name>: <message>`), `decrypt`, `tls-*` and `replay-db-init` usage errors, bad `--kem` / `--sig-type` values, missing files, replay DB errors. |
+| 1    | Some usage errors: no or unknown subcommand (usage is printed), `encrypt` flag errors and missing `--rx-pk` / `--in` files, HSM URI errors, `gen-signer` / `audit-verify` unknown flags, `memory-stats` with extra arguments, `decrypt` without a pinned signer or `--allow-unauthenticated` (and the other sender-policy and `--out` errors listed on its page), an invalid `--min-rotation`. |
+| 2    | Every other failure: typed cryptographic / policy errors (`ERR: <Name>: <message>`), other `decrypt`, `tls-*` and `replay-db-init` usage errors, bad `--kem` / `--sig-type` values, missing files, replay DB errors. |
 | 3    | `audit-verify`: the chain did not verify.                     |
 
 Each subcommand page lists its own codes.
@@ -123,18 +123,20 @@ the integer is carried in `nocturne::Error` for library callers.
 | 202 | `PacketFieldOversized` | A length field exceeds its cap. |
 | 203 | `PacketTrailingBytes` | Bytes left after the last field. |
 | 204 | `PacketFlagInconsistent` | Unknown flag bit, or a flag without its field. |
-| 300 | `SignatureMissing` | A signer is pinned but the packet lacks that signature. |
-| 301 | `SignatureVerifyFailed` | The signature does not verify under the pinned key. |
+| 300 | `SignatureMissing` | A signer is pinned but the packet lacks that signature, or the packet is bound to a signer whose signature is missing (stripped). |
+| 301 | `SignatureVerifyFailed` | A signature does not verify: under the pinned key, or under the bound key for an unpinned Ed25519 signature. |
 | 302 | `SignatureTypeMismatch` | The packet's PQC signature type differs from `--pqc-sig-type`. |
 | 303 | `SignatureKeySizeMismatch` | A signing or pinned key has the wrong size. |
 | 304 | `SignatureKeygenFailed` | The PQC signing backend failed. |
-| 305 | `SignerBindingMismatch` | The packet is bound to another signer, or (at encrypt) a signer's public key does not match its secret key. |
+| 305 | `SignerBindingMismatch` | The packet is bound to another signer, carries a signature without a binding, or (at encrypt) a signer's public key does not match its secret key. |
+| 306 | `SenderPolicyInvalid` | Library only: `DecryptOptions` pins no signer under the default policy, or combines a pin with `SenderPolicy::AllowAnonymous`. The CLI reports these as usage errors (exit 1). |
+| 307 | `SignatureUnverifiable` | The packet carries a PQC signature and no `--expect-pqc-signer` is given. |
 | 400 | `KemEncapsulateFailed` | KEM encapsulation failed. |
 | 401 | `KemDecapsulateFailed` | KEM decapsulation failed. |
 | 403 | `KemSizeMismatch` | Key or ciphertext size does not match the KEM mode. |
 | 404 | `KemTypeUnknown` | KEM type not compiled into this build. |
 | 500 | `ReplayDetected` | The counter is not above the last one accepted for this signer. |
-| 505 | `ReplaySenderUnauthenticated` | `--replay-db` without a pinned signer. |
+| 505 | `ReplaySenderUnauthenticated` | Library only: `DecryptOptions::replay_db` without a pinned signer. The CLI refuses `--replay-db` with `--allow-unauthenticated` as a usage error (exit 1). |
 | 600 | `RotationStale` | `rotation_id` below `--min-rotation`. |
 | 901 | `HsmUnhealthy` | The signer reports itself unhealthy. |
 | 902 | `HsmKeyNotFound` | The signer has no public key to bind into the packet. |
@@ -153,6 +155,8 @@ failures reach the CLI as plain messages (`ERR: <message>` or
 | `AeadAuthFailed` | Wrong `--rx-sk` or packet tampered | Verify key pair matches; check packet integrity |
 | `ReplayDetected` | Packet already processed | Expected on replay; if unexpected, check that the sender uses its own replay DB |
 | `SignatureVerifyFailed` | Wrong `--expect-pqc-signer` key | Ensure sender's public key is current |
+| `ERROR: decrypt requires an authenticated sender` | `decrypt` without a pin (the default changed, NKX-AUD-006) | Add `--expect-signer` / `--expect-pqc-signer`, or `--allow-unauthenticated` for anonymous packets; see the [migration guide](../guide/migration) |
+| `SignatureUnverifiable` | The packet carries a PQC signature the receiver did not pin | Add `--expect-pqc-signer <pk> --pqc-sig-type <type>` |
 | `KemDecapsulateFailed` | Hybrid packet from a build before the X-Wing-style combiner (the message says version 4), a damaged or tampered KEM ciphertext, or a corrupted ML-KEM `--rx-sk` (a wrong but intact key gives `AeadAuthFailed`) | If the message says version 4, decrypt the packet with the build that wrote it and re-encrypt it with a current build; otherwise check the `--rx-sk` file and the packet |
 | `PacketFieldOversized` | Corrupt or truncated packet | Re-receive the packet; check transport |
 | `HSM ERROR: ...` | Wrong PIN, library path or token label | Check `PKCS11_LIB`, `NOCTURNE_HSM_PIN`, run `pkcs11-tool --test` |
@@ -163,9 +167,11 @@ failures reach the CLI as plain messages (`ERR: <message>` or
 - Subcommand names: stable across the 4.x line.
 - Flag names: additive, new flags may appear; existing flags don't
   change meaning. Exception: `encrypt --ratchet` was removed because it
-  never provided forward secrecy (NKX-AUD-007; see the CHANGELOG).
-  Further breaking changes are planned (for example, `decrypt` will
-  require a pinned sender), so this promise is under review (ADR-007).
+  never provided forward secrecy (NKX-AUD-007; see the CHANGELOG), and
+  `decrypt` now requires a pinned signer unless `--allow-unauthenticated`
+  is given (NKX-AUD-006; see the [migration guide](../guide/migration)).
+  Further breaking changes are possible, so this promise is under review
+  (ADR-007).
 - Wire format: governed by the packet `ver` byte, not the CLI version.
 - Error codes (`src/core/error.hpp` integer values): never renumbered;
   scripts and log consumers may rely on them.

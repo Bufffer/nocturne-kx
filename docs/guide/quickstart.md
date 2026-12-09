@@ -152,10 +152,13 @@ The packet has no forward secrecy: anyone who later obtains
 ## Decrypt
 
 The receiver auto-detects the KEM mode from the flags byte, no
-`--kem` needed. Pin the signer: without `--expect-pqc-signer` (or
-`--expect-signer` for an Ed25519 signature), `decrypt` authenticates
-nobody and does not check any signature in the packet, not even an
-invalid one. Requiring a pinned sender by default is planned (P2.1-02).
+`--kem` needed. The signer must be pinned: `--expect-pqc-signer` for the
+hybrid signature here (`--expect-signer` for an Ed25519 one). Without a
+pin `decrypt` refuses to run, unless `--allow-unauthenticated` accepts
+packets from anyone. The last line names the verified signer: the
+fingerprint is the BLAKE2b-256 hash of the pinned key file
+(`b2sum -l 256 ./keys/sender_hybrid_sig_pk.bin`). The plaintext file is
+created owner-only.
 
 ```bash
 ./build/nocturne-kx decrypt \
@@ -165,6 +168,8 @@ invalid one. Requiring a pinned sender by default is planned (P2.1-02).
   --pqc-sig-type hybrid \
   --replay-db ./rx.db --mac-key ./keys/rx.macsk \
   --in ./msg.pkt --out ./plaintext
+# Decrypted (PQC/KEM) -> "./plaintext" (17 bytes)
+# sender: Hybrid-Ed25519-ML-DSA-87 key fingerprint 3f9a… (pinned, signature verified)
 
 cat ./plaintext
 # meet at midnight
@@ -173,9 +178,9 @@ cat ./plaintext
 ## Prove replay protection
 
 Running the same decrypt again is rejected. The pinned signer is
-required: with `--replay-db` and no `--expect-signer` /
-`--expect-pqc-signer`, `decrypt` refuses with
-`ReplaySenderUnauthenticated`.
+required: `--replay-db` cannot be combined with
+`--allow-unauthenticated`, since anonymous senders have no counter of
+their own.
 
 ```bash
 ./build/nocturne-kx decrypt \

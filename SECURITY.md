@@ -48,6 +48,12 @@ audit. What it implements, and where it stops:
   its session files hold the state in plaintext (NKX-AUD-010), there are
   no conformance vectors, and it has not been reviewed. Packets do not use
   it. An authenticated session is planned for Phase 3.
+- Sender authentication by default: `decrypt` requires a pinned signer
+  (`--expect-signer` / `--expect-pqc-signer`), every signature in a packet
+  must verify, and a stripped signature is detected through its signer
+  binding. `--allow-unauthenticated` accepts anonymous senders explicitly
+  and claims nothing about them. The plaintext is written to a new
+  owner-only file that replaces `--out` only after every check passed.
 - Opt-in replay protection (`--replay-db`): per-signer monotonic counters in
   an encrypted on-disk DB; needs a pinned signer. Restoring an older DB copy
   is detected only with `--tpm-counter`, a plain counter file (not a TPM)

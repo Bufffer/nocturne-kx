@@ -64,18 +64,26 @@ the lock file can stall the DB, though (NKX-AUD-005).
 Mallory swaps in their own key pair and tries to sign packets that
 appear to come from Alice.
 
-**Mitigation (opt-in):** `--expect-signer` and `--expect-pqc-signer` pin a
-specific public key on the receiver. A signature from any other key
-is `ErrorCode::SignatureVerifyFailed`; a packet missing a signature
-when one is expected is `ErrorCode::SignatureMissing`.
+**Mitigation:** `decrypt` requires a pinned signer by default
+(NKX-AUD-006): `--expect-signer` and `--expect-pqc-signer` pin a specific
+public key on the receiver, and `DecryptOptions{}` in the library pins
+nothing and therefore accepts nothing (`ErrorCode::SenderPolicyInvalid`).
+A signature from any other key is `ErrorCode::SignatureVerifyFailed`; a
+packet missing a signature when one is expected is
+`ErrorCode::SignatureMissing`. Every signature in a packet must verify,
+pinned or not, and a PQC signature without a pinned PQC key is
+`ErrorCode::SignatureUnverifiable`. The signer bindings are inside the
+AEAD associated data, so a signature stripped on the way leaves its
+binding behind and the packet is rejected; a signature added without a
+binding is rejected too.
 
-**Limits:** sender authentication is opt-in today. Without
-`--expect-signer` / `--expect-pqc-signer`, `decrypt` authenticates
-nothing and does not check any signature the packet carries, not even
-an invalid one: anyone who has the receiver's public key can make a
-packet it accepts. With only one of the two pinned, the other kind of
-signature is not checked either. Planned: a pinned sender required by
-default (P2.1-02).
+**Limits:** `--allow-unauthenticated` (library:
+`SenderPolicy::AllowAnonymous`) is an explicit opt-out: anyone who has
+the receiver's public key can then make a packet it accepts, and the only
+claim is "sender: anonymous". A valid signature by an unpinned key is
+checked but not reported as the sender. Packets of format v4 do not label
+signature presence inside the AEAD associated data; detection relies on
+the bindings (labelling is planned for format v5, P2.8-03).
 
 ### Stale key rotation
 
@@ -129,12 +137,16 @@ A local user without access to the service account tries to read
 plaintext or keys, or to interfere with the replay DB.
 
 **Mitigation:** `gen-receiver` and `gen-signer` create secret keys
-owner-only (mode 0600, or an owner-only ACL on Windows).
+owner-only (mode 0600, or an owner-only ACL on Windows). `decrypt --out`
+writes the plaintext to a new file that is owner-only the same way,
+created exclusively next to `--out`, flushed to disk and then renamed
+over `--out`; a symlink at `--out` is replaced, not followed, and a
+failure leaves an existing `--out` as it was (NC-10). `tls-recv --out` is
+written the same way.
 
 **Limits:**
-- `decrypt --out` creates the plaintext file with default permissions
-  (0644 under umask 022 on POSIX), follows a symlink at that path and
-  does not write it atomically (planned: P2.1-03).
+- A crash between recording the replay counter and the rename loses that
+  one message (it is never replayed) and can leave the temporary file.
 - Replay MAC key files are read without a permission check (planned:
   P2.1-04).
 - Anyone who can open a replay DB's lock file can hold it and stall the

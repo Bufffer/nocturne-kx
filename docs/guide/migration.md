@@ -1,0 +1,148 @@
+---
+title: Migration guide
+description: What script authors and library users change when decrypt starts requiring an authenticated sender and writing its output atomically.
+---
+
+# Migration guide
+
+This page lists the changes that break existing scripts or code, newest
+first, and what to do about each.
+
+## `decrypt` requires an authenticated sender (NKX-AUD-006)
+
+### What changed
+
+Until now `decrypt` without `--expect-signer` / `--expect-pqc-signer`
+decrypted anything addressed to the receiver and checked no signature at
+all, not even an invalid one: anyone who had the receiver's public key
+could make a packet it accepted. Now:
+
+- `decrypt` without a pin refuses to run. It prints
+  `ERROR: decrypt requires an authenticated sender (NKX-AUD-006): ...`
+  and exits 1 before it reads any file, so `--out` is not created or
+  changed.
+- `--allow-unauthenticated` accepts anonymous senders, as before, but only
+  when asked for. It warns on stderr and prints `sender: UNAUTHENTICATED`.
+  It cannot be combined with a pin or with `--replay-db`.
+- Every signature a packet carries must verify, whichever flags are
+  given. A receiver that pins only `--expect-signer` now rejects packets
+  that also carry a PQC signature (`SignatureUnverifiable`): the packet
+  carries only the PQC key's id, so the receiver cannot check it without
+  `--expect-pqc-signer`. A signature removed on the way is detected
+  (`SignatureMissing`), and so is one added without a signer binding
+  (`SignerBindingMismatch`), also with `--allow-unauthenticated`.
+- A successful decrypt ends with one `sender:` line per verified signer,
+  for example
+  `sender: Ed25519 key fingerprint <hex> (pinned, signature verified)`.
+  The fingerprint is the BLAKE2b-256 hash of the pinned key file, as
+  `b2sum -l 256 <pk-file>` prints it. The first line no longer says
+  `+ <scheme> verified`; it reads `Decrypted (X25519) -> "<out>" (<n> bytes)`
+  or `Decrypted (PQC/KEM) -> ...`.
+
+### What to do
+
+Pick the line that matches what your script relies on.
+
+**You know who sends the packets** (the normal case). Pin the sender's
+public key, the `_pk.bin` file `gen-signer` wrote next to its secret key:
+
+```bash
+# Ed25519 signer (encrypt --sign-hsm-uri ...)
+nocturne-kx decrypt --rx-pk rx_pk.bin --rx-sk rx_sk.bin \
+  --expect-signer sender_ed25519_pk.bin \
+  --in msg.pkt --out msg.txt
+
+# PQC signer (encrypt --pqc-sign-key ... --pqc-sig-type hybrid)
+nocturne-kx decrypt --rx-pk rx_pk.bin --rx-sk rx_sk.bin \
+  --expect-pqc-signer sender_hybrid_sig_pk.bin --pqc-sig-type hybrid \
+  --in msg.pkt --out msg.txt
+```
+
+If the sender signs with both, pin both. If the sender does not sign yet,
+make it sign (`encrypt --sign-hsm-uri` or `--pqc-sign-key`): an unsigned
+packet authenticates nobody.
+
+**You accept packets from anyone** (a drop box). Say so:
+
+```bash
+nocturne-kx decrypt --rx-pk rx_pk.bin --rx-sk rx_sk.bin \
+  --allow-unauthenticated \
+  --in msg.pkt --out msg.txt
+```
+
+Nothing then tells you who sent a packet, and there is no replay
+protection: `--replay-db` needs a pinned signer. A packet whose signature
+is invalid, unverifiable (a PQC signature) or stripped is still rejected.
+
+**Your script parses the output.** Read the sender from the last lines
+instead of the first: `sender: UNAUTHENTICATED`, or one
+`sender: <scheme> key fingerprint <hex> (pinned, signature verified)` line
+per pinned signer. Compare the fingerprint with
+`b2sum -l 256 <pk-file>` if you want to check which key verified.
+
+**Your script checks the exit code.** Usage errors, including the missing
+pin, exit 1; every rejected packet still exits 2.
+
+## `decrypt` and `tls-recv` write `--out` owner-only and atomically (NC-10)
+
+### What changed
+
+`--out` used to be truncated and written in place, with the default
+permissions (0644 under umask 022), through a symlink, without `fsync`,
+and after the success line and the replay counter. Now the output goes
+to a new file next to `--out`, owner-only (mode 0600; an owner-only ACL
+on Windows), which is flushed to disk and renamed over `--out` only once
+everything else succeeded:
+
+- The file is readable by its owner only. A consumer that runs as
+  another user, or reads it through a group, needs it handed over
+  explicitly (for example `chmod` or `chgrp` after a successful decrypt).
+- A symlink at `--out` is replaced by the new file, not followed.
+- `--out` must be a regular file or a new name. A directory or a device
+  (`/dev/null`, `/dev/stdout`) is refused with a usage error.
+- A failed decrypt never leaves a partial file, and an existing `--out`
+  stays exactly as it was. A script that only checks that `--out`
+  exists is no longer misled by a stale file from an earlier run, but it
+  should check the exit code anyway.
+- With `--replay-db`, a decrypt whose output cannot be written no longer
+  uses up the packet: run it again with a usable `--out`.
+
+## Library: `decrypt_packet` / `decrypt_packet_kem`
+
+### What changed
+
+- `DecryptOptions` gains `sender_policy`. The default,
+  `SenderPolicy::RequirePinned`, needs `expected_signer_ed25519_pk` and/or
+  `pqc_verifier`; `DecryptOptions{}` pins nothing and is refused with
+  `ErrorCode::SenderPolicyInvalid` (306) before the packet is parsed.
+  `SenderPolicy::AllowAnonymous` accepts anonymous senders and cannot be
+  combined with a pin.
+- `replay_db` without a pin is refused with `ReplaySenderUnauthenticated`
+  before the packet is parsed.
+- A PQC signature without `pqc_verifier` gives
+  `ErrorCode::SignatureUnverifiable` (307).
+- Both functions return `Result<DecryptedPacket>` instead of
+  `Result<Bytes>`. The plaintext is a `SecretBytes`, wiped when the result
+  is destroyed. `sender` names the pinned signers that verified
+  (`sender.authenticated()` is false for an anonymous sender) and
+  `replay.status()` says whether the counter was recorded.
+- `DecryptOptions::replay_commit = ReplayCommit::Deferred` leaves the
+  counter to `replay.commit()`, so it is recorded only after the caller
+  stored the plaintext.
+
+### What to do
+
+```cpp
+// Before
+auto pt = nocturne::decrypt_packet(rx_pk, rx_sk, wire);
+if (pt) use(*pt);
+
+// After: name the sender you trust ...
+auto r = nocturne::decrypt_packet(rx_pk, rx_sk, wire,
+                                  {.expected_signer_ed25519_pk = alice_pk});
+if (r) use(r->plaintext.bytes(), r->sender);
+
+// ... or accept anyone, explicitly.
+auto a = nocturne::decrypt_packet(rx_pk, rx_sk, wire,
+                                  {.sender_policy = nocturne::SenderPolicy::AllowAnonymous});
+```

@@ -21,11 +21,13 @@ The full API reference is generated from source headers by Doxygen on pushes to 
 | `nocturne::side_channel` | `secure_zero_memory`, `constant_time_compare` |
 | `nocturne::transport` | `Session`, `MemoryTransport` |
 | `nocturne::handshake` | `TrustStore` and the handshake v2 types |
-| `nocturne` (root) | `Packet`, `encrypt_packet`, `decrypt_packet`, `EncryptOptions`, `DecryptOptions`, `Result<T>`, `Error`, `ErrorCode`, `BytesView`, `MutableBytesView` |
+| `nocturne` (root) | `Packet`, `encrypt_packet`, `decrypt_packet`, `EncryptOptions`, `DecryptOptions`, `SenderPolicy`, `DecryptedPacket`, `SenderIdentity`, `ReplayState`, `Result<T>`, `Error`, `ErrorCode`, `BytesView`, `MutableBytesView`, `StagedFile` |
 
 ## Important types
 
 **`Result<T>`** (`src/core/result.hpp`) — every fallible operation returns this. It is an alias for `std::expected<T, Error>`. The `Error` struct carries an `ErrorCode` (a stable integer for scripts and log consumers), a human-readable message, and an optional nested cause.
+
+**`decrypt_packet` / `decrypt_packet_kem`** (`src/protocol/messaging.hpp`) — return `Result<DecryptedPacket>`: the plaintext (a `SecretBytes`, wiped when destroyed), `sender` (the pinned signers that verified, or anonymous: `sender.authenticated()`), and `replay` (`ReplayStatus::NotChecked`, `Recorded` or `Pending`). `DecryptOptions{}` requires a pinned signer and pins none, so it is refused with `SenderPolicyInvalid` before the packet is parsed: set `expected_signer_ed25519_pk` and/or `pqc_verifier`, or `sender_policy = SenderPolicy::AllowAnonymous`. With `replay_commit = ReplayCommit::Deferred` the counter is recorded only by `replay.commit()`, after the caller stored the plaintext. See the [migration guide](./guide/migration).
 
 **`BytesView` / `MutableBytesView`** (`src/core/byte_span.hpp`) — non-owning byte spans used across all interfaces instead of raw pointer + size pairs.
 

@@ -17,7 +17,7 @@ It ships as one command-line binary, dynamically linked against libsodium, OpenS
 
 **Hybrid PQC key exchange.** Three KEM modes: classical X25519, hybrid X25519 + ML-KEM-1024, and pure ML-KEM-1024. The receiver auto-detects the mode from the packet header; no out-of-band negotiation needed.
 
-**Sender authentication (opt-in).** Packets can carry a classical Ed25519 signature, a signature from the PQC signing path (ML-DSA-87, hybrid Ed25519+ML-DSA-87 or Ed25519), or both, each bound to its signer's key. `decrypt` checks them only against a signer pinned with `--expect-signer` / `--expect-pqc-signer`. Without a pin it authenticates nothing and does not check any signature the packet carries, not even an invalid one: anyone who has the receiver's public key can make a packet that decrypts. Requiring a pinned sender by default is planned (P2.1-02).
+**Sender authentication (required by default).** Packets can carry a classical Ed25519 signature, a signature from the PQC signing path (ML-DSA-87, hybrid Ed25519+ML-DSA-87 or Ed25519), or both, each bound to its signer's key. `decrypt` requires a signer pinned with `--expect-signer` and/or `--expect-pqc-signer`, and prints the fingerprint of each pinned signer that verified. Every signature in the packet must verify, and a signature stripped on the way is detected through its binding, which the AEAD covers. Anonymous senders are accepted only with `--allow-unauthenticated`, which prints `sender: UNAUTHENTICATED`: anyone who has the receiver's public key can then make a packet that decrypts. The plaintext is written to a new owner-only file that replaces `--out` only once every check passed. Scripts that decrypted without a pin need a change: see the [migration guide](https://bufffer.github.io/nocturne-kx/guide/migration).
 
 **Replay protection (opt-in).** With `--replay-db`, monotonic counters per (receiver, signer) are kept in an on-disk database encrypted under a key derived from a 32-byte MAC key file. The DB must be created once with `replay-db-init`, and the receiver must pin a signer (`--expect-signer` / `--expect-pqc-signer`). A second decrypt of the same packet returns `ReplayDetected` and exits 2. Each write goes to a new temporary file that is flushed to disk and renamed over the DB (on POSIX the directory is synced as well), and a process holds a lock on the DB while it uses it: another one waits up to 5 seconds, then fails. A DB is bound only to its MAC key, so any DB sealed under the same key can take its place: give every DB its own key (see below). Restoring an older copy of the DB is detected only with `--tpm-counter`, which despite its name is a plain counter file, not a TPM.
 
@@ -123,6 +123,8 @@ The packet carries a 70-byte fixed header, the 32-byte signer key id, the 1601 B
   --pqc-sig-type hybrid \
   --replay-db ./rx.db --mac-key ./keys/rx.macsk \
   --in msg.pkt --out plaintext
+# Decrypted (PQC/KEM) -> "plaintext" (17 bytes)
+# sender: Hybrid-Ed25519-ML-DSA-87 key fingerprint <BLAKE2b-256 of sender_hybrid_sig_pk.bin> (pinned, signature verified)
 
 cat plaintext
 # meet at midnight
@@ -137,7 +139,7 @@ cat plaintext
   --expect-pqc-signer ./keys/sender_hybrid_sig_pk.bin \
   --pqc-sig-type hybrid \
   --replay-db ./rx.db --mac-key ./keys/rx.macsk \
-  --in msg.pkt --out /dev/null
+  --in msg.pkt --out plaintext2
 # ERR: ReplayDetected: replay detected: counter too small
 # exit 2
 ```

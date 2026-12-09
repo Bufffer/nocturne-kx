@@ -114,8 +114,10 @@ nocturne-kx decrypt --rx-pk bob.pk --rx-sk bob.sk \
 ```
 
 Why split? Because the on-the-wire packet is *already* end-to-end
-encrypted, and authenticated when it is signed and the receiver pins
-the signer, as above. TLS is an availability + addressability layer;
+encrypted, and authenticated: `decrypt` requires the signer to be pinned,
+as above, unless `--allow-unauthenticated` accepts anyone. `tls-recv`
+writes the packet to `--out` as a new owner-only file renamed into
+place. TLS is an availability + addressability layer;
 if it breaks tomorrow the packet is still safe to handle out of band
 (USB stick, paper QR, ham radio). The CLI never loses the property
 that ciphertext is independent of transport.

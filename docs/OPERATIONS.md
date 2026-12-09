@@ -83,7 +83,7 @@ ProtectSystem=strict
 ReadWritePaths=/var/lib/nocturne /var/log/nocturne /var/spool/nocturne
 ```
 
-The replay DB must exist before the first run (`nocturne-kx replay-db-init --replay-db /var/lib/nocturne/replay.db --mac-key /etc/nocturne/replay.macsk`), and `--replay-db` requires the pinned signer. Two instances never use the DB at the same time: the second waits for the first, up to 5 seconds without the `flock` wrapper, and then fails. The audit log records only replay-DB rollback and counter-file failures; see [Audit log](./guide/audit).
+The replay DB must exist before the first run (`nocturne-kx replay-db-init --replay-db /var/lib/nocturne/replay.db --mac-key /etc/nocturne/replay.macsk`), and `--replay-db` requires the pinned signer; `decrypt` requires one anyway unless `--allow-unauthenticated` is given. The plaintext file (`%f.plain`) is created owner-only (mode 0600) for the service user and appears only once the decrypt succeeded: a consumer running as another user needs it handed over explicitly. Two instances never use the DB at the same time: the second waits for the first, up to 5 seconds without the `flock` wrapper, and then fails. The audit log records only replay-DB rollback and counter-file failures; see [Audit log](./guide/audit).
 
 For `encrypt --sign-hsm-uri`, set the HSM variables with an `EnvironmentFile`, never on the command line. Systemd does not allow a comment after a value, so keep comments on their own lines:
 

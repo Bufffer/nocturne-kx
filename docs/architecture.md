@@ -19,8 +19,13 @@ which are the only places where all sub-systems meet. Each sub-system
 is a leaf: `KEMInterface::encapsulate` does exactly what its name says,
 returns `Result<T>` on failure, and never touches global state. The
 policy layer (`messaging.cpp`) is the single point that sequences KEM,
-AEAD, signing and the replay-DB update; the counter is committed only
-after the packet authenticates. It writes no audit-log entry.
+AEAD, signing and the replay-DB update. It applies the sender policy
+(a pinned signer by default, anonymous senders only when asked for)
+before it parses the packet, authenticates the sender before any KEM
+or AEAD work, and records the counter only after the packet
+authenticates, or leaves that to the caller (`ReplayCommit::Deferred`):
+the CLI records it once the plaintext is safely on disk. It writes no
+audit-log entry.
 
 ## Module map
 

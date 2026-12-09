@@ -48,6 +48,7 @@ Nocturne-KX is a research prototype for evaluating hybrid post-quantum
 packet encryption, in a single binary that:
 
 - encrypts with a hybrid X25519 ⊕ ML-KEM-1024 KEM (`--kem hybrid`, opt-in: the default `--kem x25519` is classical), so recording that traffic today is meant not to help a future quantum attacker,
+- decrypts only from a pinned signer unless anonymous senders are allowed explicitly (`--allow-unauthenticated`),
 - offers replay detection on an encrypted, MAC-keyed DB (opt-in, and only for packets from a pinned signer),
 - signs with an Ed25519 key held in a PKCS#11 v2.40 token (tested against SoftHSM2 only; untested on hardware tokens),
 - can keep a hash-chained, Ed25519-signed audit log, which today records only replay-DB rollback events,
@@ -71,6 +72,7 @@ have no forward secrecy.
 :::
 
 ::: warning Operational defaults
+**Sender:** `decrypt` requires `--expect-signer` / `--expect-pqc-signer`; `--allow-unauthenticated` accepts anyone and prints `sender: UNAUTHENTICATED`.
 **Replay:** off unless you pass `--replay-db` (plus `--mac-key` and a pinned signer); then a counter at or below the last one seen is rejected.
 **Rotation:** `--min-rotation` drops packets whose sender-declared `rotation_id` is below the floor. It does not identify keys; retire a key by pinning its successor.
 **Audit:** `--audit-log` records only replay-DB rollback events and an optional anchor, not encrypt or decrypt.

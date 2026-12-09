@@ -11,8 +11,10 @@ session) in a replay DB. It is **off unless you ask for it**: `decrypt`
 checks counters only with `--replay-db`, and only for packets from a pinned
 signer (`--expect-signer` or `--expect-pqc-signer`): without one, anyone
 holding the receiver's public key could mint packets with any counter, so
-`decrypt` refuses with `ReplaySenderUnauthenticated`. The DB extends the
-idea in two ways:
+`decrypt` refuses `--replay-db` together with `--allow-unauthenticated`
+(a usage error; the library returns `ReplaySenderUnauthenticated`). Replay
+protection is a property separate from sender authentication and from
+ciphertext integrity. The DB extends the idea in two ways:
 
 1. **Bidirectional separation.** Sender→receiver and receiver→sender
    counters live in different prefix spaces inside the same on-disk
@@ -54,15 +56,16 @@ most a stray `<path>.tmp-<hex>`. Run the init again.
   --expect-signer ./keys/sender_ed25519_pk.bin \
   --replay-db ./replay.db --mac-key ./keys/replay.macsk \
   --in msg.pkt --out plaintext
-# ok
+# Decrypted (PQC/KEM) -> "plaintext" (...)
+# sender: Ed25519 key fingerprint ... (pinned, signature verified)
 
-# Second decrypt of the same packet: rejected
+# Second decrypt of the same packet: rejected, and plaintext2 is not created
 ./build/nocturne-kx decrypt \
   --rx-pk ./keys/receiver_hybrid_pk.bin \
   --rx-sk ./keys/receiver_hybrid_sk.bin \
   --expect-signer ./keys/sender_ed25519_pk.bin \
   --replay-db ./replay.db --mac-key ./keys/replay.macsk \
-  --in msg.pkt --out /dev/null
+  --in msg.pkt --out plaintext2
 # ERR: ReplayDetected: replay detected: counter too small
 # exit 2
 ```
@@ -72,12 +75,19 @@ most a stray `<path>.tmp-<hex>`. Run the init again.
 receiver's public key can mint valid packets with any counter, so a
 replay DB would be meaningless and could be pushed to `2^64-1` to lock
 out legitimate traffic. `--replay-db` without a pinned signer therefore
-fails closed with `ReplaySenderUnauthenticated`.
+fails closed.
 
 A stale counter is rejected before any decryption (read-only check). A
-new counter is recorded only **after** the AEAD tag verifies, so a
-forged or corrupted packet can never advance the stored counter. Counters
-are scoped per (receiver, signer, session id).
+new counter is recorded only **after** the sender is authenticated and
+the AEAD tag verifies, so a forged or corrupted packet can never advance
+the stored counter. The CLI records it later still: only once the
+plaintext is written to a temporary file next to `--out` and flushed to
+disk, and before that file is renamed over `--out` (NC-10). A decrypt
+whose output cannot be written therefore leaves the packet acceptable,
+and the DB stays locked against other processes from the check to the
+commit, so two processes cannot both accept one packet. A crash between
+the commit and the rename loses that one message: it is never accepted
+again. Counters are scoped per (receiver, signer, session id).
 
 **Signer binding.** A signed packet carries its signer's identity (the
 Ed25519 public key and/or a 32-byte PQC key id) inside the AEAD
@@ -185,10 +195,23 @@ const std::filesystem::path mac = "/etc/nocturne/replay.mac";
 
 // Every run: open it (refused if missing) and hand it to decrypt.
 nocturne::ReplayDB rdb{db, mac};
-auto pt = nocturne::decrypt_packet(rx_pk, rx_sk, packet,
-                                   {.expected_signer_ed25519_pk = alice_pk, .replay_db = &rdb});
-if (!pt && pt.error().code == nocturne::ErrorCode::ReplayDetected) { /* a replay */ }
+auto r = nocturne::decrypt_packet(rx_pk, rx_sk, packet,
+                                  {.expected_signer_ed25519_pk = alice_pk, .replay_db = &rdb});
+if (!r && r.error().code == nocturne::ErrorCode::ReplayDetected) { /* a replay */ }
+// r->replay.status() is ReplayStatus::Recorded: the counter is stored.
+
+// To record the counter only once the plaintext is stored, defer it:
+auto d = nocturne::decrypt_packet(rx_pk, rx_sk, packet,
+                                  {.expected_signer_ed25519_pk = alice_pk, .replay_db = &rdb,
+                                   .replay_commit = nocturne::ReplayCommit::Deferred});
+if (d) {
+    store(d->plaintext);              // may fail: the packet stays acceptable
+    if (auto s = d->replay.commit(); !s) { /* ReplayDetected: another decrypt won */ }
+}
 ```
+
+Keep the same `ReplayDB` open from decrypt to `commit()`: it holds the
+store's inter-process lock for its lifetime.
 
 The third constructor argument is the external counter file (below).
 One level down, `advance_scoped(rx, sender, session, counter)` raises a
@@ -272,7 +295,7 @@ detection for that moment.
 | `replay db: external monotonic counter file is missing` | `--tpm-counter` names a file that does not exist. |
 | `replay db is bound to an external monotonic counter: refusing to open it without one` | A bound DB opened without `--tpm-counter`. |
 | `mac key size mismatch` | The `--mac-key` file does not hold exactly 32 bytes. |
-| `ReplaySenderUnauthenticated: ...` | `--replay-db` without `--expect-signer` / `--expect-pqc-signer`. |
+| `ERROR: --replay-db needs an authenticated sender ...` | `--replay-db` with `--allow-unauthenticated` instead of `--expect-signer` / `--expect-pqc-signer` (exit 1). |
 | `SignatureMissing: ...` | The packet carries no signature from the pinned signer (unsigned packets have no counter scope). |
 | `--replay-db requires --mac-key ...` | Pass the MAC key file. |
 
