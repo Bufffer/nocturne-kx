@@ -97,7 +97,9 @@ TEST_CASE("golden v4: a packet made with --ratchet still decrypts",
     CHECK((parsed->flags & FLAG_HAS_RATCHET) != 0);
     CHECK(parsed->ratchet_pk.has_value());
 
-    const auto decrypted = decrypt_packet(rx_pk, rx_sk, packet);
+    // The stored packet is unsigned: anonymous senders are allowed for it.
+    const auto decrypted = decrypt_packet(rx_pk, rx_sk, packet,
+                                          DecryptOptions{.sender_policy = SenderPolicy::AllowAnonymous});
     REQUIRE(decrypted.has_value());
-    CHECK(*decrypted == plaintext);
+    CHECK(decrypted->plaintext.bytes() == plaintext);
 }

@@ -66,6 +66,8 @@ enum class ErrorCode : std::uint16_t {
     SignatureKeySizeMismatch    = 303,  ///< pk/sk length doesn't match algorithm.
     SignatureKeygenFailed       = 304,  ///< Backend keypair generation failed.
     SignerBindingMismatch       = 305,  ///< Packet not bound to the pinned signer, or signer pk ≠ signing key.
+    SenderPolicyInvalid         = 306,  ///< Decrypt options unusable: no pinned signer under the default policy, or a pin with AllowAnonymous.
+    SignatureUnverifiable       = 307,  ///< A signature is present that cannot be verified (a PQC signature without a pinned verifier).
 
     // --- KEM ----------------------------------------------------------
     KemEncapsulateFailed        = 400,
@@ -140,6 +142,8 @@ enum class ErrorCode : std::uint16_t {
         case ErrorCode::SignatureKeySizeMismatch:    return "SignatureKeySizeMismatch";
         case ErrorCode::SignatureKeygenFailed:       return "SignatureKeygenFailed";
         case ErrorCode::SignerBindingMismatch:       return "SignerBindingMismatch";
+        case ErrorCode::SenderPolicyInvalid:         return "SenderPolicyInvalid";
+        case ErrorCode::SignatureUnverifiable:       return "SignatureUnverifiable";
         case ErrorCode::KemEncapsulateFailed:        return "KemEncapsulateFailed";
         case ErrorCode::KemDecapsulateFailed:        return "KemDecapsulateFailed";
         case ErrorCode::KemKeygenFailed:             return "KemKeygenFailed";

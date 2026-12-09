@@ -267,17 +267,28 @@ Subcommands:
       --pqc-sign-pk is its matching public key (bound into the packet),
       orthogonal to --sign-hsm-uri's classical Ed25519 path. Combine
       --kem hybrid + --pqc-sig-type hybrid for post-quantum confidentiality
-      and signatures. A receiver that pins only --expect-signer needs the
-      classical --sign-hsm-uri signature.
+      and signatures. A receiver must pin every signer whose signature the
+      packet carries: --expect-signer for --sign-hsm-uri, --expect-pqc-signer
+      for --pqc-sign-key.
 
-  decrypt --rx-pk <file> --rx-sk <file> [--expect-signer <file>] [--min-rotation <n>]
+  decrypt --rx-pk <file> --rx-sk <file> --in <pkt> --out <pt>
+          [--expect-signer <file>]
           [--expect-pqc-signer <pk-file> --pqc-sig-type ed25519|hybrid|mldsa]
-          --in <pkt> --out <pt> [--replay-db <path> --mac-key <file>]
+          [--allow-unauthenticated] [--min-rotation <n>]
+          [--replay-db <path> --mac-key <file>]
       KEM mode is auto-detected from the packet header. The rx-pk/rx-sk file
       sizes must match the mode: 32B for X25519, 1600B/3200B for hybrid,
-      1568B/3168B for mlkem. Without --expect-signer / --expect-pqc-signer
-      the sender is not authenticated: no signature in the packet is
-      checked, not even an invalid one, and --replay-db is refused.
+      1568B/3168B for mlkem.
+      The sender must be authenticated: pin it with --expect-signer and/or
+      --expect-pqc-signer (with both, both signatures are required). Every
+      signature in the packet must verify, so pin each signer the sender
+      uses: a PQC signature without --expect-pqc-signer is rejected.
+      --allow-unauthenticated accepts packets from anyone instead (a drop
+      box): it warns and prints "sender: UNAUTHENTICATED", still rejects an
+      invalid, unverifiable or stripped signature, and cannot be combined
+      with a pin or --replay-db.
+      The last lines name the verified signers (BLAKE2b-256 of each pinned
+      key file, as `b2sum -l 256` prints it).
 
   tls-send --host <h> --port <n> --in <pkt>
            [--ca <pem>] [--sni <name>] [--cert <pem> --key <pem>]
@@ -408,6 +419,16 @@ class ScopeExit {
 };
 
 static void wipe_secret(std::span<std::uint8_t> s) noexcept { sodium_memzero(s.data(), s.size()); }
+
+// The fingerprint decrypt prints for a verified signer: the BLAKE2b-256 hash
+// of the pinned public key file, as `b2sum -l 256 <file>` prints it.
+static std::string key_fingerprint(nocturne::BytesView public_key) {
+    std::array<std::uint8_t, 32> hash{};
+    crypto_generichash(hash.data(), hash.size(), public_key.data(), public_key.size(), nullptr, 0);
+    std::array<char, 2 * 32 + 1> hex{};
+    sodium_bin2hex(hex.data(), hex.size(), hash.data(), hash.size());
+    return std::string{hex.data(), 2 * 32};
+}
 
 int main(int argc, char** argv) {
     try {
@@ -744,12 +765,14 @@ int main(int argc, char** argv) {
             std::filesystem::path expect_pqc_pk_path;
             std::string expect_pqc_sig_str;
             std::optional<uint32_t> min_rotation = std::nullopt;
+            bool allow_unauthenticated = false;
             for (std::size_t i = 1; i < args.size(); ++i) {
                 const std::string& a = args[i];
 
                 if      (a=="--rx-pk") rxpk = cli_next_arg(i, args, a);
                 else if (a=="--rx-sk") rxsk = cli_next_arg(i, args, a);
                 else if (a=="--expect-signer") expectpk_path = cli_next_arg(i, args, a);
+                else if (a=="--allow-unauthenticated") allow_unauthenticated = true;
                 else if (a=="--min-rotation") {
                     min_rotation = nocturne::cli::parse_u32(cli_next_arg(i, args, a));
                     if (!min_rotation) {  // A usage error, as for --rotation-id.
@@ -766,6 +789,37 @@ int main(int argc, char** argv) {
                 else throw std::runtime_error("unknown arg: " + a);
             }
             if (rxpk.empty() || rxsk.empty() || in.empty() || out.empty()) throw std::runtime_error("missing required args");
+
+            // The sender policy (NKX-AUD-006) is settled before any file is
+            // read: a pinned signer by default, anyone only on request.
+            const auto usage_error = [](std::string_view msg) {
+                std::cerr << "ERROR: " << msg << "\n"
+                          << "Use 'nocturne-kx help' for usage information.\n";
+                return 1;
+            };
+            const bool pinned = !expectpk_path.empty() || !expect_pqc_pk_path.empty();
+            if (!pinned && !allow_unauthenticated) {
+                return usage_error(
+                    "decrypt requires an authenticated sender (NKX-AUD-006): pin it with "
+                    "--expect-signer <pk-file> and/or --expect-pqc-signer <pk-file> "
+                    "--pqc-sig-type <type>, or pass --allow-unauthenticated to accept "
+                    "packets from anyone");
+            }
+            if (pinned && allow_unauthenticated) {
+                return usage_error("--allow-unauthenticated cannot be combined with "
+                                   "--expect-signer or --expect-pqc-signer");
+            }
+            if (allow_unauthenticated && !replaydb_path.empty()) {
+                return usage_error("--replay-db needs an authenticated sender: replay counters "
+                                   "are kept per pinned signer, so pin it instead of "
+                                   "--allow-unauthenticated");
+            }
+            if (allow_unauthenticated) {
+                std::cerr << "WARN: --allow-unauthenticated: the sender is not authenticated; "
+                             "anyone who has the receiver's public key can make a packet that "
+                             "decrypts\n";
+            }
+
             auto rxpk_b = read_all(rxpk, MAX_KEY_FILE_SIZE);
             const nocturne::SecretBytes rxsk_b{read_all(rxsk, MAX_KEY_FILE_SIZE)};  // Wiped on every path.
 
@@ -814,13 +868,16 @@ int main(int argc, char** argv) {
             bool is_pqc = (pkt[1] & nocturne::FLAG_HAS_PQC_KEM) != 0;
 
             nocturne::DecryptOptions dec_opts{
+                .sender_policy              = allow_unauthenticated
+                                                  ? nocturne::SenderPolicy::AllowAnonymous
+                                                  : nocturne::SenderPolicy::RequirePinned,
                 .expected_signer_ed25519_pk = expectpk_arr,
                 .replay_db                  = rdbp,
                 .min_rotation_id            = min_rotation,
                 .pqc_verifier               = pqc_vptr,
             };
 
-            nocturne::Bytes pt;
+            std::optional<nocturne::DecryptedPacket> dec;
             if (!is_pqc) {
                 if (rxpk_b.size()!=crypto_kx_PUBLICKEYBYTES) throw std::runtime_error("X25519 receiver pk size mismatch");
                 if (rxsk_b.size()!=crypto_kx_SECRETKEYBYTES) throw std::runtime_error("X25519 receiver sk size mismatch");
@@ -828,18 +885,30 @@ int main(int argc, char** argv) {
                 nocturne::Secret<crypto_kx_SECRETKEYBYTES> rxsk_arr;
                 std::memcpy(rxpk_arr.data(), rxpk_b.data(), rxpk_arr.size());
                 std::memcpy(rxsk_arr.data(), rxsk_b.data(), rxsk_arr.size());
-                pt = cli_unwrap(nocturne::decrypt_packet(rxpk_arr, rxsk_arr.bytes(), pkt, dec_opts));
-                std::cout << "Decrypted (X25519"
-                          << (pqc_vptr ? std::string(" + ") + nocturne::pqc::sig_type_to_string(pqc_vptr->type) + " verified" : "")
-                          << ") -> " << out << " (" << pt.size() << " bytes)\n";
+                dec.emplace(cli_unwrap(nocturne::decrypt_packet(rxpk_arr, rxsk_arr.bytes(), pkt, dec_opts)));
             } else {
                 // KEMFactory + size validation happens inside decrypt_packet_kem.
-                pt = cli_unwrap(nocturne::decrypt_packet_kem(rxpk_b, rxsk_b.bytes(), pkt, dec_opts));
-                std::cout << "Decrypted (PQC/KEM"
-                          << (pqc_vptr ? std::string(" + ") + nocturne::pqc::sig_type_to_string(pqc_vptr->type) + " verified" : "")
-                          << ") -> " << out << " (" << pt.size() << " bytes)\n";
+                dec.emplace(cli_unwrap(nocturne::decrypt_packet_kem(rxpk_b, rxsk_b.bytes(), pkt, dec_opts)));
             }
-            write_all(out, pt);
+
+            write_all(out, dec->plaintext.bytes());
+
+            // Success is reported last, with the sender: each pinned signer
+            // that verified, or UNAUTHENTICATED.
+            std::cout << "Decrypted (" << (is_pqc ? "PQC/KEM" : "X25519") << ") -> " << out
+                      << " (" << dec->plaintext.size() << " bytes)\n";
+            if (!dec->sender.authenticated()) {
+                std::cout << "sender: UNAUTHENTICATED\n";
+            }
+            if (dec->sender.ed25519_pk) {
+                std::cout << "sender: Ed25519 key fingerprint " << key_fingerprint(*dec->sender.ed25519_pk)
+                          << " (pinned, signature verified)\n";
+            }
+            if (dec->sender.pqc && pqc_vptr != nullptr) {
+                std::cout << "sender: " << nocturne::pqc::sig_type_to_string(dec->sender.pqc->type)
+                          << " key fingerprint " << key_fingerprint(pqc_vptr->public_key)
+                          << " (pinned, signature verified)\n";
+            }
             return 0;
         }
 
@@ -1043,8 +1112,10 @@ int main(int argc, char** argv) {
             nocturne::Bytes test_aad = {0xAA, 0xBB, 0xCC, 0xDD};
             auto encrypted = cli_unwrap(nocturne::encrypt_packet(bob.pk, test_pt,
                 nocturne::EncryptOptions{.aad = test_aad}));
-            auto decrypted = cli_unwrap(nocturne::decrypt_packet(bob.pk, bob.sk.bytes(), encrypted));
-            if (decrypted == test_pt) {
+            // An unsigned packet: anonymous senders must be allowed explicitly.
+            auto decrypted = cli_unwrap(nocturne::decrypt_packet(bob.pk, bob.sk.bytes(), encrypted,
+                nocturne::DecryptOptions{.sender_policy = nocturne::SenderPolicy::AllowAnonymous}));
+            if (decrypted.plaintext.bytes() == test_pt) {
                 std::cout << "    ✓ X25519 packet encrypt/decrypt\n";
             } else {
                 throw std::runtime_error("encryption/decryption failed");
@@ -1285,14 +1356,15 @@ int main(int argc, char** argv) {
                          "    ML-KEM-1024 with --kem (post-quantum only in those two modes)\n";
             std::cout << "  - XChaCha20-Poly1305 AEAD, with the packet header as associated data\n";
             std::cout << "  - Signatures: Ed25519, and ML-DSA-87 or hybrid through --pqc-sig-type\n";
+            std::cout << "  - Sender authentication: decrypt requires a pinned signer\n"
+                         "    (--expect-signer / --expect-pqc-signer) unless\n"
+                         "    --allow-unauthenticated is given\n";
             std::cout << "  - Replay protection: opt-in (--replay-db), only for a pinned signer\n";
             std::cout << "  - Rotation floor: --min-rotation against a sender-chosen rotation_id\n";
             std::cout << "  - HSM: Ed25519 signing through PKCS#11; the PKCS11HSM class is tested with SoftHSM2 only, the CLI's hsm:// path is untested\n\n";
 
             std::cout << "What it does not do:\n";
             std::cout << "  - No independent security audit; research prototype\n";
-            std::cout << "  - Sender authentication is opt-in: without --expect-signer or\n"
-                         "    --expect-pqc-signer, decrypt checks no signature\n";
             std::cout << "  - Packets have no forward secrecy\n";
             std::cout << "  - The Double Ratchet is used only by dr-demo: keyed from an\n"
                          "    unauthenticated exchange and not reviewed\n";

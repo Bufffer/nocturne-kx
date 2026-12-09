@@ -93,19 +93,25 @@ grep -qi "not a TPM" usage.out || fail "usage must say --tpm-counter is a plain 
 grep -qi "simple DH-based mixing step" usage.out && fail "usage still describes --ratchet as a ratchet"
 pass "usage describes --ratchet and --tpm-counter as they are"
 
-# A replay DB is bound only to its MAC key (NKX-AUD-004), and without a
-# pinned signer decrypt checks no signature at all (NKX-AUD-006).
+# A replay DB is bound only to its MAC key (NKX-AUD-004), and decrypt needs
+# a pinned signer unless anonymous senders are allowed explicitly
+# (NKX-AUD-006).
 grep -qi "its own MAC key: a DB is bound only to its key" usage.out \
     || fail "usage must say every replay DB needs its own MAC key"
+grep -qi "The sender must be authenticated" usage.out \
+    || fail "usage must say decrypt requires an authenticated sender"
+grep -qF -- "--allow-unauthenticated accepts packets from anyone" usage.out \
+    || fail "usage must describe --allow-unauthenticated"
 grep -qi "no signature in the packet is" usage.out \
-    || fail "usage must say an unpinned decrypt checks no signature"
-pass "usage states the replay-DB key rule and the opt-in sender check"
+    && fail "usage still says an unpinned decrypt checks no signature"
+pass "usage states the replay-DB key rule and the sender rule"
 
 # audit-log prints a fixed summary; it must claim only what the code does
 # (NKX-AUD-019, NKX-AUD-027).
 "$BIN" audit-log >auditlog.out 2>&1 || { cat auditlog.out; fail "audit-log exit code"; }
 grep -q "XChaCha20-Poly1305" auditlog.out || fail "audit-log must name the AEAD the packets use"
-grep -qi "Sender authentication is opt-in" auditlog.out || fail "audit-log must say sender authentication is opt-in"
+grep -qi "decrypt requires a pinned signer" auditlog.out || fail "audit-log must say decrypt requires a pinned signer"
+grep -qi "Sender authentication is opt-in" auditlog.out && fail "audit-log still says sender authentication is opt-in"
 grep -qE "Key rotation enforcement|secure allocator|Double Ratchet scaffolding|ChaCha20-Poly1305 AEAD encryption" auditlog.out \
     && fail "audit-log still prints claims the code does not back"
 pass "audit-log prints only what the build does and does not do"
@@ -204,7 +210,8 @@ else
         || { echo "$regen_out" >&2; fail "a failed gen-receiver changed the key pair"; }
     "$BIN" encrypt --rx-pk locked/receiver_x25519_pk.bin --in msg.txt --out lk.bin >/dev/null
     "$BIN" decrypt --rx-pk locked/receiver_x25519_pk.bin --rx-sk locked/receiver_x25519_sk.bin \
-        --in lk.bin --out lk.txt >/dev/null || fail "the key pair left by a failed gen-receiver does not match"
+        --allow-unauthenticated --in lk.bin --out lk.txt >/dev/null 2>&1 \
+        || fail "the key pair left by a failed gen-receiver does not match"
     cmp -s msg.txt lk.txt || fail "locked-pair round trip mismatch"
     pass "a failed regeneration leaves the old key pair intact and matching"
 fi
@@ -212,7 +219,8 @@ fi
 # ---------------------------------------------------------------- basic round trip
 "$BIN" encrypt --rx-pk keys/receiver_x25519_pk.bin --aad "ctx" --in msg.txt --out c1.bin >/dev/null
 "$BIN" decrypt --rx-pk keys/receiver_x25519_pk.bin --rx-sk keys/receiver_x25519_sk.bin \
-    --in c1.bin --out p1.txt >/dev/null
+    --allow-unauthenticated --in c1.bin --out p1.txt >p1.out 2>p1.err \
+    || { cat p1.out p1.err >&2; fail "unsigned decrypt with --allow-unauthenticated"; }
 cmp -s msg.txt p1.txt || fail "unsigned round trip plaintext mismatch"
 pass "unsigned X25519 round trip"
 
@@ -238,8 +246,8 @@ pass "a refused --ratchet creates no output file and leaves an existing one unto
 "$BIN" --audit-log "$WORK/audit.jsonl" encrypt --rx-pk keys/receiver_x25519_pk.bin \
     --in msg.txt --out g1.bin >/dev/null || fail "global option before encrypt"
 "$BIN" --audit-log "$WORK/audit.jsonl" decrypt --rx-pk keys/receiver_x25519_pk.bin \
-    --rx-sk keys/receiver_x25519_sk.bin --in g1.bin --out g1.txt >/dev/null \
-    || fail "global option before decrypt"
+    --rx-sk keys/receiver_x25519_sk.bin --allow-unauthenticated --in g1.bin --out g1.txt \
+    >/dev/null 2>&1 || fail "global option before decrypt"
 cmp -s msg.txt g1.txt || fail "round trip with a leading global option: plaintext mismatch"
 "$BIN" --audit-log "$WORK/audit.jsonl" gen-signer gsig >/dev/null && [ -s gsig/sender_ed25519_sk.bin ] \
     || fail "global option before gen-signer"
@@ -418,15 +426,15 @@ for spec in "2:rotation_id" "40:nonce" "62:counter" "69:counter-msb" "10:eph_pk"
     off="${spec%%:*}"; name="${spec#*:}"
     cp c1.bin t.bin
     flip_byte t.bin "$off"
-    expect_fail "tampered $name is rejected" "auth|decrypt|fail" \
+    expect_fail "tampered $name is rejected" "AeadAuthFailed" \
         "$BIN" decrypt --rx-pk keys/receiver_x25519_pk.bin --rx-sk keys/receiver_x25519_sk.bin \
-        --in t.bin --out t.txt
+        --allow-unauthenticated --in t.bin --out t.txt
 done
 cp c1.bin t.bin
 flip_byte t.bin $(( $(stat -c%s c1.bin) - 1 ))
-expect_fail "tampered ciphertext tag is rejected" "auth|decrypt|fail" \
+expect_fail "tampered ciphertext tag is rejected" "AeadAuthFailed" \
     "$BIN" decrypt --rx-pk keys/receiver_x25519_pk.bin --rx-sk keys/receiver_x25519_sk.bin \
-    --in t.bin --out t.txt
+    --allow-unauthenticated --in t.bin --out t.txt
 [ ! -s t.txt ] || fail "plaintext written for a rejected packet"
 pass "no plaintext output on rejection"
 
@@ -436,29 +444,30 @@ pass "no plaintext output on rejection"
 # which silently lowered the --min-rotation floor (Review CLI-8).
 "$BIN" encrypt --rx-pk keys/receiver_x25519_pk.bin --rotation-id 7 --in msg.txt --out rot7.bin >/dev/null
 "$BIN" decrypt --rx-pk keys/receiver_x25519_pk.bin --rx-sk keys/receiver_x25519_sk.bin \
-    --min-rotation 7 --in rot7.bin --out rot7.txt >/dev/null || fail "--min-rotation 7 on a rotation-7 packet"
+    --allow-unauthenticated --min-rotation 7 --in rot7.bin --out rot7.txt >/dev/null 2>&1 \
+    || fail "--min-rotation 7 on a rotation-7 packet"
 expect_fail "a packet below --min-rotation is rejected" "RotationStale" \
     "$BIN" decrypt --rx-pk keys/receiver_x25519_pk.bin --rx-sk keys/receiver_x25519_sk.bin \
-    --min-rotation 8 --in rot7.bin --out t.txt
+    --allow-unauthenticated --min-rotation 8 --in rot7.bin --out t.txt
 for bad in 4294967301 4294967296 -1 7x abc; do
     expect_usage_error "--min-rotation $bad is refused" "invalid --min-rotation" \
         "$BIN" decrypt --rx-pk keys/receiver_x25519_pk.bin --rx-sk keys/receiver_x25519_sk.bin \
-        --min-rotation "$bad" --in rot7.bin --out t.txt
+        --allow-unauthenticated --min-rotation "$bad" --in rot7.bin --out t.txt
     expect_usage_error "--rotation-id $bad is refused" "invalid --rotation-id" \
         "$BIN" encrypt --rx-pk keys/receiver_x25519_pk.bin --rotation-id "$bad" --in msg.txt --out t.bin
 done
 
 # Wrong receiver key
 "$BIN" gen-receiver other >/dev/null
-expect_fail "wrong receiver key is rejected" "auth|decrypt|fail" \
+expect_fail "wrong receiver key is rejected" "AeadAuthFailed" \
     "$BIN" decrypt --rx-pk other/receiver_x25519_pk.bin --rx-sk other/receiver_x25519_sk.bin \
-    --in c1.bin --out t.txt
+    --allow-unauthenticated --in c1.bin --out t.txt
 
 # ---------------------------------------------------------------- signatures
 "$BIN" encrypt --rx-pk keys/receiver_x25519_pk.bin --sign-hsm-uri "file://$WORK/keys/sender_ed25519_sk.bin" \
     --in msg.txt --out s1.bin >/dev/null
 "$BIN" decrypt --rx-pk keys/receiver_x25519_pk.bin --rx-sk keys/receiver_x25519_sk.bin \
-    --expect-signer keys/sender_ed25519_pk.bin --in s1.bin --out ps1.txt >/dev/null
+    --expect-signer keys/sender_ed25519_pk.bin --in s1.bin --out ps1.txt >ps1.out
 cmp -s msg.txt ps1.txt || fail "signed round trip plaintext mismatch"
 pass "signed round trip"
 
@@ -468,6 +477,76 @@ expect_fail "unsigned packet rejected when a signer is pinned" "signature" \
 expect_fail "packet from a different signer is rejected" "signature" \
     "$BIN" decrypt --rx-pk keys/receiver_x25519_pk.bin --rx-sk keys/receiver_x25519_sk.bin \
     --expect-signer mallory/sender_ed25519_pk.bin --in s1.bin --out t.txt
+
+# ---------------------------------------------------------------- sender authentication (NKX-AUD-006)
+# decrypt requires a pinned signer by default. --allow-unauthenticated takes
+# packets from anyone, but still refuses a signature that does not verify, a
+# stripped one and one without a signer binding (NC-12).
+# fingerprint <file>: BLAKE2b-256 of a key file, as `b2sum -l 256` prints it.
+fingerprint() {
+    python3 -c 'import hashlib, sys; print(hashlib.blake2b(open(sys.argv[1], "rb").read(), digest_size=32).hexdigest())' "$1"
+}
+# edit_packet <in> <out> <python statements on bytearray d>
+edit_packet() {
+    python3 - "$1" "$2" "$3" <<'PY'
+import sys
+d = bytearray(open(sys.argv[1], "rb").read())
+exec(sys.argv[3])
+open(sys.argv[2], "wb").write(bytes(d))
+PY
+}
+dec_x25519() {   # dec_x25519 <args...>: decrypt with the main receiver keys
+    "$BIN" decrypt --rx-pk keys/receiver_x25519_pk.bin --rx-sk keys/receiver_x25519_sk.bin "$@"
+}
+
+[ "$(tail -n 1 ps1.out)" = "sender: Ed25519 key fingerprint $(fingerprint keys/sender_ed25519_pk.bin) (pinned, signature verified)" ] \
+    || { cat ps1.out >&2; fail "a pinned decrypt must end with the verified signer's fingerprint"; }
+grep -q "sender: UNAUTHENTICATED" ps1.out && fail "a pinned decrypt printed UNAUTHENTICATED"
+pass "a pinned decrypt reports the verified signer's fingerprint last"
+
+# No pin and no --allow-unauthenticated: a usage error before anything is
+# read, no output file, and an existing --out left as it was.
+rm -f nopin.txt
+expect_usage_error "decrypt without a pinned signer is refused" "requires an authenticated sender" \
+    dec_x25519 --in c1.bin --out nopin.txt
+[ ! -e nopin.txt ] || fail "a refused decrypt created its output file"
+printf 'old output\n' >keep.txt
+cp keep.txt keep.orig
+expect_usage_error "decrypt without a pinned signer is refused when --out exists" "requires an authenticated sender" \
+    dec_x25519 --in s1.bin --out keep.txt
+cmp -s keep.orig keep.txt || fail "a refused decrypt changed an existing output file"
+expect_usage_error "--allow-unauthenticated cannot be combined with a pin" "cannot be combined" \
+    dec_x25519 --allow-unauthenticated --expect-signer keys/sender_ed25519_pk.bin --in s1.bin --out keep.txt
+cmp -s keep.orig keep.txt || fail "a refused decrypt changed an existing output file"
+pass "without a pin decrypt is refused and writes nothing"
+
+# --allow-unauthenticated: warns on stderr, says UNAUTHENTICATED last, and
+# reports no identity even for a valid signature by an unpinned key.
+grep -qi "WARN: --allow-unauthenticated" p1.err || { cat p1.err >&2; fail "--allow-unauthenticated did not warn"; }
+[ "$(tail -n 1 p1.out)" = "sender: UNAUTHENTICATED" ] || { cat p1.out >&2; fail "anonymous decrypt must end with sender: UNAUTHENTICATED"; }
+dec_x25519 --allow-unauthenticated --in s1.bin --out anon_s1.txt >anon_s1.out 2>/dev/null \
+    || fail "--allow-unauthenticated must accept a valid signature by an unpinned key"
+cmp -s msg.txt anon_s1.txt || fail "anonymous decrypt of a signed packet: plaintext mismatch"
+[ "$(tail -n 1 anon_s1.out)" = "sender: UNAUTHENTICATED" ] || fail "an unpinned signer was reported as the sender"
+grep -q "fingerprint" anon_s1.out && fail "an unpinned signer's key was reported"
+pass "--allow-unauthenticated accepts anonymous packets and claims nothing about the sender"
+
+# Signature layout of s1.bin: the 64-byte Ed25519 signature ends the packet,
+# flag 0x01 in byte 1 announces it, flag 0x10 binds the signer (in the AEAD).
+edit_packet s1.bin s1_badsig.bin 'd[-10] ^= 0x01'
+edit_packet s1.bin s1_stripped.bin 'del d[-64:]; d[1] &= 0xFE'
+edit_packet c1.bin c1_added.bin 'd[1] |= 0x01; d += open("s1.bin", "rb").read()[-64:]'
+expect_fail "an invalid signature is refused with --allow-unauthenticated" "SignatureVerifyFailed" \
+    dec_x25519 --allow-unauthenticated --in s1_badsig.bin --out keep.txt
+expect_fail "a stripped signature is refused with --allow-unauthenticated" "SignatureMissing" \
+    dec_x25519 --allow-unauthenticated --in s1_stripped.bin --out keep.txt
+expect_fail "a signature without a signer binding is refused with --allow-unauthenticated" "SignerBindingMismatch" \
+    dec_x25519 --allow-unauthenticated --in c1_added.bin --out keep.txt
+expect_fail "a stripped signature is refused under the pin" "SignatureMissing" \
+    dec_x25519 --expect-signer keys/sender_ed25519_pk.bin --in s1_stripped.bin --out keep.txt
+cmp -s keep.orig keep.txt || fail "a rejected packet changed an existing output file"
+pass "invalid, stripped and unbound signatures are refused and leave --out untouched"
+
 
 # ---------------------------------------------------------------- FileHSM passphrase
 # The passphrase reaches FileHSM in-process, never through the environment
@@ -531,9 +610,9 @@ pass "replay DBs initialised explicitly"
 expect_fail "replay-db-init refuses to overwrite an existing DB" "already exists" \
     "$BIN" replay-db-init --replay-db rx.db --mac-key mac.key
 
-expect_fail "replay DB without a pinned signer fails closed" "ReplaySenderUnauthenticated|authenticated sender" \
+expect_usage_error "replay DB without a pinned signer is refused" "needs an authenticated sender" \
     "$BIN" decrypt --rx-pk keys/receiver_x25519_pk.bin --rx-sk keys/receiver_x25519_sk.bin \
-    --replay-db rx.db --mac-key mac.key --in c1.bin --out t.txt
+    --allow-unauthenticated --replay-db rx.db --mac-key mac.key --in c1.bin --out t.txt
 
 for i in 1 2 3; do
     "$BIN" encrypt --rx-pk keys/receiver_x25519_pk.bin \
@@ -603,7 +682,7 @@ head -c 1048560 /dev/zero >max.txt
 "$BIN" encrypt --rx-pk keys/receiver_x25519_pk.bin --in max.txt --out max.bin >/dev/null \
     || fail "the largest plaintext must encrypt"
 "$BIN" decrypt --rx-pk keys/receiver_x25519_pk.bin --rx-sk keys/receiver_x25519_sk.bin \
-    --in max.bin --out max.out >/dev/null || fail "the largest plaintext must decrypt"
+    --allow-unauthenticated --in max.bin --out max.out >/dev/null 2>&1 || fail "the largest plaintext must decrypt"
 cmp -s max.txt max.out || fail "largest plaintext round trip mismatch"
 pass "the largest plaintext (1 MiB - 16 B) round trips"
 head -c 1048561 /dev/zero >over.txt
@@ -612,10 +691,11 @@ expect_fail "plaintext one byte over the limit is refused" "exceeds the 1048560-
 head -c $((2 * 1024 * 1024 + 1)) /dev/zero >big.pkt
 expect_fail "packet file over 2 MiB is refused" "exceeds the 2097152-byte limit" \
     "$BIN" decrypt --rx-pk keys/receiver_x25519_pk.bin --rx-sk keys/receiver_x25519_sk.bin \
-    --in big.pkt --out t.txt
+    --allow-unauthenticated --in big.pkt --out t.txt
 head -c 8193 /dev/zero >big.key
 expect_fail "key file over 8 KiB is refused" "exceeds the 8192-byte limit" \
-    "$BIN" decrypt --rx-pk keys/receiver_x25519_pk.bin --rx-sk big.key --in c1.bin --out t.txt
+    "$BIN" decrypt --rx-pk keys/receiver_x25519_pk.bin --rx-sk big.key --allow-unauthenticated \
+    --in c1.bin --out t.txt
 
 # ---------------------------------------------------------------- post-quantum path
 if [ "$PQC" = "--pqc" ]; then
@@ -623,16 +703,16 @@ if [ "$PQC" = "--pqc" ]; then
     owner_only pq/receiver_hybrid_sk.bin || fail "hybrid secret key is readable by other users"
     "$BIN" encrypt --rx-pk pq/receiver_hybrid_pk.bin --kem hybrid --in msg.txt --out k1.bin >/dev/null
     "$BIN" decrypt --rx-pk pq/receiver_hybrid_pk.bin --rx-sk pq/receiver_hybrid_sk.bin \
-        --in k1.bin --out pk1.txt >/dev/null
+        --allow-unauthenticated --in k1.bin --out pk1.txt >/dev/null 2>&1
     cmp -s msg.txt pk1.txt || fail "hybrid KEM round trip mismatch"
     pass "hybrid X25519+ML-KEM-1024 round trip"
 
     for off in 2 62; do
         cp k1.bin t.bin
         flip_byte t.bin "$off"
-        expect_fail "hybrid packet header byte $off tamper rejected" "auth|decrypt|fail" \
+        expect_fail "hybrid packet header byte $off tamper rejected" "AeadAuthFailed" \
             "$BIN" decrypt --rx-pk pq/receiver_hybrid_pk.bin --rx-sk pq/receiver_hybrid_sk.bin \
-            --in t.bin --out t.txt
+            --allow-unauthenticated --in t.bin --out t.txt
     done
 
     # PQC signer: the public key is required and is bound into the packet.
@@ -645,9 +725,16 @@ if [ "$PQC" = "--pqc" ]; then
         --pqc-sig-type mldsa --in msg.txt --out ks1.bin >/dev/null
     "$BIN" decrypt --rx-pk pq/receiver_hybrid_pk.bin --rx-sk pq/receiver_hybrid_sk.bin \
         --expect-pqc-signer pqs/sender_mldsa87_pk.bin --pqc-sig-type mldsa \
-        --in ks1.bin --out pks1.txt >/dev/null
+        --in ks1.bin --out pks1.txt >pks1.out
     cmp -s msg.txt pks1.txt || fail "PQC-signed round trip mismatch"
+    [ "$(tail -n 1 pks1.out)" = "sender: ML-DSA-87 key fingerprint $(fingerprint pqs/sender_mldsa87_pk.bin) (pinned, signature verified)" ] \
+        || { cat pks1.out >&2; fail "a PQC-pinned decrypt must end with the verified signer's fingerprint"; }
     pass "hybrid KEM + ML-DSA-87 signed round trip"
+    # The packet carries only the ML-DSA key id, so without the pinned key
+    # the signature cannot be verified: refused, even anonymously.
+    expect_fail "a PQC signature without --expect-pqc-signer is refused" "SignatureUnverifiable" \
+        "$BIN" decrypt --rx-pk pq/receiver_hybrid_pk.bin --rx-sk pq/receiver_hybrid_sk.bin \
+        --allow-unauthenticated --in ks1.bin --out t.txt
     expect_fail "PQC packet rejected under another PQC signer" "signature|binding" \
         "$BIN" decrypt --rx-pk pq/receiver_hybrid_pk.bin --rx-sk pq/receiver_hybrid_sk.bin \
         --expect-pqc-signer pqm/sender_mldsa87_pk.bin --pqc-sig-type mldsa \
