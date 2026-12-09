@@ -859,11 +859,14 @@ enum class SessionFileStatus : std::uint8_t {
     /// truncation, trailing data, a malformed state header, or state flags
     /// that DoubleRatchet::deserialize_state() rejects). One that carries a
     /// DRS1 / DRS2 magic may still hold plaintext key material, and its
-    /// message says so and asks for its removal: an <id>.dr.tmp that an
-    /// interrupted save of an earlier version left behind is one.
+    /// message says so and asks for its removal: a torn <id>.dr.tmp that
+    /// an interrupted save of an earlier version left behind is one.
     Corrupt,
     /// A complete plaintext session file: DRS2, or DRS1 from v1.0.0-alpha.
-    /// Plaintext session files are no longer read.
+    /// Plaintext session files are no longer read. A complete <id>.dr.tmp
+    /// is one too: an earlier version's save wrote it whole, then its
+    /// rename failed or the process stopped before the rename. The message
+    /// asks for the removal of such a file.
     PlaintextRefused,
 };
 

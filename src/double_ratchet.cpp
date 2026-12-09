@@ -253,7 +253,7 @@ constexpr SessionFileRefusal kDrFileCorrupt{
 constexpr SessionFileRefusal kDrFileCorruptPlaintext{
     SessionFileStatus::Corrupt,
     "damaged or incomplete plaintext session file (a torn write, truncation, trailing data "
-    "or a malformed state header; an <id>.dr.tmp left by an interrupted save is one): it "
+    "or a malformed state header; a torn <id>.dr.tmp left by an interrupted save is one): it "
     "may still contain plaintext key material and was left unchanged. Remove it, and "
     "re-establish the session"};
 constexpr SessionFileRefusal kDrFilePlaintext{
@@ -261,7 +261,8 @@ constexpr SessionFileRefusal kDrFilePlaintext{
     "plaintext session file refused: plaintext session files are no longer read "
     "(NKX-AUD-010), and the file was left unchanged. An opt-in migration that seals a "
     "DRS2 file and keeps the original is planned with the sealed session store; until "
-    "then, re-establish the session. DRS1 files (v1.0.0-alpha) cannot be migrated"};
+    "then, re-establish the session. DRS1 files (v1.0.0-alpha) cannot be migrated. An "
+    "<id>.dr.tmp is what an interrupted save of an earlier version left behind: remove it"};
 
 }  // namespace
 
@@ -288,8 +289,9 @@ SessionFileRefusal RatchetSessionManager::inspect_session_file(
     const bool drs1 = std::memcmp(h.head.data(), "DRS1", 4) == 0;
     if (!drs1 && std::memcmp(h.head.data(), "DRS2", 4) != 0) return kDrFileForeign;
     // From here on the file carries a session-file magic: damaged, it may
-    // still hold plaintext key material (a torn write, or an <id>.dr.tmp
-    // that an interrupted save of an earlier version left behind).
+    // still hold plaintext key material (a torn write, or a torn
+    // <id>.dr.tmp that an interrupted save of an earlier version left
+    // behind; a complete one is a plaintext session file).
     if (size < h.head.size()) return kDrFileCorruptPlaintext;
     if (!f.read_at(4, h.head.data() + 4, 4)) return kDrFileUnreadable;
     const std::uint32_t n = dr::get_u32le(h.head.data() + 4);

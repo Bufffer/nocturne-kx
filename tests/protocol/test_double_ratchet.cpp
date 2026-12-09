@@ -1207,8 +1207,10 @@ TEST_CASE("DR: missing, foreign, corrupt and plaintext session files are told ap
         check("count-1001.dr", with_entries(dr::MAX_SKIPPED_KEYS + 1), SessionFileStatus::Corrupt);
         // An <id>.dr.tmp that an interrupted save left behind: torn, with
         // most of the plaintext state still in it.
-        check("00112233445566778899aabbccddeeff.dr.tmp", resized(legacy, len / 2),
-              SessionFileStatus::Corrupt);
+        const std::string tmp = "00112233445566778899aabbccddeeff.dr.tmp";
+        check(tmp, resized(legacy, len / 2), SessionFileStatus::Corrupt);
+        CHECK_THAT(std::string{RatchetSessionManager::inspect_session_file(dir.path / tmp).message},
+                   ContainsSubstring("Remove it"));
     }
     SECTION("flags") {
         // Exactly the flags that deserialize_state() accepts make a
@@ -1231,6 +1233,14 @@ TEST_CASE("DR: missing, foreign, corrupt and plaintext session files are told ap
         check("alpha.dr", bytes_of("DRS1\x03\x00\x00\x00" "abc"sv), SessionFileStatus::PlaintextRefused);
         // The most skipped message keys a state holds.
         check("count-1000.dr", with_entries(dr::MAX_SKIPPED_KEYS), SessionFileStatus::PlaintextRefused);
+        // A complete <id>.dr.tmp: an earlier version's save wrote it whole,
+        // then its rename failed or the process stopped before the rename.
+        // It holds the whole plaintext state, and its message says to
+        // remove it, as a torn one's does.
+        const std::string tmp = "00112233445566778899aabbccddeeff.dr.tmp";
+        check(tmp, legacy, SessionFileStatus::PlaintextRefused);
+        CHECK_THAT(std::string{RatchetSessionManager::inspect_session_file(dir.path / tmp).message},
+                   ContainsSubstring("<id>.dr.tmp") && ContainsSubstring("remove it"));
     }
 }
 
