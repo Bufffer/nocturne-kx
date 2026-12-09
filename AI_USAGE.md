@@ -26,8 +26,9 @@ Passing tests and AI reviews do not prove a security property. The documentation
 
 ## Attribution
 
-- Commits written with AI assistance end with a `Co-Authored-By: Claude ...` trailer that names the model. Up to commit `1b70c23`, 216 of 317 commits carry one; `git log -i --grep="Co-Authored-By: Claude" --oneline` lists them.
-- Git history and contributor information are never rewritten to hide AI involvement or authorship.
+- Through 2026-12-09, commits written with AI assistance ended with a `Co-Authored-By: Claude ...` trailer naming the model. Up to commit `1b70c23`, 216 of 317 commits carry one; `git log -i --grep="Co-Authored-By: Claude" --oneline` lists them.
+- From 2026-12-09 on, at the maintainer's direction, commits are authored under the maintainer's Git identity without AI trailers. This file is the project's disclosure of AI involvement; the trailer census above is not a complete inventory of AI-written code.
+- Published Git history is never rewritten, and existing trailers are never removed from it. One pre-publication cleanup happened on 2026-12-09: two local, never-pushed commits had their trailers removed at the maintainer's direction before their first push.
 
 ## Secrets
 
