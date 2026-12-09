@@ -725,7 +725,9 @@ void StagedFile::prepare_commit() {
     // file that is open at all, whatever the opener shares, so there the
     // target is held exclusively: the open fails while any program has the
     // file open for reading, writing or deleting, and no program can open it
-    // so until commit() releases it just before the rename.
+    // so until commit() releases it just before the rename. A handle open
+    // only for the file's attributes takes no part in sharing: it is not
+    // detected here, and it still stops the classic rename.
     const DWORD share = posix_rename_ ? FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE : 0;
     HANDLE      raw   = ::CreateFileW(target_.c_str(), DELETE | FILE_READ_ATTRIBUTES, share, nullptr,
                                       OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);

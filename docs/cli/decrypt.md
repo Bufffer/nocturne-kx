@@ -136,8 +136,9 @@ half-written and a failure leaves nothing usable:
    has POSIX semantics where the volume reports them (local NTFS on
    current Windows): a program that has the old `--out` open and shares
    delete does not stop it. On any other volume it is the classic rename,
-   which cannot replace a file that is open at all; step 2 refuses such
-   an `--out` for that reason.
+   which cannot replace a file that is open at all. Step 2 refuses an
+   `--out` that another program holds open to read, write or delete it,
+   but cannot see one held open only for its attributes (see below).
 
 `decrypt` refuses an `--out` that it could not write owner-only, or that
 the rename could not replace:
@@ -146,7 +147,7 @@ the rename could not replace:
 |---------|---------|------|
 | A directory, a device or anything else that is not a regular file: `/dev/null`, `/dev/stdout`, a FIFO or a socket, or the process' standard input, output or error, on POSIX (a symlink is followed for this check); `CON`, `NUL`, `COM1` and the other reserved names, or a stream (`file:stream`, also as `\\.\C:\dir\file:stream`), on Windows | before any file is read | 1 (usage error) |
 | On a file system that does not keep owner-only permissions: FAT and exFAT, a vfat or CIFS mount with a fixed mode, a share that does not keep the ACL | in step 1 | 2 |
-| Windows: a file with the read-only attribute, or one that another program holds open without letting it be deleted (`FILE_SHARE_DELETE`; files opened with `fopen`, for example); on a volume without POSIX rename semantics (FAT, exFAT, SMB shares), one that another program holds open at all | in step 2 | 2 |
+| Windows: a file with the read-only attribute, or one that another program holds open without letting it be deleted (`FILE_SHARE_DELETE`; files opened with `fopen`, for example); on a volume without POSIX rename semantics (FAT, exFAT, SMB shares), one that another program holds open to read, write or delete it, whatever it shares (not one held open only for its attributes, which step 2 cannot see; see below) | in step 2 | 2 |
 | POSIX: a directory that refuses new entries, or another user's file in a sticky directory such as `/tmp` that is not yours either | in step 2 | 2 |
 
 Any failure up to step 3 (a rejected packet, a full disk, a directory
@@ -187,9 +188,9 @@ system only: an SMB loopback share of a local NTFS volume
 reports no POSIX rename semantics, so `decrypt` takes the classic rename
 there. On it, a new `--out` and a replaced one ended up owner-only (the
 ACL was kept); a read-only `--out` and one that another program held
-open, whether or not it shared delete, were refused in step 2 with the
-counter not recorded; and an `--out` that another program held open only
-for its attributes was not refused and lost the message.
+open for reading, whether or not it shared delete, were refused in step 2
+with the counter not recorded; and an `--out` that another program held
+open only for its attributes was not refused and lost the message.
 
 Not tested: remote SMB servers, Samba and NAS devices (if one does not
 keep the owner-only ACL, step 1 refuses it), DFS namespaces, FAT and

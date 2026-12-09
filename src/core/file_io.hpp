@@ -137,9 +137,11 @@ class StagedFile {
     ///   - Windows: a target with the read-only attribute; on a volume with
     ///     POSIX rename semantics a target that a program holds open without
     ///     `FILE_SHARE_DELETE`, and on any other volume (FAT, exFAT, SMB
-    ///     shares) a target that a program holds open at all, whatever it
-    ///     shares. An existing target is then held open with DELETE access
-    ///     until commit(): sharing everything on a POSIX-rename volume, so no
+    ///     shares) a target that a program holds open to read, write or
+    ///     delete it, whatever it shares (a handle open only for the
+    ///     target's attributes is not detected; see What remains). An
+    ///     existing target is then held open with DELETE access until
+    ///     commit(): sharing everything on a POSIX-rename volume, so no
     ///     program can open it without `FILE_SHARE_DELETE` in between, and
     ///     exclusively on any other volume, so no program can open it to
     ///     read, write or delete it until commit() releases it just before

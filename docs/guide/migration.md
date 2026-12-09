@@ -112,8 +112,10 @@ everything else succeeded:
 - On Windows a read-only `--out`, or one that another program holds open
   without letting it be deleted, is refused (exit 2) before anything is
   recorded. On a volume without POSIX rename semantics (FAT, exFAT, SMB
-  shares) an `--out` that another program holds open is refused whatever
-  that program shares: close it and run the decrypt again.
+  shares) an `--out` that another program holds open to read, write or
+  delete it is refused, whatever that program shares: close it and run
+  the decrypt again. A program that holds it open only for its
+  attributes is not detected (see below).
 - A failed decrypt never leaves a partial file, and an existing `--out`
   stays exactly as it was. A script that only checks that `--out`
   exists is no longer misled by a stale file from an earlier run, but it

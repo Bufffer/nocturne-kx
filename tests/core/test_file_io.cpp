@@ -656,7 +656,8 @@ TEST_CASE("StagedFile without POSIX rename refuses a target that is open at all,
     }
 
     // Once the reader is gone, the target is held exclusively until the
-    // rename: nothing can open it, not even sharing everything.
+    // rename: no program can open it to read, write or delete it, not even
+    // sharing everything.
     staged.prepare_commit();
     {
         const ScopedHandle blocked{open_shared(target, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)};
