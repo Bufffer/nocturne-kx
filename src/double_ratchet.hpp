@@ -954,23 +954,25 @@ public:
     /// whoever may write the file's directory cannot point the inspector at
     /// another file, a device or a named pipe. On POSIX the path's own
     /// entry is examined first (lstat), and none of those is even opened;
-    /// the regular file is then opened with O_NOFOLLOW and must be the one
-    /// examined (device and inode), or it is Unreadable. On Windows the
-    /// entry itself is opened (FILE_FLAG_OPEN_REPARSE_POINT), with
-    /// SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS, so that should the path
-    /// name a named pipe, its server can neither impersonate nor identify
-    /// the caller. Links in the directories above the file are followed:
-    /// whoever may change those directories decides where the path leads.
-    /// The file is opened read-only with the OS's own calls (no stdio
-    /// buffer), through a handle that no child process inherits, and is
-    /// examined through that handle. Only header fields are read, each as
-    /// an exact byte range, into stack buffers that are wiped: the magic,
-    /// the length and, for DRS2, the state magic, flags and skipped-key
-    /// count. No byte of key material is read, and the file is never
-    /// modified, renamed or deleted. On Windows the handle shares only
-    /// reading, so the file cannot change while it is examined, and a file
-    /// that another handle holds open for writing is Unreadable. Failures
-    /// are reported in the result (Unreadable), not thrown.
+    /// the regular file is then opened with O_NOFOLLOW, and whatever
+    /// replaced it meanwhile is not examined either: Foreign if it is not a
+    /// regular file, Unreadable if it is another one (device and inode
+    /// differ). On Windows the entry itself is opened
+    /// (FILE_FLAG_OPEN_REPARSE_POINT), with SECURITY_SQOS_PRESENT |
+    /// SECURITY_ANONYMOUS, so that should the path name a named pipe, its
+    /// server can neither impersonate nor identify the caller. Links in the
+    /// directories above the file are followed: whoever may change those
+    /// directories decides where the path leads. The file is opened
+    /// read-only with the OS's own calls (no stdio buffer), through a
+    /// handle that no child process inherits, and is examined through that
+    /// handle. Only header fields are read, each as an exact byte range,
+    /// into stack buffers that are wiped: the magic, the length and, for
+    /// DRS2, the state magic, flags and skipped-key count. No byte of key
+    /// material is read, and the file is never modified, renamed or
+    /// deleted. On Windows the handle shares only reading, so the file
+    /// cannot change while it is examined, and a file that another handle
+    /// holds open for writing is Unreadable. Failures are reported in the
+    /// result (Unreadable), not thrown.
     /// Defined in src/double_ratchet.cpp, which a target that calls it
     /// compiles: the OS headers it needs stay out of this header.
     [[nodiscard]] static SessionFileRefusal inspect_session_file(const std::filesystem::path& file) noexcept;

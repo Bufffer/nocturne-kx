@@ -67,7 +67,7 @@ public:
         Regular,     ///< A regular file; size() holds its size.
         Missing,     ///< Nothing exists at the path.
         NotRegular,  ///< A link, directory, FIFO, device, socket, ...: not read.
-        Failed,      ///< It could not be opened or examined, or it was replaced meanwhile.
+        Failed,      ///< It could not be opened or examined, or another regular file replaced it meanwhile.
     };
 
     explicit DrInspectedFile(const std::filesystem::path& p) noexcept {
