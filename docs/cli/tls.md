@@ -72,7 +72,7 @@ are trusted.
 | `--port`               | yes      | Port to listen on. |
 | `--cert`               | yes      | Server cert PEM. |
 | `--key`                | yes      | Server key PEM. |
-| `--out`                | yes      | Where to write the received packet: a new owner-only file (mode 0600, or an owner-only ACL on Windows), flushed and then renamed over `--out`, so it is never seen half-written. A directory, a device or anything else that is not a regular file is refused before anything is received. |
+| `--out`                | yes      | Where to write the received packet: a new owner-only file (mode 0600, or an owner-only ACL on Windows), flushed and then renamed over `--out`, so it is never seen half-written. A directory, a device or anything else that is not a regular file is refused before anything is received. A file system that does not keep owner-only permissions (FAT, exFAT, a vfat or CIFS mount with a fixed mode) is refused when the packet is written, after it was received. |
 | `--bind`               | no       | Listen address. Default: every interface, IPv4 and IPv6 (`[::]` dual-stack; `0.0.0.0` where IPv6 is unavailable). A port already taken on `[::]` is an error, not a reason to listen on IPv4 alone. The startup line prints the address actually bound. |
 | `--ca`                 | no       | CA bundle to verify client certs against. |
 | `--require-client-cert`| no       | Demand a client cert. Pairs with `--ca`. |

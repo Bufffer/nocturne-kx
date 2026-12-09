@@ -116,44 +116,88 @@ half-written and a failure leaves nothing usable:
 1. The plaintext goes to a new file next to `--out`
    (`<out>.tmp-<random>`), created exclusively and owner-only: mode 0600
    on POSIX, an owner-only ACL on Windows. It never opens or follows an
-   existing file or symlink. The file is written, flushed to disk
-   (`fsync`) and closed, and each step is checked.
+   existing file or symlink. Before a byte is written, `decrypt` reads
+   the file's permissions back and refuses a file system that did not
+   keep them. The file is then written, flushed to disk (`fsync`) and
+   closed, and each step is checked.
 2. `decrypt` checks that the rename in step 4 can replace `--out` (see
-   the table below). On Windows an existing `--out` is then held open,
-   sharing everything, until step 4, so no other program can open it in a
-   way that would stop the rename.
+   the table below). On Windows an existing `--out` is then held open
+   until step 4. On a volume with POSIX rename semantics (local NTFS) it
+   is held sharing everything, so no other program can open it in a way
+   that would stop the rename. On any other volume (FAT, exFAT, SMB
+   shares) it is held exclusively, so no other program can open it to
+   read, write or delete it until just before the rename.
 3. With `--replay-db`, the packet's counter is recorded only now. The
    replay DB stays locked against other processes from the replay check
    to this point, so two processes cannot both accept one packet.
 4. The file is renamed over `--out`, and on POSIX the directory is synced.
    An existing file or symlink at `--out` is replaced, not written
    through, and keeps none of its old permissions. On Windows the rename
-   has POSIX semantics where the file system supports them (NTFS): a
-   program that has the old `--out` open and shares delete does not stop
-   it.
+   has POSIX semantics where the volume reports them (local NTFS on
+   current Windows): a program that has the old `--out` open and shares
+   delete does not stop it. On any other volume it is the classic rename,
+   which cannot replace a file that is open at all; step 2 refuses such
+   an `--out` for that reason.
 
-`decrypt` refuses an `--out` that the rename could not replace:
+`decrypt` refuses an `--out` that it could not write owner-only, or that
+the rename could not replace:
 
 | `--out` | Refused | Exit |
 |---------|---------|------|
-| A directory, a device or anything else that is not a regular file: `/dev/null`, `/dev/stdout`, a FIFO or a socket, or the process' standard input, output or error, on POSIX (a symlink is followed for this check); `CON`, `NUL`, `COM1` and the other reserved names, or a stream (`file:stream`), on Windows | before any file is read | 1 (usage error) |
-| Windows: a file with the read-only attribute, or one that another program holds open without letting it be deleted (`FILE_SHARE_DELETE`; files opened with `fopen`, for example) | in step 2 | 2 |
+| A directory, a device or anything else that is not a regular file: `/dev/null`, `/dev/stdout`, a FIFO or a socket, or the process' standard input, output or error, on POSIX (a symlink is followed for this check); `CON`, `NUL`, `COM1` and the other reserved names, or a stream (`file:stream`, also as `\\.\C:\dir\file:stream`), on Windows | before any file is read | 1 (usage error) |
+| On a file system that does not keep owner-only permissions: FAT and exFAT, a vfat or CIFS mount with a fixed mode, a share that does not keep the ACL | in step 1 | 2 |
+| Windows: a file with the read-only attribute, or one that another program holds open without letting it be deleted (`FILE_SHARE_DELETE`; files opened with `fopen`, for example); on a volume without POSIX rename semantics (FAT, exFAT, SMB shares), one that another program holds open at all | in step 2 | 2 |
 | POSIX: a directory that refuses new entries, or another user's file in a sticky directory such as `/tmp` that is not yours either | in step 2 | 2 |
 
 Any failure up to step 3 (a rejected packet, a full disk, a directory
-that refuses new files, an `--out` refused in step 2) exits non-zero,
-removes the temporary file, records no counter and leaves an existing
-`--out` exactly as it was, so the same packet can be decrypted again.
+that refuses new files, an `--out` refused in step 1 or 2) exits
+non-zero, removes the temporary file, records no counter and leaves an
+existing `--out` exactly as it was, so the same packet can be decrypted
+again.
 
-After step 3 only these can still stop the rename: another program
-changing `--out` or its directory in between (setting the read-only
-attribute, changing permissions, creating `--out` and holding it open,
-or, on a Windows file system without POSIX rename semantics such as FAT,
-exFAT or most network shares, opening `--out` at that instant); on
-Windows, a program running from `--out`, whose image cannot be replaced;
-or the process dying. That one message is then lost (its counter is used
-up, so it is never accepted again) and the temporary file may be left
-behind.
+After step 3 only these can still stop the rename:
+
+- another program changing `--out` or its directory in between: setting
+  the read-only attribute, changing permissions, or creating `--out` and
+  holding it open;
+- on Windows, a program running from `--out`, whose image cannot be
+  replaced;
+- on a Windows volume without POSIX rename semantics, a program that
+  opens `--out` in the instant between the end of the hold and the
+  rename, or that has `--out` open only to read its attributes (step 2
+  cannot see such a handle; seen over an SMB share);
+- on POSIX, a file or directory with the immutable or append-only flag
+  (`chflags uchg`, which the macOS Finder shows as Locked; `chattr +i` or
+  `+a` on Linux), or an `--out` that is a mount point (a single-file bind
+  mount, as in a container): step 2 does not check these;
+- the process dying.
+
+That one message is then lost (its counter is used up, so it is never
+accepted again) and the temporary file may be left behind.
+
+Whoever can write to the directory that holds `--out`, or to one of its
+parents, can redirect or replace the output, as with any program that
+writes a file: keep that directory out of other users' reach.
+
+### Network shares and other file systems
+
+Beyond local disks, these steps have been tested on one network file
+system only: an SMB loopback share of a local NTFS volume
+(`\\localhost\C$` on Windows 11), not a remote server. That share
+reports no POSIX rename semantics, so `decrypt` takes the classic rename
+there. On it, a new `--out` and a replaced one ended up owner-only (the
+ACL was kept); a read-only `--out` and one that another program held
+open, whether or not it shared delete, were refused in step 2 with the
+counter not recorded; and an `--out` that another program held open only
+for its attributes was not refused and lost the message.
+
+Not tested: remote SMB servers, Samba and NAS devices (if one does not
+keep the owner-only ACL, step 1 refuses it), DFS namespaces, FAT and
+exFAT (no ACL, so step 1 should refuse them), ReFS, Windows releases
+older than Windows 11, macOS, and whether the data and the rename on a
+server survive a power loss there. On POSIX, owner-only needs a file
+system that stores Unix permissions; an inheritable ACL that grants
+others access in spite of mode 0600 (macOS, NFSv4) is not detected.
 
 ## Examples
 

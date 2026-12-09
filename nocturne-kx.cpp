@@ -915,17 +915,19 @@ int main(int argc, char** argv) {
             }
 
             // Output (NC-10): stage the plaintext in a new owner-only file
-            // next to --out (written, flushed, closed), check that the
-            // rename can replace --out (on Windows an existing --out is held
-            // open from here on, so no program can lock it), record the
+            // next to --out (written, flushed, closed; refused where the
+            // file system does not keep owner-only permissions), check that
+            // the rename can replace --out (on Windows an existing --out is
+            // held open from here on, so no program can lock it), record the
             // replay counter only then, and rename the file over --out last.
             // The ReplayDB holds its inter-process lock all the while, so no
             // other process can accept this packet in between. A failure up
             // to the counter removes the staged file, records nothing and
             // leaves an existing --out as it was. After it, only a race
-            // (another program changing --out or its directory) or a crash
-            // can stop the rename; that one message is then lost (its
-            // counter is used up) and never replayed.
+            // (another program changing --out or its directory), a crash and
+            // the cases StagedFile::prepare_commit() lists under "What
+            // remains" can stop the rename; that one message is then lost
+            // (its counter is used up) and never replayed.
             nocturne::StagedFile staged{out, nocturne::FileAccess::OwnerOnly,
                                         nocturne::BytesView{dec->plaintext.data(), dec->plaintext.size()}};
             staged.prepare_commit();

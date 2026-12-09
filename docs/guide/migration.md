@@ -98,6 +98,11 @@ everything else succeeded:
 - The file is readable by its owner only. A consumer that runs as
   another user, or reads it through a group, needs it handed over
   explicitly (for example `chmod` or `chgrp` after a successful decrypt).
+- `--out` must be on a file system that keeps owner-only permissions.
+  FAT and exFAT, a vfat or CIFS mount with a fixed mode, and a share that
+  does not keep the ACL are refused (exit 2) before anything is written.
+  `tls-recv --out` and the secret keys of `gen-receiver` and
+  `gen-signer` are refused there the same way.
 - A symlink at `--out` is replaced by the new file, not followed.
 - `--out` must be a regular file or a new name. A directory, a device or
   a stream (`/dev/null`, `/dev/stdout` even when standard output is a
@@ -106,7 +111,9 @@ everything else succeeded:
   `--out /dev/stdout` must write it to a file and read that instead.
 - On Windows a read-only `--out`, or one that another program holds open
   without letting it be deleted, is refused (exit 2) before anything is
-  recorded.
+  recorded. On a volume without POSIX rename semantics (FAT, exFAT, SMB
+  shares) an `--out` that another program holds open is refused whatever
+  that program shares: close it and run the decrypt again.
 - A failed decrypt never leaves a partial file, and an existing `--out`
   stays exactly as it was. A script that only checks that `--out`
   exists is no longer misled by a stale file from an earlier run, but it
@@ -114,9 +121,17 @@ everything else succeeded:
 - With `--replay-db`, a decrypt that fails before the counter is
   recorded no longer uses up the packet: a rejected packet, an output that
   cannot be written or an `--out` that cannot be replaced. Run it again
-  with a usable `--out`. Only a race, a crash or, on Windows, a program
-  running from `--out` can still lose that one message between recording
-  the counter and the rename; see [`decrypt`](../cli/decrypt#output).
+  with a usable `--out`. Between recording the counter and the rename,
+  only a race, a crash and the cases that
+  [`decrypt`](../cli/decrypt#output) lists can still lose that one
+  message: on Windows a program running from `--out`, and on a volume
+  without POSIX rename semantics a program that has `--out` open only
+  for its attributes or opens it at that instant; on POSIX an immutable
+  or append-only file or directory, or an `--out` that is a mount point.
+- Network shares: the only one this was tested on is an SMB loopback
+  share of a local NTFS volume on Windows 11. Remote SMB servers, Samba
+  and NAS devices, DFS, FAT and exFAT were not tested; see
+  [`decrypt`](../cli/decrypt#network-shares-and-other-file-systems).
 
 ## Library: `decrypt_packet` / `decrypt_packet_kem`
 

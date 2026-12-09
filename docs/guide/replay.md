@@ -88,9 +88,10 @@ renamed over `--out` (NC-10). A decrypt that fails before the commit
 records nothing and leaves the packet acceptable, and the DB stays
 locked against other processes from the check to the commit, so two
 processes cannot both accept one packet. After the commit only a race, a
-crash or, on Windows, a program running from `--out` can stop the rename
-(see [`decrypt`](../cli/decrypt#output)); that one message is then lost:
-it is never accepted again. Counters are scoped per (receiver, signer,
+crash and the few cases that [`decrypt`](../cli/decrypt#output) lists
+(such as a program running from `--out` on Windows, or an immutable file
+on POSIX) can stop the rename; that one message is then lost: it is
+never accepted again. Counters are scoped per (receiver, signer,
 session id).
 
 **Signer binding.** A signed packet carries its signer's identity (the

@@ -148,8 +148,22 @@ written the same way.
 - `decrypt` refuses, before it records the replay counter, an `--out`
   that it can tell the rename could not replace. After that point a
   crash, a race (another program changing `--out` or its directory in
-  between) or, on Windows, a program running from `--out` loses that one
-  message (it is never replayed) and can leave the temporary file.
+  between) and the few cases that [`decrypt`](../cli/decrypt#output)
+  lists (on Windows a program running from `--out`, or one holding it
+  open only for its attributes on a volume without POSIX rename, such as
+  an SMB share; on POSIX an immutable or append-only file, or a mount
+  point) lose that one message (it is never replayed) and can leave the
+  temporary file.
+- Owner-only needs a file system that keeps permissions. Owner-only
+  files are refused where the permissions read back are not owner-only
+  (FAT, exFAT, a vfat or CIFS mount with a fixed mode, a share that drops
+  the ACL), but on POSIX an inheritable ACL that grants others access in
+  spite of mode 0600 (macOS, NFSv4) is not detected. Of network shares,
+  only an SMB loopback share on Windows 11 was tested.
+- Whoever can write to the directory that holds an output file, or to
+  one of its parents, can redirect or replace that file, as with any
+  program that writes one. Keep those directories out of other users'
+  reach.
 - Replay MAC key files are read without a permission check (planned:
   P2.1-04).
 - Anyone who can open a replay DB's lock file can hold it and stall the
