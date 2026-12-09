@@ -219,9 +219,12 @@ struct DecryptOptions {
     /// Optional on-disk counter tracker. When set, packets with a
     /// counter ≤ the stored value are rejected as replays. Requires a
     /// pinned sender (@c expected_signer_ed25519_pk and/or
-    /// @c pqc_verifier); otherwise decryption fails closed with
-    /// @c ErrorCode::ReplaySenderUnauthenticated before the packet is
-    /// parsed. Counters are scoped
+    /// @c pqc_verifier); otherwise decryption fails closed before the
+    /// packet is parsed. The sender policy is checked first: under the
+    /// default @c SenderPolicy::RequirePinned a missing pin gives
+    /// @c ErrorCode::SenderPolicyInvalid, so
+    /// @c ErrorCode::ReplaySenderUnauthenticated is what a replay_db under
+    /// @c SenderPolicy::AllowAnonymous gives. Counters are scoped
     /// per (receiver, signer binding, session_id) and are advanced only
     /// after the sender is authenticated and the AEAD tag verifies (and,
     /// with @c ReplayCommit::Deferred, only by @ref ReplayState::commit()).

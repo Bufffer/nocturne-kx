@@ -136,7 +136,7 @@ the integer is carried in `nocturne::Error` for library callers.
 | 403 | `KemSizeMismatch` | Key or ciphertext size does not match the KEM mode. |
 | 404 | `KemTypeUnknown` | KEM type not compiled into this build. |
 | 500 | `ReplayDetected` | The counter is not above the last one accepted for this signer. |
-| 505 | `ReplaySenderUnauthenticated` | Library only: `DecryptOptions::replay_db` without a pinned signer. The CLI refuses `--replay-db` with `--allow-unauthenticated` as a usage error (exit 1). |
+| 505 | `ReplaySenderUnauthenticated` | Library only: `DecryptOptions::replay_db` without a pinned signer under `SenderPolicy::AllowAnonymous` (the default policy reports `SenderPolicyInvalid` first). The CLI refuses `--replay-db` with `--allow-unauthenticated` as a usage error (exit 1). |
 | 600 | `RotationStale` | `rotation_id` below `--min-rotation`. |
 | 901 | `HsmUnhealthy` | The signer reports itself unhealthy. |
 | 902 | `HsmKeyNotFound` | The signer has no public key to bind into the packet. |

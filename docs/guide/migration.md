@@ -128,8 +128,10 @@ everything else succeeded:
   `ErrorCode::SenderPolicyInvalid` (306) before the packet is parsed.
   `SenderPolicy::AllowAnonymous` accepts anonymous senders and cannot be
   combined with a pin.
-- `replay_db` without a pin is refused with `ReplaySenderUnauthenticated`
-  before the packet is parsed.
+- `replay_db` without a pin is refused before the packet is parsed. The
+  sender policy is checked first, so under the default policy that is
+  `SenderPolicyInvalid`; `ReplaySenderUnauthenticated` is what
+  `AllowAnonymous` with a `replay_db` gives.
 - A PQC signature without `pqc_verifier` gives
   `ErrorCode::SignatureUnverifiable` (307).
 - Both functions return `Result<DecryptedPacket>` instead of
