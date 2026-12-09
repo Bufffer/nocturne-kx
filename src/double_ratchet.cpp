@@ -35,18 +35,39 @@
 namespace nocturne {
 namespace {
 
+#if !defined(_WIN32)
+/// Whether open() with O_NOFOLLOW failed with @p err because the path names
+/// a symbolic link: ELOOP on Linux and macOS, EMLINK on FreeBSD, EFTYPE on
+/// NetBSD.
+bool is_symlink_refusal(int err) noexcept {
+#  if defined(EFTYPE)
+    if (err == EFTYPE) return true;
+#  endif
+    return err == ELOOP || err == EMLINK;
+}
+#endif
+
 /// A session file opened read-only for inspection with the OS's own calls,
 /// as file_io.cpp opens key files: no stdio buffer sits in between, so the
 /// bytes read reach only the caller's buffer (NKX-AUD-017), and no child
-/// process inherits the handle. It is opened first and then examined, so
-/// the type, the size and the bytes read all belong to the one file opened.
+/// process inherits the handle. Only a regular file is read, and a link at
+/// the path is never followed, so whoever may write the directory cannot
+/// point the inspector at another file, a device or a named pipe:
+///   - POSIX: lstat() examines the path's own entry first, and a symbolic
+///     link, directory, FIFO, socket or device is refused without being
+///     opened. The regular file is then opened with O_NOFOLLOW, and fstat()
+///     must find the very file (device and inode) that lstat() saw.
+///   - Windows: FILE_FLAG_OPEN_REPARSE_POINT opens a symbolic link,
+///     junction or other reparse point at the path itself, never its
+///     target, and it is refused, as is anything but a disk file.
+/// The type, the size and the bytes read all belong to the one file opened.
 class DrInspectedFile {
 public:
     enum class Kind : std::uint8_t {
         Regular,     ///< A regular file; size() holds its size.
         Missing,     ///< Nothing exists at the path.
-        NotRegular,  ///< A directory, FIFO, device, socket, ...
-        Failed,      ///< It could not be opened or examined.
+        NotRegular,  ///< A link, directory, FIFO, device, socket, ...: not read.
+        Failed,      ///< It could not be opened or examined, or it was replaced meanwhile.
     };
 
     explicit DrInspectedFile(const std::filesystem::path& p) noexcept {
@@ -54,40 +75,78 @@ public:
         // FILE_SHARE_READ alone: while the handle is open nobody can write,
         // truncate, rename or delete the file, so its size and its bytes
         // agree. FILE_FLAG_BACKUP_SEMANTICS opens a directory too, so that
-        // a directory is told apart from an unreadable file. No security
+        // a directory is told apart from an unreadable file.
+        // FILE_FLAG_OPEN_REPARSE_POINT: a reparse point at the path is
+        // opened itself, never followed, so the open cannot reach a named
+        // pipe (whose server would see this process connect), a device, or
+        // a UNC path (an SMB connection that authenticates as this user).
+        // SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS: should the path still
+        // name a named pipe (given as \\.\pipe\..., or reached through a
+        // reparse point in a parent directory, which is followed), its
+        // server gets an anonymous token and can neither impersonate nor
+        // identify this process. SECURITY_IDENTIFICATION would hand it an
+        // identification token, with this user's SID, at once. No security
         // attributes: the handle is not inherited by child processes.
         handle_ = ::CreateFileW(p.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-                                FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+                                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT |
+                                    SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS,
+                                nullptr);
         if (handle_ == INVALID_HANDLE_VALUE) {
             const DWORD err = ::GetLastError();
             kind_ = err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND ? Kind::Missing
                                                                                 : Kind::Failed;
             return;
         }
-        if (::GetFileType(handle_) != FILE_TYPE_DISK) {
+        if (::GetFileType(handle_) != FILE_TYPE_DISK) {  // a named pipe, a character device, ...
+            kind_ = Kind::NotRegular;
+            return;
+        }
+        // A directory, or a reparse point: a symbolic link, a junction, an
+        // AF_UNIX socket, ...
+        FILE_ATTRIBUTE_TAG_INFO tag{};
+        if (!::GetFileInformationByHandleEx(handle_, FileAttributeTagInfo, &tag, sizeof tag)) return;
+        if ((tag.FileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0) {
             kind_ = Kind::NotRegular;
             return;
         }
         FILE_STANDARD_INFO info{};
         if (!::GetFileInformationByHandleEx(handle_, FileStandardInfo, &info, sizeof info)) return;
-        if (info.Directory) {
-            kind_ = Kind::NotRegular;
-            return;
-        }
         if (info.EndOfFile.QuadPart < 0) return;
         size_ = static_cast<std::uint64_t>(info.EndOfFile.QuadPart);
 #else
-        // O_NONBLOCK: a FIFO in the file's place opens at once instead of
-        // waiting for a writer; reads of a regular file are unaffected.
+        // The path's own entry, without following a symbolic link there and
+        // without opening anything. Whatever is not a regular file is
+        // refused here, so opening it cannot have any effect: a device
+        // driver's open routine (a watchdog armed, a tape rewound, a modem
+        // line raised), or a writer waiting on a FIFO released.
+        struct stat entry{};
+        if (::lstat(p.c_str(), &entry) != 0) {
+            const int err = errno;
+            kind_ = err == ENOENT || err == ENOTDIR ? Kind::Missing : Kind::Failed;
+            return;
+        }
+        if (!S_ISREG(entry.st_mode)) {
+            kind_ = Kind::NotRegular;
+            return;
+        }
+        // Then that regular file, which may have been replaced since.
+        // O_NOFOLLOW: a symbolic link swapped in is not followed.
+        // O_NONBLOCK: a FIFO swapped in opens at once instead of waiting
+        // for a writer; reads of a regular file are unaffected. O_NOCTTY: a
+        // terminal never becomes the controlling terminal. A device can be
+        // swapped in only as a hard link, which needs a device node on the
+        // same file system that the writer may link to
+        // (fs.protected_hardlinks forbids that for a node the writer does
+        // not own). Whatever was swapped in is refused below.
         do {
-            fd_ = ::open(p.c_str(), O_RDONLY | O_CLOEXEC | O_NOCTTY | O_NONBLOCK);
+            fd_ = ::open(p.c_str(), O_RDONLY | O_CLOEXEC | O_NOCTTY | O_NONBLOCK | O_NOFOLLOW);
         } while (fd_ < 0 && errno == EINTR);
         if (fd_ < 0) {
             const int err = errno;
             // ENXIO: a socket, or a device with nothing behind it.
-            kind_ = err == ENOENT || err == ENOTDIR ? Kind::Missing
-                  : err == ENXIO                    ? Kind::NotRegular
-                                                    : Kind::Failed;
+            kind_ = err == ENOENT || err == ENOTDIR          ? Kind::Missing
+                  : is_symlink_refusal(err) || err == ENXIO ? Kind::NotRegular
+                                                            : Kind::Failed;
             return;
         }
         struct stat st{};
@@ -96,6 +155,9 @@ public:
             kind_ = Kind::NotRegular;
             return;
         }
+        // Another regular file swapped in since the lstat() is not examined
+        // either.
+        if (st.st_dev != entry.st_dev || st.st_ino != entry.st_ino) return;
         if (st.st_size < 0) return;
         size_ = static_cast<std::uint64_t>(st.st_size);
 #endif
@@ -176,7 +238,12 @@ struct DrSessionFileHeader {
 constexpr SessionFileRefusal kDrFileMissing{
     SessionFileStatus::Missing, "no session file at this path"};
 constexpr SessionFileRefusal kDrFileUnreadable{
-    SessionFileStatus::Unreadable, "the session file could not be opened or read"};
+    SessionFileStatus::Unreadable,
+    "the session file could not be opened or read, or it was replaced while it was examined"};
+constexpr SessionFileRefusal kDrFileNotRegular{
+    SessionFileStatus::Foreign,
+    "not a regular file: a symbolic link (never followed), a directory, FIFO, socket or device, "
+    "or on Windows a junction or other reparse point. Nothing was read from it"};
 constexpr SessionFileRefusal kDrFileForeign{
     SessionFileStatus::Foreign, "not a Nocturne-KX session file"};
 constexpr SessionFileRefusal kDrFileCorrupt{
@@ -200,13 +267,14 @@ constexpr SessionFileRefusal kDrFilePlaintext{
 
 SessionFileRefusal RatchetSessionManager::inspect_session_file(
     const std::filesystem::path& file) noexcept {
-    // Open first, then classify from the open handle: no separate lookup of
-    // the path can let another file be swapped in between.
+    // Classify from the open handle (on POSIX once lstat() has refused
+    // anything but a regular file): the type, the size and the bytes all
+    // come from the one file opened.
     const DrInspectedFile f{file};
     switch (f.kind()) {
     case DrInspectedFile::Kind::Missing: return kDrFileMissing;
     case DrInspectedFile::Kind::Failed: return kDrFileUnreadable;
-    case DrInspectedFile::Kind::NotRegular: return kDrFileForeign;
+    case DrInspectedFile::Kind::NotRegular: return kDrFileNotRegular;
     case DrInspectedFile::Kind::Regular: break;
     }
     const std::uint64_t size = f.size();

@@ -842,14 +842,17 @@ inline std::optional<DoubleRatchet> DoubleRatchet::deserialize_state(const std::
 /// replaced returned the same nullopt for a missing, a foreign and a
 /// corrupt file.
 enum class SessionFileStatus : std::uint8_t {
-    /// Nothing exists at the path.
+    /// Nothing exists at the path. A dangling symbolic link is something:
+    /// Foreign.
     Missing,
     /// Something exists but could not be opened or read: permissions, a
-    /// sharing violation on Windows, an I/O error, or a file that shrank
-    /// while it was read.
+    /// sharing violation on Windows, an I/O error, or a file that was
+    /// replaced or shrank while it was examined.
     Unreadable,
-    /// Not a session file: not a regular file (a directory, FIFO, device or
-    /// socket), or its first four bytes are not a session-file magic.
+    /// Not a session file: not a regular file (a symbolic link, which is
+    /// never followed, a directory, FIFO, device or socket, or on Windows a
+    /// junction or any other reparse point; nothing is read from it), or
+    /// its first four bytes are not a session-file magic.
     Foreign,
     /// A damaged or incomplete session file: too short to hold a magic, or
     /// a DRS1 / DRS2 header that does not match the file (a torn write,
@@ -942,17 +945,29 @@ public:
     /// loaded: it never loads or restores a session (NKX-AUD-010). Plaintext
     /// session files (DRS2, and DRS1 from v1.0.0-alpha) are refused with
     /// SessionFileStatus::PlaintextRefused, whose message names the planned
-    /// migration. The file is opened read-only with the OS's own calls (no
-    /// stdio buffer), through a handle that no child process inherits, and
-    /// is then examined through that handle: a symbolic link is followed,
-    /// and anything but a regular file is Foreign. Only header fields are
-    /// read, each as an exact byte range, into stack buffers that are
-    /// wiped: the magic, the length and, for DRS2, the state magic, flags
-    /// and skipped-key count. No byte of key material is read, and the file
-    /// is never modified, renamed or deleted. On Windows the handle shares
-    /// only reading, so the file cannot change while it is examined, and a
-    /// file that another handle holds open for writing is Unreadable.
-    /// Failures are reported in the result (Unreadable), not thrown.
+    /// migration. Only a regular file is read, and a link at @p file is
+    /// never followed: a symbolic link, a directory, FIFO, socket or device,
+    /// and on Windows a junction or any other reparse point, is Foreign, so
+    /// whoever may write the file's directory cannot point the inspector at
+    /// another file, a device or a named pipe. On POSIX the path's own
+    /// entry is examined first (lstat), and none of those is even opened;
+    /// the regular file is then opened with O_NOFOLLOW and must be the one
+    /// examined (device and inode), or it is Unreadable. On Windows the
+    /// entry itself is opened (FILE_FLAG_OPEN_REPARSE_POINT), with
+    /// SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS, so that should the path
+    /// name a named pipe, its server can neither impersonate nor identify
+    /// the caller. Links in the directories above the file are followed:
+    /// whoever may change those directories decides where the path leads.
+    /// The file is opened read-only with the OS's own calls (no stdio
+    /// buffer), through a handle that no child process inherits, and is
+    /// examined through that handle. Only header fields are read, each as
+    /// an exact byte range, into stack buffers that are wiped: the magic,
+    /// the length and, for DRS2, the state magic, flags and skipped-key
+    /// count. No byte of key material is read, and the file is never
+    /// modified, renamed or deleted. On Windows the handle shares only
+    /// reading, so the file cannot change while it is examined, and a file
+    /// that another handle holds open for writing is Unreadable. Failures
+    /// are reported in the result (Unreadable), not thrown.
     /// Defined in src/double_ratchet.cpp, which a target that calls it
     /// compiles: the OS headers it needs stay out of this header.
     [[nodiscard]] static SessionFileRefusal inspect_session_file(const std::filesystem::path& file) noexcept;

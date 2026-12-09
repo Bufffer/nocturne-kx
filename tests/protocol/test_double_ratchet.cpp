@@ -37,9 +37,14 @@
 #    define NOMINMAX
 #  endif
 #  include <windows.h>
+#  include <winioctl.h>
 #else
+#  include <cerrno>
 #  include <sys/stat.h>
 #  include <unistd.h>
+#  if defined(__linux__)
+#    include <sys/inotify.h>
+#  endif
 #endif
 
 using nocturne::DoubleRatchet;
@@ -900,6 +905,140 @@ bool unchanged(const std::filesystem::path& p, const nocturne::SecretBytes& expe
 static_assert(nocturne::SessionFileRefusal{}.status == SessionFileStatus::Unreadable);
 static_assert(nocturne::SessionFileRefusal{}.message.empty());
 
+/// Whether @p p is refused as Foreign for not being a regular file, which
+/// the inspector neither follows nor reads.
+bool refused_as_not_regular(const std::filesystem::path& p) {
+    const nocturne::SessionFileRefusal refusal = RatchetSessionManager::inspect_session_file(p);
+    UNSCOPED_INFO(p.filename().string() << ": status " << static_cast<int>(refusal.status) << ", \""
+                                        << refusal.message << '"');
+    return refusal.status == SessionFileStatus::Foreign &&
+           refusal.message.find("not a regular file") != std::string_view::npos;
+}
+
+#if defined(_WIN32)
+/// A junction at @p link that leads to @p target: a mount-point reparse
+/// point, which anyone who may create a directory can set, no privilege
+/// needed. Removed, never followed, when it goes out of scope.
+class Junction {
+public:
+    Junction(std::filesystem::path link, const std::filesystem::path& target) : path_(std::move(link)) {
+        std::filesystem::create_directory(path_);
+        // REPARSE_DATA_BUFFER's mount-point form (ntifs.h, which user-mode
+        // headers lack): tag | u16 data length | u16 reserved | u16 offset
+        // and length of the substitute name, then of the print name | both
+        // names, each ending in a NUL.
+        const std::wstring print = std::filesystem::absolute(target).wstring();
+        const std::wstring subst = L"\\??\\" + print;
+        const std::size_t subst_bytes = subst.size() * sizeof(wchar_t);
+        const std::size_t print_bytes = print.size() * sizeof(wchar_t);
+        const std::size_t names = subst_bytes + sizeof(wchar_t) + print_bytes + sizeof(wchar_t);
+        std::vector<std::uint8_t> buf(16 + names);
+        const auto put16 = [&buf](std::size_t at, std::size_t v) {
+            const auto w = static_cast<WORD>(v);
+            std::memcpy(buf.data() + at, &w, sizeof w);
+        };
+        const DWORD tag = IO_REPARSE_TAG_MOUNT_POINT;
+        std::memcpy(buf.data(), &tag, sizeof tag);
+        put16(4, 8 + names);
+        put16(8, 0);
+        put16(10, subst_bytes);
+        put16(12, subst_bytes + sizeof(wchar_t));
+        put16(14, print_bytes);
+        std::memcpy(buf.data() + 16, subst.c_str(), subst_bytes + sizeof(wchar_t));
+        std::memcpy(buf.data() + 16 + subst_bytes + sizeof(wchar_t), print.c_str(), print_bytes + sizeof(wchar_t));
+        const HANDLE dir = ::CreateFileW(path_.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
+                                         FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        REQUIRE(dir != INVALID_HANDLE_VALUE);
+        DWORD unused = 0;
+        const BOOL set = ::DeviceIoControl(dir, FSCTL_SET_REPARSE_POINT, buf.data(),
+                                           static_cast<DWORD>(buf.size()), nullptr, 0, &unused, nullptr);
+        ::CloseHandle(dir);
+        REQUIRE(set);
+    }
+    ~Junction() { ::RemoveDirectoryW(path_.c_str()); }
+    Junction(const Junction&) = delete;
+    Junction& operator=(const Junction&) = delete;
+
+    [[nodiscard]] const std::filesystem::path& path() const noexcept { return path_; }
+
+private:
+    std::filesystem::path path_;
+};
+
+/// A file symbolic link at @p link to @p target, removed, never followed,
+/// when it goes out of scope. error() is ERROR_PRIVILEGE_NOT_HELD where
+/// this process may not create one: without SeCreateSymbolicLinkPrivilege
+/// that takes Developer Mode.
+class Symlink {
+public:
+    Symlink(std::filesystem::path link, const std::wstring& target) : path_(std::move(link)) {
+        // Windows before 10 1703 rejects the flag as an invalid parameter.
+        for (const DWORD flags : {DWORD{SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE}, DWORD{0}}) {
+            if (::CreateSymbolicLinkW(path_.c_str(), target.c_str(), flags)) {
+                error_ = ERROR_SUCCESS;
+                return;
+            }
+            error_ = ::GetLastError();
+            if (error_ != ERROR_INVALID_PARAMETER) return;
+        }
+    }
+    ~Symlink() {
+        if (error_ == ERROR_SUCCESS) ::DeleteFileW(path_.c_str());
+    }
+    Symlink(const Symlink&) = delete;
+    Symlink& operator=(const Symlink&) = delete;
+
+    [[nodiscard]] const std::filesystem::path& path() const noexcept { return path_; }
+    [[nodiscard]] DWORD error() const noexcept { return error_; }
+
+private:
+    std::filesystem::path path_;
+    DWORD error_ = ERROR_SUCCESS;
+};
+
+/// A named-pipe server waiting for its first client, to tell whether
+/// anything connected.
+class PipeServer {
+public:
+    explicit PipeServer(std::wstring name) : name_(std::move(name)) {
+        pipe_ = ::CreateNamedPipeW(name_.c_str(),
+                                   PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                                   PIPE_TYPE_BYTE | PIPE_REJECT_REMOTE_CLIENTS, 1, 0, 0, 0, nullptr);
+        connect_.hEvent = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (pipe_ != INVALID_HANDLE_VALUE && connect_.hEvent != nullptr) {
+            waiting_ = !::ConnectNamedPipe(pipe_, &connect_) && ::GetLastError() == ERROR_IO_PENDING;
+        }
+    }
+    ~PipeServer() {
+        if (waiting_) {
+            // The pending connect writes to connect_ until it completes.
+            ::CancelIoEx(pipe_, &connect_);
+            DWORD unused = 0;
+            ::GetOverlappedResult(pipe_, &connect_, &unused, TRUE);
+        }
+        if (pipe_ != INVALID_HANDLE_VALUE) ::CloseHandle(pipe_);
+        if (connect_.hEvent != nullptr) ::CloseHandle(connect_.hEvent);
+    }
+    PipeServer(const PipeServer&) = delete;
+    PipeServer& operator=(const PipeServer&) = delete;
+
+    [[nodiscard]] const std::wstring& name() const noexcept { return name_; }
+    /// Whether the server is waiting for a client: false when it could not
+    /// be set up.
+    [[nodiscard]] bool waiting() const noexcept { return waiting_; }
+    /// Whether a client has connected, if only for a moment.
+    [[nodiscard]] bool client_connected() const noexcept {
+        return ::WaitForSingleObject(connect_.hEvent, 0) == WAIT_OBJECT_0;
+    }
+
+private:
+    std::wstring name_;
+    HANDLE pipe_ = INVALID_HANDLE_VALUE;
+    OVERLAPPED connect_{};
+    bool waiting_ = false;
+};
+#endif
+
 }  // namespace
 
 TEST_CASE("DR: a storage path without a storage-key provider is refused", "[dr][security][storage]") {
@@ -1125,3 +1264,137 @@ TEST_CASE("DR: a session file that cannot be opened is reported unreadable", "[d
     CHECK(refusal.status == SessionFileStatus::Unreadable);
     CHECK(unchanged(file, legacy, mtime));
 }
+
+TEST_CASE("DR: a link or special file at the session-file path is Foreign and never followed",
+          "[dr][security][storage]") {
+    // Whoever may write the directory can put a link or a special file
+    // where a session file is looked for. Followed or opened, it took the
+    // inspector to another file, a device or a named pipe. Only the path's
+    // last component is checked: links in the directories above it are
+    // followed.
+    init_sodium();
+    const TempPath dir;
+    std::filesystem::create_directories(dir.path);
+    auto [alice, bob] = make_peers();
+    REQUIRE(bob.decrypt_message(alice.encrypt_message(text("m"))) == text("m"));
+    const nocturne::SecretBytes legacy = legacy_session_file(bob);
+    const auto target = dir.path / "00112233445566778899aabbccddeeff.dr";
+    write_fixture(target, legacy);
+    const auto mtime = std::filesystem::last_write_time(target);
+    REQUIRE(RatchetSessionManager::inspect_session_file(target).status == SessionFileStatus::PlaintextRefused);
+    const auto real = dir.path / "real";
+    std::filesystem::create_directory(real);
+    write_fixture(real / target.filename(), legacy);
+
+#if defined(_WIN32)
+    SECTION("a junction to a directory, and one to nothing") {
+        // Followed, the junction to nothing was Missing.
+        const Junction to_directory{dir.path / "junction.dr", real};
+        const Junction to_nothing{dir.path / "dangling-junction.dr", dir.path / "absent"};
+        CHECK(refused_as_not_regular(to_directory.path()));
+        CHECK(refused_as_not_regular(to_nothing.path()));
+    }
+    SECTION("a named pipe") {
+        const PipeServer server{L"\\\\.\\pipe\\" + dir.path.filename().wstring()};
+        REQUIRE(server.waiting());
+        CHECK(refused_as_not_regular(server.name()));
+    }
+    SECTION("a junction in a parent directory is followed") {
+        const Junction parent{dir.path / "parent", real};
+        CHECK(RatchetSessionManager::inspect_session_file(parent.path() / target.filename()).status ==
+              SessionFileStatus::PlaintextRefused);
+    }
+#else
+    SECTION("a symbolic link to a session file, and a dangling one") {
+        // Followed, they were PlaintextRefused and Missing.
+        std::filesystem::create_symlink(target, dir.path / "link.dr");
+        std::filesystem::create_symlink(dir.path / "absent.dr", dir.path / "dangling.dr");
+        CHECK(refused_as_not_regular(dir.path / "link.dr"));
+        CHECK(refused_as_not_regular(dir.path / "dangling.dr"));
+    }
+    SECTION("a FIFO, and a symbolic link to one, without waiting for a writer") {
+        // Opened for reading without O_NONBLOCK, a FIFO blocks until a
+        // writer comes; the ctest timeout catches such a hang.
+        const auto fifo = dir.path / "fifo.dr";
+        REQUIRE(::mkfifo(fifo.c_str(), 0600) == 0);
+        std::filesystem::create_symlink(fifo, dir.path / "link-to-fifo.dr");
+        CHECK(refused_as_not_regular(fifo));
+        CHECK(refused_as_not_regular(dir.path / "link-to-fifo.dr"));
+    }
+    SECTION("a symbolic link to a device") {
+        std::filesystem::create_symlink("/dev/null", dir.path / "link-to-device.dr");
+        CHECK(refused_as_not_regular(dir.path / "link-to-device.dr"));
+    }
+    SECTION("a symbolic link in a parent directory is followed") {
+        std::filesystem::create_directory_symlink(real, dir.path / "parent");
+        CHECK(RatchetSessionManager::inspect_session_file(dir.path / "parent" / target.filename()).status ==
+              SessionFileStatus::PlaintextRefused);
+    }
+#endif
+    CHECK(unchanged(target, legacy, mtime));
+}
+
+#if defined(_WIN32)
+TEST_CASE("DR: a Windows symbolic link at the session-file path is Foreign and never followed",
+          "[dr][security][storage]") {
+    init_sodium();
+    const TempPath dir;
+    std::filesystem::create_directories(dir.path);
+    auto [alice, bob] = make_peers();
+    REQUIRE(bob.decrypt_message(alice.encrypt_message(text("m"))) == text("m"));
+    const nocturne::SecretBytes legacy = legacy_session_file(bob);
+    const auto target = dir.path / "00112233445566778899aabbccddeeff.dr";
+    write_fixture(target, legacy);
+
+    const Symlink link{dir.path / "link.dr", target.wstring()};
+    if (link.error() == ERROR_PRIVILEGE_NOT_HELD) {
+        SKIP("this process may not create symbolic links: it lacks SeCreateSymbolicLinkPrivilege, "
+             "and Developer Mode is off");
+    }
+    REQUIRE(link.error() == ERROR_SUCCESS);
+    // Followed, it was PlaintextRefused.
+    CHECK(refused_as_not_regular(link.path()));
+
+    // Followed, a link to a named pipe connected to the pipe's server, which
+    // learns when this process looked and its process id.
+    const PipeServer server{L"\\\\.\\pipe\\" + dir.path.filename().wstring()};
+    REQUIRE(server.waiting());
+    const Symlink pipe_link{dir.path / "pipe-link.dr", server.name()};
+    REQUIRE(pipe_link.error() == ERROR_SUCCESS);
+    CHECK(refused_as_not_regular(pipe_link.path()));
+    CHECK_FALSE(server.client_connected());
+}
+#endif
+
+#if defined(__linux__)
+TEST_CASE("DR: a FIFO at the session-file path, or a symbolic link to one, is never opened",
+          "[dr][security][storage]") {
+    // Opening is not harmless: it releases a writer waiting on a FIFO, and
+    // on a device it runs the driver's open routine. inotify reports every
+    // open of the FIFO.
+    init_sodium();
+    const TempPath dir;
+    std::filesystem::create_directories(dir.path);
+    const auto fifo = dir.path / "fifo.dr";
+    const auto link = dir.path / "link.dr";
+    REQUIRE(::mkfifo(fifo.c_str(), 0600) == 0);
+    std::filesystem::create_symlink(fifo, link);
+    const int watch = ::inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    if (watch < 0) SKIP("inotify is not available here: " << std::strerror(errno));
+    struct Closer {
+        int fd;
+        ~Closer() { ::close(fd); }
+    } const closer{watch};
+    REQUIRE(::inotify_add_watch(watch, fifo.c_str(), IN_OPEN) >= 0);
+
+    CHECK(refused_as_not_regular(fifo));
+    CHECK(refused_as_not_regular(link));
+
+    // No IN_OPEN event is queued: neither inspection opened the FIFO.
+    alignas(inotify_event) char events[4096];
+    const ::ssize_t got = ::read(watch, events, sizeof events);
+    const int err = errno;
+    CHECK(got == -1);
+    CHECK(err == EAGAIN);
+}
+#endif
