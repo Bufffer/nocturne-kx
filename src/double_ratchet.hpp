@@ -860,7 +860,11 @@ enum class SessionFileStatus : std::uint8_t {
     Foreign,
     /// A damaged or incomplete session file: too short to hold a magic, or
     /// a DRS1 / DRS2 header that does not match the file (a torn write,
-    /// truncation, trailing data, a malformed state header).
+    /// truncation, trailing data, a malformed state header, or state flags
+    /// that DoubleRatchet::deserialize_state() rejects). One that carries a
+    /// DRS1 / DRS2 magic may still hold plaintext key material, and its
+    /// message says so and asks for its removal: an <id>.dr.tmp that an
+    /// interrupted save of an earlier version left behind is one.
     Corrupt,
     /// A complete plaintext session file: DRS2, or DRS1 from v1.0.0-alpha.
     /// Plaintext session files are no longer read.
@@ -1199,7 +1203,13 @@ inline constexpr SessionFileRefusal kDrFileForeign{
     SessionFileStatus::Foreign, "not a Nocturne-KX session file"};
 inline constexpr SessionFileRefusal kDrFileCorrupt{
     SessionFileStatus::Corrupt,
-    "damaged or incomplete session file (a torn write, truncation or trailing data); "
+    "damaged or incomplete session file, too short to hold a session-file magic (a torn "
+    "write or truncation); re-establish the session"};
+inline constexpr SessionFileRefusal kDrFileCorruptPlaintext{
+    SessionFileStatus::Corrupt,
+    "damaged or incomplete plaintext session file (a torn write, truncation, trailing data "
+    "or a malformed state header; an <id>.dr.tmp left by an interrupted save is one): it "
+    "may still contain plaintext key material and was left unchanged. Remove it, and "
     "re-establish the session"};
 inline constexpr SessionFileRefusal kDrFilePlaintext{
     SessionFileStatus::PlaintextRefused,
@@ -1356,10 +1366,13 @@ inline SessionFileRefusal RatchetSessionManager::load_session_file(
     if (!f.read_at(0, h.head.data(), 4)) return detail::kDrFileUnreadable;
     const bool drs1 = std::memcmp(h.head.data(), "DRS1", 4) == 0;
     if (!drs1 && std::memcmp(h.head.data(), "DRS2", 4) != 0) return detail::kDrFileForeign;
-    if (size < h.head.size()) return detail::kDrFileCorrupt;
+    // From here on the file carries a session-file magic: damaged, it may
+    // still hold plaintext key material (a torn write, or an <id>.dr.tmp
+    // that an interrupted save of an earlier version left behind).
+    if (size < h.head.size()) return detail::kDrFileCorruptPlaintext;
     if (!f.read_at(4, h.head.data() + 4, 4)) return detail::kDrFileUnreadable;
     const std::uint32_t n = dr::get_u32le(h.head.data() + 4);
-    if (size != h.head.size() + std::uint64_t{n} || n == 0) return detail::kDrFileCorrupt;
+    if (size != h.head.size() + std::uint64_t{n} || n == 0) return detail::kDrFileCorruptPlaintext;
     if (drs1) return detail::kDrFilePlaintext;
 
     // DRS2 holds an NDR2 blob (serialize_state()): "NDR2" | u8 flags | six
@@ -1368,17 +1381,21 @@ inline SessionFileRefusal RatchetSessionManager::load_session_file(
     constexpr std::size_t kFixed = 4 + 1 + 6 * 32 + 4 * 4;
     constexpr std::size_t kEntry = 32 + 4 + 32;
     if (n < kFixed || (n - kFixed) % kEntry != 0 || (n - kFixed) / kEntry > dr::MAX_SKIPPED_KEYS) {
-        return detail::kDrFileCorrupt;
+        return detail::kDrFileCorruptPlaintext;
     }
     if (!f.read_at(h.head.size(), h.state_head.data(), h.state_head.size()) ||
         !f.read_at(h.head.size() + kFixed - h.count.size(), h.count.data(), h.count.size())) {
         return detail::kDrFileUnreadable;
     }
-    const unsigned flags = h.state_head[4];
-    if (std::memcmp(h.state_head.data(), dr::kStateMagic, 4) != 0 ||
-        (flags & ~0x0Fu) != 0 || (flags & 0x01u) == 0 ||  // unknown bits, or not initialized
+    // The flags deserialize_state() accepts: initialized (b0), and either
+    // responder-initial (0x01), initiator-initial (0x07, remote and send
+    // chain) or past the first DH ratchet (0x0F, both chains). Anything
+    // else, unknown bits included, it would reject.
+    const std::uint8_t flags = h.state_head[4];
+    const bool valid_flags = flags == 0x01 || flags == 0x07 || flags == 0x0F;
+    if (std::memcmp(h.state_head.data(), dr::kStateMagic, 4) != 0 || !valid_flags ||
         dr::get_u32le(h.count.data()) != (n - kFixed) / kEntry) {
-        return detail::kDrFileCorrupt;
+        return detail::kDrFileCorruptPlaintext;
     }
     return detail::kDrFilePlaintext;
 }

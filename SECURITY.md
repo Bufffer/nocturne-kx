@@ -57,8 +57,9 @@ audit. What it implements, and where it stops:
   Sessions now stay in memory. A storage path is refused, nothing is
   written, and plaintext session files are refused, never read as state,
   changed or deleted. An opt-in migration to sealed storage is planned;
-  until then, re-establish those sessions. Files left by earlier versions
-  still hold key material until you remove them.
+  until then, re-establish those sessions. Files left by earlier versions,
+  `<id>.dr` and any `<id>.dr.tmp` that an interrupted save left behind
+  (refused as corrupt), still hold key material until you remove them.
 - Opt-in replay protection (`--replay-db`): per-signer monotonic counters in
   an encrypted on-disk DB; needs a pinned signer. Restoring an older DB copy
   is detected only with `--tpm-counter`, a plain counter file (not a TPM)

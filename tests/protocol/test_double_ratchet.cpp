@@ -29,6 +29,19 @@
 
 #include <sodium.h>
 
+#if defined(_WIN32)
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  ifndef NOMINMAX
+#    define NOMINMAX
+#  endif
+#  include <windows.h>
+#else
+#  include <sys/stat.h>
+#  include <unistd.h>
+#endif
+
 using nocturne::DoubleRatchet;
 using nocturne::RatchetMessage;
 using nocturne::RatchetSessionManager;
@@ -964,14 +977,42 @@ TEST_CASE("DR: missing, foreign, corrupt and plaintext session files are told ap
         return RatchetSessionManager::load_session_file(p).status;
     };
     // Writes the fixture, examines it, and requires it to be left as it was.
-    const auto check = [&](const char* name, const nocturne::SecretBytes& bytes,
+    // A damaged file with a session-file magic may still hold plaintext
+    // keys, and its message must say so; a shorter one holds none.
+    const auto check = [&](const std::string& name, const nocturne::SecretBytes& bytes,
                            SessionFileStatus expected) {
         INFO("fixture: " << name);
         const auto p = dir.path / name;
         write_fixture(p, bytes);
         const auto mtime = std::filesystem::last_write_time(p);
-        CHECK(load(p) == expected);
+        const nocturne::SessionFileRefusal refusal = RatchetSessionManager::load_session_file(p);
+        CHECK(refusal.status == expected);
+        if (expected == SessionFileStatus::Corrupt) {
+            const bool magic = bytes.size() >= 4 && (std::memcmp(bytes.data(), "DRS1", 4) == 0 ||
+                                                     std::memcmp(bytes.data(), "DRS2", 4) == 0);
+            CHECK((refusal.message.find("may still contain plaintext key material") !=
+                   std::string_view::npos) == magic);
+        }
         CHECK(unchanged(p, bytes, mtime));
+    };
+    // serialize_state()'s layout: a fixed part, then one entry per skipped
+    // message key. Bob holds none.
+    constexpr std::size_t kFixed = 4 + 1 + 6 * 32 + 4 * 4;  // 213
+    constexpr std::size_t kEntry = 32 + 4 + 32;
+    constexpr std::size_t kCountAt = 8 + kFixed - 4;        // 217: the skipped-key count
+    REQUIRE(len == 8 + kFixed);
+    // @p bytes with the u32le field at @p offset set to @p value.
+    const auto with_u32 = [](nocturne::SecretBytes bytes, std::size_t offset, std::size_t value) {
+        for (std::size_t i = 0; i < 4; ++i) {
+            bytes.data()[offset + i] = static_cast<std::uint8_t>(value >> (8 * i));
+        }
+        return bytes;
+    };
+    // Bob's file with @p k skipped-key entries (zero bytes) appended, and
+    // the length and the count to match.
+    const auto with_entries = [&](std::size_t k) {
+        const std::size_t n = kFixed + k * kEntry;
+        return with_u32(with_u32(resized(legacy, 8 + n), 4, n), kCountAt, k);
     };
     const auto bytes_of = [](std::string_view s) {
         nocturne::SecretBytes out(s.size());
@@ -1010,10 +1051,70 @@ TEST_CASE("DR: missing, foreign, corrupt and plaintext session files are told ap
         // The skipped-key count (offset 8 + 209) disagrees with the length.
         check("count.dr", edited(217, static_cast<std::uint8_t>(legacy.data()[217] + 1)),
               SessionFileStatus::Corrupt);
+        // A length that matches the file size but not the NDR2 layout:
+        // zero, shorter than the fixed part, not a whole number of entries,
+        // more entries than MAX_SKIPPED_KEYS.
+        check("length-0.dr", with_u32(resized(legacy, 8), 4, 0), SessionFileStatus::Corrupt);
+        check("length-5.dr", with_u32(resized(legacy, 8 + 5), 4, 5), SessionFileStatus::Corrupt);
+        check("length-214.dr", with_u32(resized(legacy, 8 + kFixed + 1), 4, kFixed + 1),
+              SessionFileStatus::Corrupt);
+        check("count-1001.dr", with_entries(dr::MAX_SKIPPED_KEYS + 1), SessionFileStatus::Corrupt);
+        // An <id>.dr.tmp that an interrupted save left behind: torn, with
+        // most of the plaintext state still in it.
+        check("00112233445566778899aabbccddeeff.dr.tmp", resized(legacy, len / 2),
+              SessionFileStatus::Corrupt);
+    }
+    SECTION("flags") {
+        // Exactly the flags that deserialize_state() accepts make a
+        // plaintext session file; every other combination of the four flag
+        // bits, and an unknown bit, is Corrupt.
+        for (unsigned f = 0; f <= 0x1F; ++f) {
+            const auto flags = static_cast<std::uint8_t>(f);
+            nocturne::SecretBytes blob{bob.serialize_state()};
+            blob.data()[4] = flags;
+            const bool parsed = DoubleRatchet::deserialize_state(blob.bytes()).has_value();
+            INFO("flags " << f);
+            CHECK(parsed == (flags == 0x01 || flags == 0x07 || flags == 0x0F));
+            check("flags-" + std::to_string(f) + ".dr", edited(12, flags),
+                  parsed ? SessionFileStatus::PlaintextRefused : SessionFileStatus::Corrupt);
+        }
     }
     SECTION("plaintext") {
         check("legacy.dr", legacy, SessionFileStatus::PlaintextRefused);
         // v1.0.0-alpha wrote "DRS1" | u32le length | state.
         check("alpha.dr", bytes_of("DRS1\x03\x00\x00\x00" "abc"sv), SessionFileStatus::PlaintextRefused);
+        // The most skipped message keys a state holds.
+        check("count-1000.dr", with_entries(dr::MAX_SKIPPED_KEYS), SessionFileStatus::PlaintextRefused);
     }
+}
+
+TEST_CASE("DR: a session file that cannot be opened is reported unreadable", "[dr][security][storage]") {
+    // An open or read failure is neither a missing nor a corrupt file.
+    init_sodium();
+    const TempPath dir;
+    std::filesystem::create_directories(dir.path);
+    auto [alice, bob] = make_peers();
+    REQUIRE(bob.decrypt_message(alice.encrypt_message(text("m"))) == text("m"));
+    const nocturne::SecretBytes legacy = legacy_session_file(bob);
+    const auto file = dir.path / "00112233445566778899aabbccddeeff.dr";
+    write_fixture(file, legacy);
+    const auto mtime = std::filesystem::last_write_time(file);
+    // Readable, the same file is a plaintext session file.
+    REQUIRE(RatchetSessionManager::load_session_file(file).status == SessionFileStatus::PlaintextRefused);
+#if defined(_WIN32)
+    // Another handle holds the file open and shares nothing.
+    const HANDLE held = ::CreateFileW(file.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING,
+                                      FILE_ATTRIBUTE_NORMAL, nullptr);
+    REQUIRE(held != INVALID_HANDLE_VALUE);
+    const nocturne::SessionFileRefusal refusal = RatchetSessionManager::load_session_file(file);
+    ::CloseHandle(held);
+#else
+    // No read permission, which root does not need.
+    if (::geteuid() == 0) SKIP("running as root, which reads a file of mode 000 anyway");
+    REQUIRE(::chmod(file.c_str(), 0) == 0);
+    const nocturne::SessionFileRefusal refusal = RatchetSessionManager::load_session_file(file);
+    REQUIRE(::chmod(file.c_str(), 0600) == 0);
+#endif
+    CHECK(refusal.status == SessionFileStatus::Unreadable);
+    CHECK(unchanged(file, legacy, mtime));
 }
