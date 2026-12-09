@@ -157,9 +157,14 @@ written the same way.
 - Owner-only needs a file system that keeps permissions. Owner-only
   files are refused where the permissions read back are not owner-only
   (FAT, exFAT, a vfat or CIFS mount with a fixed mode, a share that drops
-  the ACL), but on POSIX an inheritable ACL that grants others access in
-  spite of mode 0600 (macOS, NFSv4) is not detected. Of network shares,
-  only an SMB loopback share on Windows 11 was tested.
+  the ACL). On POSIX only the group and other bits of the mode are read
+  back, not the owner, and two cases pass while other users can read the
+  file: an inheritable ACL that grants others access in spite of mode
+  0600 (macOS, NFSv4), and a file system that keeps the mode but lets
+  other users act as the file's owner (a macOS volume with "Ignore
+  ownership on this volume" set, an NFS export that maps every user to
+  one account). Neither case was tested. Of network shares, only an SMB
+  loopback share on Windows 11 was tested.
 - Whoever can write to the directory that holds an output file, or to
   one of its parents, can redirect or replace that file, as with any
   program that writes one. Keep those directories out of other users'

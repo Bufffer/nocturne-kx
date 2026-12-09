@@ -678,6 +678,10 @@ StagedFile::StagedFile(std::filesystem::path target, FileAccess access, BytesVie
     if (access == FileAccess::OwnerOnly) {
         // Checked before a byte is written: a file system without Unix
         // permissions (a vfat, exFAT or CIFS mount) shows a fixed mode.
+        // Only the group and other bits are checked, not the owner: a file
+        // system that keeps the mode but lets other users act as the owner
+        // (a macOS volume with ownership ignored, an NFS export that maps
+        // every user to one account) passes, and they can read the file.
         struct stat st{};
         if (::fstat(fd.get(), &st) != 0) throw_os_error("inspect", tmp_, last_os_error());
         if ((st.st_mode & (S_IRWXG | S_IRWXO)) != 0) throw_not_owner_only(target_);

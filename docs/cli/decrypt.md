@@ -197,8 +197,14 @@ keep the owner-only ACL, step 1 refuses it), DFS namespaces, FAT and
 exFAT (no ACL, so step 1 should refuse them), ReFS, Windows releases
 older than Windows 11, macOS, and whether the data and the rename on a
 server survive a power loss there. On POSIX, owner-only needs a file
-system that stores Unix permissions; an inheritable ACL that grants
-others access in spite of mode 0600 (macOS, NFSv4) is not detected.
+system that stores Unix permissions, and step 1 reads back only the
+group and other bits of the mode, not the owner. Two cases pass that
+check while other users can read the file: an inheritable ACL that
+grants others access in spite of mode 0600 (macOS, NFSv4), and a file
+system that keeps the mode but lets other users act as the file's owner,
+such as a macOS volume with "Ignore ownership on this volume" set, or an
+NFS export that maps every user to one account (`all_squash`). Neither
+was tested.
 
 ## Examples
 

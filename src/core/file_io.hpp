@@ -87,12 +87,14 @@ void check_replaceable_target(const std::filesystem::path& target);
 /// never opens, follows or writes through a file or link planted under that
 /// name. With @ref FileAccess::OwnerOnly the file is owner-only from the
 /// moment it exists, and before a byte is written its permissions are read
-/// back from the file system (the mode on POSIX, the DACL on Windows): if
-/// they are not owner-only, because the file system keeps none (FAT,
-/// exFAT, a vfat or CIFS mount with a fixed mode) or did not keep them, the
-/// constructor throws. It then writes all of @p data, flushes it to stable
-/// storage (`fsync`, `FlushFileBuffers`) and checks the close. Until
-/// @ref commit() the target is not touched.
+/// back from the file system (on POSIX the group and other bits of the
+/// mode, on Windows the DACL): if they are not owner-only, because the file
+/// system keeps none (FAT, exFAT, a vfat or CIFS mount with a fixed mode)
+/// or did not keep them, the constructor throws. On POSIX the owner is not
+/// checked, so a file system that keeps the mode but lets other users act
+/// as the owner passes (see @ref write_secret_file). It then writes all of
+/// @p data, flushes it to stable storage (`fsync`, `FlushFileBuffers`) and
+/// checks the close. Until @ref commit() the target is not touched.
 ///
 /// @ref commit() renames the file over the target: an existing file or
 /// symlink there is replaced, never written through, and keeps none of its
@@ -260,9 +262,14 @@ void write_all_raw(const std::filesystem::path& p,
 /// refused before anything is written, as @ref StagedFile describes.
 ///
 /// What is not enforced: on POSIX, an inheritable ACL that grants others
-/// access in spite of mode 0600 (macOS, NFSv4) is not detected. root,
-/// administrators and processes holding the backup privilege can still read
-/// the file. The containing directory is used as it is.
+/// access in spite of mode 0600 (macOS, NFSv4) is not detected, and neither
+/// is shared ownership: only the group and other bits of the mode are read
+/// back, so a file system that keeps the mode but lets other users act as
+/// the owner (a macOS volume with ownership ignored, an NFS export that
+/// maps every user to one account) passes, and those users can read the
+/// file (neither case was tested). root, administrators and processes
+/// holding the backup privilege can still read the file. The containing
+/// directory is used as it is.
 /// @par Exception safety: Strong. Throws @ref IOError; on failure @p p is
 ///                        unchanged and the temporary file is removed.
 void write_secret_file(const std::filesystem::path& p, BytesView data);

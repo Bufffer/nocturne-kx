@@ -101,8 +101,13 @@ everything else succeeded:
 - `--out` must be on a file system that keeps owner-only permissions.
   FAT and exFAT, a vfat or CIFS mount with a fixed mode, and a share that
   does not keep the ACL are refused (exit 2) before anything is written.
-  `tls-recv --out` and the secret keys of `gen-receiver` and
-  `gen-signer` are refused there the same way.
+  `tls-recv --out`, the secret keys of `gen-receiver` and `gen-signer`,
+  and the test MAC key that `self-test` writes to the current directory
+  are refused there the same way, so run `self-test` from a directory on
+  a file system that keeps the permissions. `tls-recv` checks only when
+  it writes the packet, after it has acknowledged it: the sender has
+  then already been told that the packet arrived (see
+  [`tls-recv`](../cli/tls#tls-recv-flags)).
 - A symlink at `--out` is replaced by the new file, not followed.
 - `--out` must be a regular file or a new name. A directory, a device or
   a stream (`/dev/null`, `/dev/stdout` even when standard output is a

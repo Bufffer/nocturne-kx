@@ -1127,6 +1127,10 @@ int main(int argc, char** argv) {
             // Staged as decrypt stages its output: a new owner-only file,
             // flushed, then renamed over --out, so --out is never seen
             // half-written and a failure leaves an existing --out as it was.
+            // A file system that does not keep owner-only permissions is
+            // refused only here, after the packet was ACKed: the sender
+            // has already been told it arrived (a known limitation; see
+            // docs/cli/tls.md).
             nocturne::StagedFile staged{out, nocturne::FileAccess::OwnerOnly, *received};
             staged.commit();
             std::cout << "Received " << received->size() << " byte packet -> " << out
