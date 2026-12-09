@@ -40,6 +40,7 @@
 #  include <winioctl.h>
 #else
 #  include <cerrno>
+#  include <fcntl.h>
 #  include <sys/stat.h>
 #  include <unistd.h>
 #  if defined(__linux__)
@@ -1265,9 +1266,18 @@ TEST_CASE("DR: a session file that cannot be opened is reported unreadable", "[d
     const nocturne::SessionFileRefusal refusal = RatchetSessionManager::inspect_session_file(file);
     ::CloseHandle(held);
 #else
-    // No read permission, which root does not need.
-    if (::geteuid() == 0) SKIP("running as root, which reads a file of mode 000 anyway");
+    // No read permission. That proves nothing where the process may read
+    // the file anyway: as root, with CAP_DAC_OVERRIDE or
+    // CAP_DAC_READ_SEARCH, or on a file system that ignores modes (some
+    // FUSE and drvfs mounts, MSYS2's noacl mounts). A probe open says which.
     REQUIRE(::chmod(file.c_str(), 0) == 0);
+    const int probe = ::open(file.c_str(), O_RDONLY | O_CLOEXEC);
+    if (probe >= 0) {
+        ::close(probe);
+        REQUIRE(::chmod(file.c_str(), 0600) == 0);
+        SKIP("mode 000 does not stop this process from reading the file: root, CAP_DAC_OVERRIDE or "
+             "CAP_DAC_READ_SEARCH, or a file system that ignores modes");
+    }
     const nocturne::SessionFileRefusal refusal = RatchetSessionManager::inspect_session_file(file);
     REQUIRE(::chmod(file.c_str(), 0600) == 0);
 #endif
