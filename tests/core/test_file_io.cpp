@@ -626,6 +626,58 @@ TEST_CASE("StagedFile::prepare_commit holds the target, and commit replaces it a
     CHECK(after.h != INVALID_HANDLE_VALUE);
     CHECK(entries_of(dir.path()) == std::vector<std::string>{"plain.txt"});
 }
+
+TEST_CASE("StagedFile without POSIX rename refuses a target that is open at all, then holds it exclusively",
+          "[file_io][staged][fs-quirks]") {
+    // FAT, exFAT and SMB shares have only the classic rename, which cannot
+    // replace a file that is open, whatever the opener shares. A reader
+    // that shares delete used to pass prepare_commit() and then stop the
+    // rename after decrypt had recorded the replay counter: the message was
+    // lost.
+    const QuirksScope quirks{nocturne::testing::FileSystemQuirks{.no_posix_rename = true}};
+    ScratchDir        dir;
+    const fs::path    target = dir.path() / "plain.txt";
+    const Bytes       old{'o', 'l', 'd'};
+    const Bytes       data{'n', 'e', 'w'};
+    write_plain_file(target, old);
+    nocturne::StagedFile staged{target, nocturne::FileAccess::OwnerOnly, data};
+    {
+        const ScopedHandle reader{open_shared(target, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)};
+        REQUIRE(reader.h != INVALID_HANDLE_VALUE);
+        try {
+            staged.prepare_commit();
+            FAIL("prepare_commit accepted an open target that a classic rename cannot replace");
+        } catch (const nocturne::UnusableTargetError& e) {
+            FAIL(std::string{"a target in use is refused as unusable: "} + e.what());
+        } catch (const nocturne::IOError& e) {
+            CHECK_THAT(e.what(), ContainsSubstring("open in another program"));
+        }
+        CHECK(file_bytes(target) == old);
+    }
+
+    // Once the reader is gone, the target is held exclusively until the
+    // rename: nothing can open it, not even sharing everything.
+    staged.prepare_commit();
+    {
+        const ScopedHandle blocked{open_shared(target, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)};
+        const DWORD        error = ::GetLastError();
+        CHECK(blocked.h == INVALID_HANDLE_VALUE);
+        CHECK(error == ERROR_SHARING_VIOLATION);
+    }
+    staged.commit();
+    CHECK(file_bytes(target) == data);
+    CHECK(owner_only(target));
+    const ScopedHandle after{open_shared(target, FILE_SHARE_READ)};  // Released.
+    CHECK(after.h != INVALID_HANDLE_VALUE);
+
+    // A new name: nothing to hold, and the classic rename creates it.
+    const fs::path fresh = dir.path() / "fresh.txt";
+    nocturne::StagedFile staged_fresh{fresh, nocturne::FileAccess::OwnerOnly, data};
+    staged_fresh.prepare_commit();
+    staged_fresh.commit();
+    CHECK(file_bytes(fresh) == data);
+    CHECK(entries_of(dir.path()) == std::vector<std::string>{"fresh.txt", "plain.txt"});
+}
 #else
 TEST_CASE("check_replaceable_target refuses devices, FIFOs and links to them",
           "[file_io][staged]") {

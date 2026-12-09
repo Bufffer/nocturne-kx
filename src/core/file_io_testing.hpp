@@ -14,6 +14,10 @@ namespace nocturne::testing {
 /// @brief What @ref nocturne::StagedFile assumes about the file system it
 ///        writes to. Everything is off by default.
 struct FileSystemQuirks {
+    /// Windows: the volume has no POSIX rename semantics, as FAT, exFAT and
+    /// SMB shares report, so StagedFile takes the classic rename path. No
+    /// effect on POSIX.
+    bool no_posix_rename = false;
     /// The file system does not keep the permissions a file is created
     /// with, as FAT does: StagedFile creates its file with the default
     /// permissions even for FileAccess::OwnerOnly.

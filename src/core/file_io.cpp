@@ -136,6 +136,16 @@ class TempFileGuard {
     throw IOError{std::string{what} + " failed: " + ec.message()};
 }
 
+/// Unit tests only: act as on a volume without POSIX rename semantics (see
+/// file_io_testing.hpp). Always false in any other build.
+bool assume_no_posix_rename() noexcept {
+#ifdef NOCTURNE_FILE_IO_TESTING
+    return g_quirks.no_posix_rename;
+#else
+    return false;
+#endif
+}
+
 struct HandleCloser {
     void operator()(HANDLE h) const noexcept { ::CloseHandle(h); }
 };
@@ -164,13 +174,28 @@ bool in_device_namespace(const std::wstring& p) noexcept {
     return p.size() >= 4 && sep(p[0]) && sep(p[1]) && p[2] == L'.' && sep(p[3]);
 }
 
+/// Whether the volume that holds the file open as @p h renames with POSIX
+/// semantics (FILE_SUPPORTS_POSIX_UNLINK_RENAME). Local NTFS on current
+/// Windows reports it; FAT, exFAT and SMB shares do not (an SMB share of
+/// an NTFS volume measured over loopback reports 0). A volume that does not
+/// answer is taken to have only the classic rename, the stricter path.
+bool has_posix_rename(HANDLE h) noexcept {
+    DWORD flags = 0;
+    if (assume_no_posix_rename() ||
+        !::GetVolumeInformationByHandleW(h, nullptr, 0, nullptr, nullptr, &flags, nullptr, 0)) {
+        return false;
+    }
+    return (flags & FILE_SUPPORTS_POSIX_UNLINK_RENAME) != 0;
+}
+
 /// Rename @p from over @p to, its sibling, with POSIX semantics: a target
 /// that is open is replaced too, as long as every handle to it shares
 /// delete (StagedFile::prepare_commit() holds it that way). The file is
 /// opened as MoveFileEx opens its source: DELETE access, the link itself,
-/// written through (MOVEFILE_WRITE_THROUGH).
-/// @return false when the file system or Windows has no POSIX rename
-///         (FAT, exFAT, most network shares, Windows before 10 1607).
+/// written through (MOVEFILE_WRITE_THROUGH). Only for a volume that
+/// reports POSIX rename semantics (has_posix_rename()).
+/// @return false when the call is refused as unsupported all the same; the
+///         caller then falls back to the classic rename.
 bool rename_with_posix_semantics(const std::filesystem::path& from, const std::filesystem::path& to) {
     HANDLE raw = ::CreateFileW(from.c_str(), DELETE | SYNCHRONIZE,
                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
@@ -628,6 +653,7 @@ StagedFile::StagedFile(std::filesystem::path target, FileAccess access, BytesVie
     if (access == FileAccess::OwnerOnly && !handle_is_owner_only(file.get(), tmp_)) {
         throw_not_owner_only(target_);
     }
+    posix_rename_ = has_posix_rename(file.get());
 
     for (std::size_t off = 0; off < data.size();) {
         const DWORD chunk =
@@ -692,19 +718,26 @@ void StagedFile::prepare_commit() {
     release_target();
     check_replaceable_target(target_);
 #ifdef _WIN32
-    // DELETE access is granted only when every handle open on the target
-    // shares delete, and while ours is open a program can open it only that
-    // way too. commit()'s rename, with POSIX semantics, replaces a target
-    // held like that.
-    HANDLE raw = ::CreateFileW(target_.c_str(), DELETE | FILE_READ_ATTRIBUTES,
-                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-                               OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    // A rename with POSIX semantics replaces a target that others hold open,
+    // as long as they all share delete. DELETE access is granted only then,
+    // and while our handle is open a program can open the target only that
+    // way too. The classic rename (FAT, exFAT, SMB shares) cannot replace a
+    // file that is open at all, whatever the opener shares, so there the
+    // target is held exclusively: the open fails while any program has the
+    // file open for reading, writing or deleting, and no program can open it
+    // so until commit() releases it just before the rename.
+    const DWORD share = posix_rename_ ? FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE : 0;
+    HANDLE      raw   = ::CreateFileW(target_.c_str(), DELETE | FILE_READ_ATTRIBUTES, share, nullptr,
+                                      OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
     if (raw == INVALID_HANDLE_VALUE) {
         const std::error_code ec = last_os_error();
         if (ec.value() == ERROR_FILE_NOT_FOUND) return;  // A new name: nothing to hold.
         if (ec.value() == ERROR_SHARING_VIOLATION) {
             throw IOError{"'" + target_.string() +
-                          "' is open in another program that does not let it be replaced; close it and try again"};
+                          (posix_rename_ ? "' is open in another program that does not let it be replaced"
+                                         : "' is open in another program, and its file system cannot replace a "
+                                           "file that is open") +
+                          "; close it and try again"};
         }
         throw_os_error("open for replacing", target_, ec);
     }
@@ -742,11 +775,13 @@ void StagedFile::prepare_commit() {
 void StagedFile::commit() {
     if (!staged_) throw IOError{"nothing staged for '" + target_.string() + "'"};
 #ifdef _WIN32
-    // A rename within the volume keeps the file's own DACL. The target, if
-    // prepare_commit() holds it, stays held until the rename is done.
-    if (!rename_with_posix_semantics(tmp_, target_)) {
-        // MoveFileEx refuses a target that anything holds open, our handle
-        // included, so the target is released first.
+    // A rename within the volume keeps the file's own DACL. With POSIX
+    // semantics the target, if prepare_commit() holds it, stays held until
+    // the rename is done.
+    if (!posix_rename_ || !rename_with_posix_semantics(tmp_, target_)) {
+        // The classic rename (MoveFileEx) refuses a target that anything
+        // holds open, our handle included, so the target is released only
+        // now, just before it.
         release_target();
         if (!::MoveFileExW(tmp_.c_str(), target_.c_str(),
                            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {

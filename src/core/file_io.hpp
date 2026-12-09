@@ -97,10 +97,13 @@ void check_replaceable_target(const std::filesystem::path& target);
 /// @ref commit() renames the file over the target: an existing file or
 /// symlink there is replaced, never written through, and keeps none of its
 /// permissions. On Windows the rename is written through (as with
-/// `MOVEFILE_WRITE_THROUGH`) and, where the file system supports it, has
-/// POSIX semantics: it replaces a target that others hold open, as long as
-/// they let it be deleted (`FILE_SHARE_DELETE`). On POSIX the directory is
-/// synced after it, best effort (see @ref write_secret_file).
+/// `MOVEFILE_WRITE_THROUGH`). Where the volume reports POSIX rename
+/// semantics (`FILE_SUPPORTS_POSIX_UNLINK_RENAME`, as local NTFS does on
+/// current Windows) it replaces a target that others hold open, as long as
+/// they let it be deleted (`FILE_SHARE_DELETE`). On any other volume (FAT,
+/// exFAT, SMB shares) it is the classic rename, `MoveFileEx`, which cannot
+/// replace a file that is open at all. On POSIX the directory is synced
+/// after the rename, best effort (see @ref write_secret_file).
 ///
 /// A caller that must not fail after a step of its own between staging and
 /// commit(), such as decrypt recording the replay counter, calls
@@ -131,22 +134,34 @@ class StagedFile {
     /// Throws, changing nothing, for what would make the rename fail:
     ///   - anything @ref check_replaceable_target refuses
     ///     (@ref UnusableTargetError);
-    ///   - Windows: a target with the read-only attribute, and one that a
-    ///     program holds open without `FILE_SHARE_DELETE`. An existing
-    ///     target is then held open with DELETE access, sharing everything,
-    ///     until commit() has renamed over it, so no program can open it
-    ///     that way in between;
+    ///   - Windows: a target with the read-only attribute; on a volume with
+    ///     POSIX rename semantics a target that a program holds open without
+    ///     `FILE_SHARE_DELETE`, and on any other volume (FAT, exFAT, SMB
+    ///     shares) a target that a program holds open at all, whatever it
+    ///     shares. An existing target is then held open with DELETE access
+    ///     until commit(): sharing everything on a POSIX-rename volume, so no
+    ///     program can open it without `FILE_SHARE_DELETE` in between, and
+    ///     exclusively on any other volume, so no program can open it to
+    ///     read, write or delete it until commit() releases it just before
+    ///     the rename;
     ///   - POSIX: a directory that refuses new entries, and a target in a
     ///     sticky directory (such as /tmp) that belongs to another user
     ///     while the directory is not ours either.
     ///
     /// What remains: a change by another program after this returns (it
     /// sets the read-only attribute, changes permissions, or creates the
-    /// target and holds it open), a program running from the target on
-    /// Windows (its image cannot be replaced), and, on Windows file systems
-    /// without POSIX rename semantics (FAT, exFAT, most network shares), a
-    /// program that opens the target in the instant between its release
-    /// and the rename.
+    /// target and holds it open). On Windows: a program running from the
+    /// target (its image cannot be replaced); on a volume without POSIX
+    /// rename semantics, a program that opens the target in the instant
+    /// between its release and the rename, or that holds it open for its
+    /// attributes only (such a handle does not conflict with the hold, but
+    /// stops the classic rename); and a volume that reports POSIX rename
+    /// semantics but refuses that rename, where commit() falls back to the
+    /// classic rename with the target held only as on a POSIX-rename
+    /// volume. On POSIX, not checked: a target or directory with the
+    /// immutable or append-only flag (`chflags uchg`, `chattr +i` or `+a`)
+    /// and a target that is a mount point (a single-file bind mount, as in
+    /// a container).
     void prepare_commit();
 
     /// @brief Replace the target with the staged file. Call it once.
@@ -159,7 +174,8 @@ class StagedFile {
     std::filesystem::path tmp_;
     bool                  staged_ = false;  ///< tmp_ is ours and not renamed yet.
 #ifdef _WIN32
-    void* held_target_ = nullptr;  ///< The target's HANDLE from prepare_commit(), or null.
+    void* held_target_  = nullptr;  ///< The target's HANDLE from prepare_commit(), or null.
+    bool  posix_rename_ = false;    ///< The volume renames with POSIX semantics (set when staged).
 #endif
 };
 
