@@ -562,7 +562,7 @@ no_temp_files() {   # no_temp_files <dir>: no staged "<name>.tmp-*" file was lef
     || fail "decrypt under umask 022"
 owner_only own.txt || fail "decrypted plaintext is readable by other users"
 case "$(uname -s)" in
-    MINGW*|MSYS*|CYGWIN*) ;;
+    MINGW*|MSYS*|CYGWIN*) echo "  skip - mode 0600 is checked on POSIX only (the owner-only ACL was checked above)" ;;
     *) [ "$(stat -c %a own.txt 2>/dev/null || stat -f %Lp own.txt)" = "600" ] || fail "decrypted plaintext is not mode 0600" ;;
 esac
 printf 'readable\n' >loose.txt
